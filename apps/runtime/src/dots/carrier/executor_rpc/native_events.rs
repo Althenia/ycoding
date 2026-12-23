@@ -122,6 +122,7 @@ impl Connection {
                 grant
                     .admission()
                     .validate(&self.runtime.sessions, Some(target))
+                    .await
                     .map_err(|_| scope_mismatch())?;
             }
             return Ok(registration.clone());
@@ -133,6 +134,7 @@ impl Connection {
         grant
             .admission()
             .validate(&self.runtime.sessions, Some(target))
+            .await
             .map_err(|_| scope_mismatch())?;
         let registration = self.register(grant, Some(target.clone()))?;
         targets.insert(key.to_owned(), registration.clone());
@@ -160,6 +162,7 @@ impl Connection {
                             current().await?;
                             admission
                                 .validate(&sessions, Some(&target))
+                                .await
                                 .map_err(|_| registry::Failure::Cancelled)
                         });
                     future

@@ -589,10 +589,19 @@ pub(crate) fn panel(app: &App, size: (usize, usize)) -> Panel {
             if let Some(machine) = &status.machine {
                 lines.push(row(&format!("Controlling {machine}"), TEXT, false));
             }
+            let paused = matches!(status.phase, Phase::Paused(_));
+            if paused {
+                lines.push(row("You have control", TEXT, true));
+            }
             if let Some(instruction) = status.instruction() {
                 wrapped(&mut lines, &instruction, ink, false);
             }
             if let Some(task) = status.task_line() {
+                let task = if paused {
+                    format!("Last step · {task}")
+                } else {
+                    task
+                };
                 wrapped(&mut lines, &task, TEXT, false);
             }
             if let Some(decisions) = status.decisions() {

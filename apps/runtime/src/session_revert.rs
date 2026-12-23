@@ -97,8 +97,16 @@ pub async fn clear(
         .map_err(|_| Failure::Unavailable("Session revert unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Session revert unavailable".into()))?
     };
-    cleared.map_err(|error| refusal(error, &id))?;
-    Ok(v5::SessionRevertClearResult { data: v5::Empty {} })
+    let cleared = cleared.map_err(|error| refusal(error, &id))?;
+    Ok(v5::SessionRevertClearResult {
+        data: v5::Empty {},
+        report: cleared
+            .map(|report| convert::revert(&report.encode()))
+            .transpose()
+            .map_err(|_| {
+                Failure::Unavailable("redo report is not representable on the wire".into())
+            })?,
+    })
 }
 
 fn unchanged(
@@ -145,7 +153,9 @@ pub fn failure(error: revert::Error, id: &session::Id) -> Failure {
             message: message_id.as_lossless().clone(),
         },
         revert::Error::Busy { .. } => Failure::SessionBusy(convert::readable(id.as_lossless())),
-        changed @ revert::Error::Changed { .. } => Failure::Conflict(changed.to_string()),
+        refused @ (revert::Error::Changed { .. }
+        | revert::Error::Unrestorable { .. }
+        | revert::Error::NoSnapshot { .. }) => Failure::Conflict(refused.to_string()),
         _ => Failure::Unavailable("Session revert unavailable".into()),
     }
 }

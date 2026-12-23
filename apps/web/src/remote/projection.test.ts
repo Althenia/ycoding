@@ -2206,3 +2206,15 @@ test("a session opened after a compaction keeps it in the context history", () =
     { at: 6, compaction: false, jobID: undefined },
   ])
 })
+
+test("a response from a model without a context limit keeps no window and marks its history step", () => {
+  const model = { providerID: "llama", id: "qwen3-8b" }
+  const answer = (diagnostics: Record<string, unknown>) => ({ id: "msg_limit", type: "assistant", agent: "build", model, content: [],
+    time: { created: 1, completed: 2 }, tokens: { input: 900, output: 100, reasoning: 0, cache: { read: 0, write: 0 } }, diagnostics })
+  const unknown = readSnapshot({ messages: [answer({})] })
+  expect(unknown?.contextWindow).toBeUndefined()
+  expect(unknown?.contextHistory?.map((point) => point.unlimited)).toEqual([true])
+  const known = readSnapshot({ messages: [answer({ contextLimit: 100_000 })] })
+  expect(known?.contextWindow).toMatchObject({ used: 1000, limit: 100_000 })
+  expect(known?.contextHistory?.map((point) => point.unlimited)).toEqual([undefined])
+})

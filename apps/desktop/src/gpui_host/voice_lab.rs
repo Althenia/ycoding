@@ -16,6 +16,24 @@ const PILL_TEXT: usize = 160;
 const BUSY_NOTICE: &str =
     "End voice chat or Live control before playing a sample. Changes apply on the next connection.";
 
+fn disclosure_text(cloud: Cloud, profile: Option<&str>) -> String {
+    let company = match cloud {
+        Cloud::GeminiLive => "Google",
+        Cloud::OpenaiRealtime => "OpenAI",
+    };
+    let account = profile.map_or_else(String::new, |name| {
+        format!(" (API key profile \u{201c}{name}\u{201d})")
+    });
+    format!(
+        "Hearing a {} voice sends only this sample line to {company} on your account{account} and may be billed. No Session content, screen or microphone is sent.",
+        cloud.label()
+    )
+}
+
+fn card_stays(page: Page, settings_page: usize, system_open: bool) -> bool {
+    page == Page::Settings && settings_page == 56 && !system_open
+}
+
 struct PendingDisclosure {
     revision: u64,
     route: model::VoiceRoute,
@@ -132,6 +150,39 @@ struct RecoveryView {
     message: Option<String>,
     action: RecoveryAction,
     from_conversation: bool,
+}
+
+fn wave_heights(levels: &[f32]) -> Vec<f32> {
+    levels
+        .iter()
+        .map(|level| 3. + level.clamp(0., 1.) * 29.)
+        .collect()
+}
+
+fn recovery_wave(levels: &[f32], ink: Hsla) -> gpui::Stateful<Div> {
+    let wave = div()
+        .id("voice-lab-recovery-wave")
+        .scene_probe("voice-lab-recovery-wave")
+        .mt(px(8.))
+        .h(px(32.))
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .overflow_hidden();
+    if levels.is_empty() {
+        return wave
+            .role(Role::Image)
+            .aria_label("No audio was received")
+            .child(div().w_full().h(px(1.)).bg(ink));
+    }
+    wave.children(wave_heights(levels).into_iter().map(|height| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .rounded(px(7.))
+            .h(px(height))
+            .bg(ink)
+    }))
 }
 
 fn recovery_snapshot(
@@ -281,6 +332,7 @@ pub(super) enum Menu {
     Account,
     Source,
     Locale,
+    More,
 }
 
 const HEARD: usize = 32;
@@ -481,6 +533,8 @@ pub(super) struct Tryout {
     pill: bool,
     started: std::time::Instant,
     preparing: bool,
+    card: bool,
+    bars: Vec<f32>,
     _pump: gpui::Task<()>,
 }
 
@@ -1203,8 +1257,108 @@ impl Desktop {
             pill,
             started: std::time::Instant::now(),
             preparing: false,
+            card: false,
+            bars: Vec::new(),
             _pump: pump,
         });
+    }
+
+    pub(super) fn voice_card_bars(&self) -> Option<&[f32]> {
+        self.voice
+            .tryout
+            .as_ref()
+            .filter(|tryout| tryout.card)
+            .map(|tryout| tryout.bars.as_slice())
+    }
+
+    pub(super) fn stop_voice_card(&mut self, cx: &mut Context<Root>) {
+        if self.voice_card_bars().is_some() {
+            self.voice.tryout = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn play_voice_card(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        if self.voice_card_bars().is_some() {
+            return;
+        }
+        if self.live_holds_voice() || self.voice.open() {
+            self.show_saved(BUSY_NOTICE.into(), window, cx);
+            return;
+        }
+        let Some(audition) = Lab::new(self.voice.prefs.clone()).current() else {
+            return;
+        };
+        let Audition::Voice { source, text, .. } = &audition else {
+            return;
+        };
+        let text = *text;
+        let route = source.cloud().and_then(|cloud| {
+            let caps = self
+                .voice_capabilities()
+                .filter(|caps| caps.voice_ready())?;
+            self.voice
+                .prefs
+                .resolve_route(caps)
+                .filter(|route| route.cloud == cloud)
+        });
+        let mut allowed = false;
+        if let Some(route) = route
+            && let Some(revision) = self.state.connection.revision()
+        {
+            let detail = disclosure_text(route.cloud, route.label.as_deref());
+            let key = (revision, route);
+            if !self.voice.card_allowed.contains(&key) {
+                self.prompt(
+                    "Allow cloud preview",
+                    &detail,
+                    &["Cancel", "Allow"],
+                    window,
+                    cx,
+                    move |desktop, window, cx| {
+                        desktop.voice.card_allowed.push(key);
+                        desktop.play_voice_card(window, cx);
+                    },
+                );
+                return;
+            }
+            allowed = true;
+        }
+        self.stop_auditions();
+        let job = match self.audition_job(&audition, allowed, cx) {
+            Ok(job) => job,
+            Err(reason) => {
+                let message =
+                    reason.unwrap_or_else(|| "This voice cannot be played here.".to_owned());
+                self.show_saved(message, window, cx);
+                return;
+            }
+        };
+        let pump = cx.spawn_in(window, async move |root, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let more = root.update_in(cx, |root, window, cx| {
+                    let Some(desktop) = &mut root.0 else {
+                        return false;
+                    };
+                    desktop.pump_tryout(window, cx)
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self.voice.tryout = Some(Tryout {
+            job,
+            text,
+            pill: false,
+            started: std::time::Instant::now(),
+            preparing: false,
+            card: true,
+            bars: Vec::new(),
+            _pump: pump,
+        });
+        cx.notify();
     }
 
     fn open_pill_for_tryout(&mut self) -> bool {
@@ -1253,20 +1407,28 @@ impl Desktop {
         let Some(tryout) = self.voice.tryout.as_mut() else {
             return false;
         };
-        let (pill, text) = (tryout.pill, tryout.text);
+        let (pill, text, card) = (tryout.pill, tryout.text, tryout.card);
+        if card && !card_stays(self.state.page, self.settings_page, self.system.is_some()) {
+            self.voice.tryout = None;
+            cx.notify();
+            return false;
+        }
         let (phase, level, more) = match tryout.job.step() {
             Step::Pending if pill && !tryout.preparing && tryout.started.elapsed() >= PREPARING => {
                 tryout.preparing = true;
                 ("preparing", None, true)
             }
             Step::Pending => return true,
-            Step::Progress { level, .. } => (
-                "speaking",
-                Some(f64::from(level))
-                    .filter(|level| level.is_finite())
-                    .map(|level| level.clamp(0., 1.)),
-                true,
-            ),
+            Step::Progress { bars, level, .. } => {
+                tryout.bars = bars;
+                (
+                    "speaking",
+                    Some(f64::from(level))
+                        .filter(|level| level.is_finite())
+                        .map(|level| level.clamp(0., 1.)),
+                    true,
+                )
+            }
             Step::Ended => ("idle", None, false),
             Step::Failed(error) => {
                 self.voice.tryout = None;
@@ -1284,6 +1446,9 @@ impl Desktop {
         }
         if pill {
             self.pill_audio(phase, text, level);
+        }
+        if card {
+            cx.notify();
         }
         more
     }
@@ -1585,15 +1750,16 @@ impl Desktop {
             return Some(self.voice_conversation_sheet(host, palette, animate, window));
         }
         let lab = &host.lab;
-        let look = look(palette);
         let viewport = window.viewport_size();
+        if sections(active_screen, f32::from(viewport.width), lab.tab).len() > 1 {
+            return Some(self.voice_page(host, palette, window));
+        }
+        let look = look(palette);
         let compact = f32::from(viewport.width) < 610.;
         let width = (f32::from(viewport.width) - if compact { 18. } else { 28. }).min(WIDTH);
         let height = f32::from(viewport.height) - if compact { 20. } else { 38. };
         let inset = if compact { 14. } else { 24. };
         let page = is_page(active_screen);
-        let shown = sections(active_screen, f32::from(viewport.width), lab.tab);
-        let wide = shown.len() > 1;
         let send = |action: Action| HostAction::Voice(voice::Action::Lab(action));
         let control =
             |id: &str, body: AnyElement, label: String, pressed: Option<bool>, action: Action| {
@@ -2150,58 +2316,6 @@ impl Desktop {
                     ))
                 }
             };
-            let categories = [
-                (
-                    model::ErrorKind::Busy,
-                    "Another call or rate limit is using the voice service.",
-                ),
-                (
-                    model::ErrorKind::Profile,
-                    "Check the active API key profile or provider credentials.",
-                ),
-                (
-                    model::ErrorKind::Output,
-                    "Check the selected audio output device and permissions.",
-                ),
-            ];
-            let mut legend = div().mt(px(10.)).grid().grid_cols(3).gap(px(6.));
-            for (kind, hint) in categories {
-                let is_active = recovery.active_kind == Some(kind);
-                legend = legend.child(
-                    div()
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(if is_active {
-                            hex(0xffd7a1, 0.5)
-                        } else {
-                            look.row_border
-                        })
-                        .bg(if is_active {
-                            hex(0xffd7a1, 0.14)
-                        } else {
-                            look.row
-                        })
-                        .px(px(9.))
-                        .py(px(7.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(4.))
-                                .child(
-                                    text(kind.label().into(), 11.5, look.ink)
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(text(
-                                    if is_active { "Active" } else { "Clear" }.into(),
-                                    10.5,
-                                    if is_active { look.warn } else { look.soft },
-                                )),
-                        )
-                        .child(text(hint.into(), 10.5, look.soft).mt(px(3.))),
-                );
-            }
             let selected_summary = format!(
                 "Kept selection: {} · {} · {} · {}",
                 lab.draft.source.label(),
@@ -2213,6 +2327,7 @@ impl Desktop {
                 Some(kind) if recovery.from_conversation => {
                     format!("{} (voice conversation)", kind.label())
                 }
+                Some(model::ErrorKind::Busy) => "Preview unavailable".into(),
                 Some(kind) => kind.label().to_owned(),
                 None => "No active voice error".into(),
             };
@@ -2269,7 +2384,7 @@ impl Desktop {
                         )
                         .child(retry_button),
                 )
-                .child(legend)
+                .child(recovery_wave(&bars, look.soft))
                 .child(text(selected_summary, 11.2, look.soft).mt(px(8.)))
         });
         let current_revision = self.state.connection.revision();
@@ -2281,48 +2396,33 @@ impl Desktop {
                     && selected_route.as_ref() == Some(&pending.route)
             })
             .map(|pending| {
-            let cloud = pending.route.cloud;
-            let company = match cloud {
-                Cloud::GeminiLive => "Google",
-                Cloud::OpenaiRealtime => "OpenAI",
-            };
-            let account = pending.route
-                .label
-                .as_deref()
-                .map_or_else(String::new, |name| format!(" (API key profile “{name}”)"));
-            div()
-                .scene_probe("voice-lab-disclosure")
-                .mt(px(11.))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(
-                    text(
-                        format!("Hearing a {} voice sends only this sample line to {company} on your account{account} and may be billed. No Session content, screen or microphone is sent.", cloud.label()),
-                        12.,
-                        look.warn,
-                    )
-                    .flex_1()
-                    .min_w_0(),
-                )
-                .child(
-                    control(
-                        "voice-lab-allow-cloud",
-                        div().child("Allow cloud preview").into_any_element(),
-                        format!("Allow {} preview", cloud.label()),
-                        None,
-                        Action::AllowCloud,
-                    )
-                    .flex_none()
-                    .h(px(30.))
-                    .px(px(12.))
+                let cloud = pending.route.cloud;
+                let detail = disclosure_text(cloud, pending.route.label.as_deref());
+                div()
+                    .scene_probe("voice-lab-disclosure")
+                    .mt(px(11.))
                     .flex()
                     .items_center()
-                    .rounded(px(9.))
-                    .bg(look.quiet)
-                    .text_color(look.ink),
-                )
-        });
+                    .gap(px(12.))
+                    .child(text(detail, 12., look.warn).flex_1().min_w_0())
+                    .child(
+                        control(
+                            "voice-lab-allow-cloud",
+                            div().child("Allow cloud preview").into_any_element(),
+                            format!("Allow {} preview", cloud.label()),
+                            None,
+                            Action::AllowCloud,
+                        )
+                        .flex_none()
+                        .h(px(30.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(9.))
+                        .bg(look.quiet)
+                        .text_color(look.ink),
+                    )
+            });
 
         let mut tabs = div()
             .id("voice-lab-tabs")
@@ -2660,201 +2760,174 @@ impl Desktop {
             };
 
         let mut provider_shortcuts = None;
-        let mut bodies = Vec::new();
-        for &tab in &shown {
-            let mut body = div().flex().flex_col();
-            if wide {
+        let tab = lab.tab;
+        let mut body = div().flex().flex_col();
+        match tab {
+            Tab::Voice => {
                 body = body.child(
                     div()
-                        .id(gpui::SharedString::from(format!(
-                            "voice-lab-heading-{}",
-                            tab.label().to_lowercase()
-                        )))
-                        .role(Role::Heading)
-                        .mt(px(if tab == Tab::Voice { 14. } else { 22. }))
-                        .mb(px(10.))
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(look.ink)
-                        .child(if tab == Tab::Voice {
-                            "Voices"
-                        } else {
-                            tab.label()
-                        }),
-                );
-            }
-            match tab {
-                Tab::Voice => {
-                    body = body.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(7.))
-                            .mb(px(12.))
-                            .child(
-                                text("Voice source".into(), 13., look.ink)
-                                    .font_weight(FontWeight::MEDIUM),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(dropdown(
-                                        "voice-lab-locale",
-                                        "Language",
-                                        Menu::Locale,
-                                        Locale::ALL
-                                            .into_iter()
-                                            .map(|locale| {
-                                                (
-                                                    locale.tag().into(),
-                                                    locale.label().into(),
-                                                    lab.draft.locale == locale,
-                                                    Action::Locale(locale),
-                                                )
-                                            })
-                                            .collect(),
-                                    ))
-                                    .child(dropdown(
-                                        "voice-lab-source",
-                                        "Voice source",
-                                        Menu::Source,
-                                        offered
-                                            .iter()
-                                            .copied()
-                                            .map(|source| {
-                                                (
-                                                    format!("{source:?}").to_lowercase(),
-                                                    source.label().into(),
-                                                    lab.draft.source == source,
-                                                    Action::Source(source),
-                                                )
-                                            })
-                                            .collect(),
-                                    )),
-                            ),
-                    );
-                    let mut provider_strip = div()
-                        .id("voice-lab-provider-strip")
-                        .scene_probe("voice-lab-provider-strip")
-                        .role(Role::Group)
-                        .aria_label("Voice provider")
                         .flex()
-                        .flex_wrap()
                         .items_center()
-                        .gap(px(6.))
-                        .mb(px(10.));
-                    for source in Source::ALL {
-                        let active = lab.draft.source == source;
-                        let key = format!("{source:?}").to_lowercase();
-                        let pill_id = format!("voice-lab-provider-{key}");
-                        let available = offered.contains(&source);
-                        if available {
-                            provider_strip = provider_strip.child(
-                                control(
-                                    &pill_id,
-                                    div().child(source.label()).into_any_element(),
-                                    source.label().into(),
-                                    Some(active),
-                                    Action::Source(source),
-                                )
-                                .h(px(28.))
-                                .px(px(10.))
+                        .justify_between()
+                        .gap(px(7.))
+                        .mb(px(12.))
+                        .child(
+                            text("Voice source".into(), 13., look.ink)
+                                .font_weight(FontWeight::MEDIUM),
+                        )
+                        .child(
+                            div()
                                 .flex()
                                 .items_center()
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(if active {
-                                    look.selected_border
-                                } else {
-                                    look.row_border
-                                })
-                                .bg(if active {
-                                    look.selected
-                                } else {
-                                    look.quiet.into()
-                                })
-                                .shadow(Vec::new())
-                                .font_weight(if active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_size(px(12.))
-                                .text_color(if active {
-                                    look.ink
-                                } else {
-                                    look.soft
-                                }),
-                            );
-                        } else {
-                            let reason = cloud_source_issue(
-                                source,
-                                voice_ready,
-                                configured_cloud,
-                                &voice_issue,
+                                .gap(px(8.))
+                                .child(dropdown(
+                                    "voice-lab-locale",
+                                    "Language",
+                                    Menu::Locale,
+                                    Locale::ALL
+                                        .into_iter()
+                                        .map(|locale| {
+                                            (
+                                                locale.tag().into(),
+                                                locale.label().into(),
+                                                lab.draft.locale == locale,
+                                                Action::Locale(locale),
+                                            )
+                                        })
+                                        .collect(),
+                                ))
+                                .child(dropdown(
+                                    "voice-lab-source",
+                                    "Voice source",
+                                    Menu::Source,
+                                    offered
+                                        .iter()
+                                        .copied()
+                                        .map(|source| {
+                                            (
+                                                format!("{source:?}").to_lowercase(),
+                                                source.label().into(),
+                                                lab.draft.source == source,
+                                                Action::Source(source),
+                                            )
+                                        })
+                                        .collect(),
+                                )),
+                        ),
+                );
+                let mut provider_strip = div()
+                    .id("voice-lab-provider-strip")
+                    .scene_probe("voice-lab-provider-strip")
+                    .role(Role::Group)
+                    .aria_label("Voice provider")
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .mb(px(10.));
+                for source in Source::ALL {
+                    let active = lab.draft.source == source;
+                    let key = format!("{source:?}").to_lowercase();
+                    let pill_id = format!("voice-lab-provider-{key}");
+                    let available = offered.contains(&source);
+                    if available {
+                        provider_strip = provider_strip.child(
+                            control(
+                                &pill_id,
+                                div().child(source.label()).into_any_element(),
+                                source.label().into(),
+                                Some(active),
+                                Action::Source(source),
                             )
-                            .unwrap_or_else(|| voice_issue.clone());
-                            provider_strip = provider_strip.child(
-                                gpui_view::disabled_button(
-                                    pill_id,
-                                    source.label(),
-                                    format!("{}: {reason}", source.label()),
-                                )
-                                .h(px(28.))
-                                .px(px(10.))
-                                .rounded(px(8.))
-                                .opacity(0.45)
-                                .tooltip(super::icons::hint(&reason, palette)),
-                            );
-                        }
+                            .h(px(28.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(if active {
+                                look.selected_border
+                            } else {
+                                look.row_border
+                            })
+                            .bg(if active {
+                                look.selected
+                            } else {
+                                look.quiet.into()
+                            })
+                            .shadow(Vec::new())
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_size(px(12.))
+                            .text_color(if active {
+                                look.ink
+                            } else {
+                                look.soft
+                            }),
+                        );
+                    } else {
+                        let reason =
+                            cloud_source_issue(source, voice_ready, configured_cloud, &voice_issue)
+                                .unwrap_or_else(|| voice_issue.clone());
+                        provider_strip = provider_strip.child(
+                            gpui_view::disabled_button(
+                                pill_id,
+                                source.label(),
+                                format!("{}: {reason}", source.label()),
+                            )
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .opacity(0.45)
+                            .tooltip(super::icons::hint(&reason, palette)),
+                        );
                     }
-                    let mut list = div()
-                        .id("voice-lab-voices")
-                        .role(Role::List)
-                        .aria_label("Voices")
-                        .flex()
-                        .flex_col()
-                        .gap(px(ROW_GAP))
-                        .max_h(px(
-                            if wide { 5. } else { VISIBLE_ROWS } * (ROW + ROW_GAP) - ROW_GAP
-                        ))
-                        .overflow_y_scroll()
-                        .track_scroll(&host.voices);
-                    let selected_voice = lab.draft.voice();
-                    let rows = host.voice_rows();
-                    let empty = rows.is_empty();
-                    host.reveal_selected();
-                    for (index, (id, title, note)) in rows.into_iter().enumerate() {
-                        let selected = selected_voice == Some(id.as_str());
-                        let row_playing = lab.is_playing_voice(&id);
-                        let live = row_playing && !bars.is_empty();
-                        let sign = if live {
-                            Some(&bars)
-                        } else {
-                            host.heard(&id, lab.draft.persona, lab.draft.locale)
-                        }
-                        .map(|bars| {
-                            bars.chunks(model::BARS / 12)
-                                .map(|chunk| chunk.iter().copied().fold(0., f32::max))
-                                .collect()
-                        });
-                        list = list.child(row(
-                            format!("voice-lab-voice-{index}"),
-                            title,
-                            note,
-                            selected,
-                            row_playing,
-                            Action::Voice(id.clone()),
-                            Some(Action::PreviewVoice(id)),
-                            sign,
-                        ));
+                }
+                let mut list = div()
+                    .id("voice-lab-voices")
+                    .role(Role::List)
+                    .aria_label("Voices")
+                    .flex()
+                    .flex_col()
+                    .gap(px(ROW_GAP))
+                    .max_h(px(VISIBLE_ROWS * (ROW + ROW_GAP) - ROW_GAP))
+                    .overflow_y_scroll()
+                    .track_scroll(&host.voices);
+                let selected_voice = lab.draft.voice();
+                let rows = host.voice_rows();
+                let empty = rows.is_empty();
+                host.reveal_selected();
+                for (index, (id, title, note)) in rows.into_iter().enumerate() {
+                    let selected = selected_voice == Some(id.as_str());
+                    let row_playing = lab.is_playing_voice(&id);
+                    let live = row_playing && !bars.is_empty();
+                    let sign = if live {
+                        Some(&bars)
+                    } else {
+                        host.heard(&id, lab.draft.persona, lab.draft.locale)
                     }
-                    provider_shortcuts = Some(provider_strip.mt(px(10.)));
-                    body = body.child(div().scene_probe("voice-lab-voices").child(list));
-                    let note = match lab.draft.source {
+                    .map(|bars| {
+                        bars.chunks(model::BARS / 12)
+                            .map(|chunk| chunk.iter().copied().fold(0., f32::max))
+                            .collect()
+                    });
+                    list = list.child(row(
+                        format!("voice-lab-voice-{index}"),
+                        title,
+                        note,
+                        selected,
+                        row_playing,
+                        Action::Voice(id.clone()),
+                        Some(Action::PreviewVoice(id)),
+                        sign,
+                    ));
+                }
+                provider_shortcuts = Some(provider_strip.mt(px(10.)));
+                body = body.child(div().scene_probe("voice-lab-voices").child(list));
+                let note = match lab.draft.source {
                     Source::Device if empty => format!("No {} voice is installed on this Mac. Add one in System Settings › Accessibility › Spoken Content, then reopen Voice & audio.", lab.draft.locale.label()),
                     Source::Device => "Mac voices play samples and speak Live control replies on this device without opening a cloud route. Session voice chat stays off until you choose a cloud provider.".into(),
                     Source::GeminiLive | Source::OpenaiRealtime if !voice_ready => {
@@ -2875,37 +2948,37 @@ impl Desktop {
                         )
                     }
                 };
-                    body = body.child(
-                        div()
-                            .scene_probe("voice-lab-source-note")
-                            .mt(px(10.))
-                            .text_size(px(11.7))
-                            .line_height(px(17.))
-                            .text_color(look.soft)
-                            .child(note),
-                    );
-                    if let Some(cloud) = lab.draft.source.cloud() {
-                        let profile_label = configured_profile
-                            .as_deref()
-                            .unwrap_or("Not set")
-                            .to_owned();
-                        let routes = caps.and_then(|caps| caps.voice_routes.as_ref());
-                        let directory_note = if routes.is_some() {
-                            "Choose the account for previews and the next conversation.".to_owned()
-                        } else if voice_ready {
-                            format!("{} API key from ycoding.json · read-only", cloud.label())
-                        } else {
-                            voice_issue.clone()
-                        };
-                        let key = configured_profile
-                            .clone()
-                            .unwrap_or_else(|| "the configured profile".into());
-                        let company = match cloud {
-                            Cloud::GeminiLive => "Google",
-                            Cloud::OpenaiRealtime => "OpenAI",
-                        };
-                        let live = lab.draft.live_cloud;
-                        let switch_body = div()
+                body = body.child(
+                    div()
+                        .scene_probe("voice-lab-source-note")
+                        .mt(px(10.))
+                        .text_size(px(11.7))
+                        .line_height(px(17.))
+                        .text_color(look.soft)
+                        .child(note),
+                );
+                if let Some(cloud) = lab.draft.source.cloud() {
+                    let profile_label = configured_profile
+                        .as_deref()
+                        .unwrap_or("Not set")
+                        .to_owned();
+                    let routes = caps.and_then(|caps| caps.voice_routes.as_ref());
+                    let directory_note = if routes.is_some() {
+                        "Choose the account for previews and the next conversation.".to_owned()
+                    } else if voice_ready {
+                        format!("{} API key from ycoding.json · read-only", cloud.label())
+                    } else {
+                        voice_issue.clone()
+                    };
+                    let key = configured_profile
+                        .clone()
+                        .unwrap_or_else(|| "the configured profile".into());
+                    let company = match cloud {
+                        Cloud::GeminiLive => "Google",
+                        Cloud::OpenaiRealtime => "OpenAI",
+                    };
+                    let live = lab.draft.live_cloud;
+                    let switch_body = div()
                         .flex()
                         .items_center()
                         .gap(px(12.))
@@ -2956,156 +3029,149 @@ impl Desktop {
                                 .child(div().size(px(16.)).rounded_full().bg(look.ink)),
                         )
                         .into_any_element();
-                        let switch_label =
-                            format!("Speak Live control summaries with {}", cloud.label());
-                        let live_switch = if voice_ready {
-                            control(
-                                "voice-lab-live-cloud",
-                                switch_body,
-                                switch_label,
-                                Some(live),
-                                Action::LiveCloud(!live),
-                            )
-                        } else {
-                            gpui_view::disabled_button(
-                                "voice-lab-live-cloud".into(),
-                                "",
-                                format!("{switch_label}: {voice_issue}"),
-                            )
-                            .child(switch_body)
-                            .opacity(0.5)
-                            .tooltip(super::icons::hint(&voice_issue, palette))
-                        };
-                        body = body
-                            .child(
-                                div()
-                                    .scene_probe("voice-lab-key")
-                                    .mt(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .child(
-                                                text("API key".into(), 13., look.ink)
-                                                    .font_weight(FontWeight::MEDIUM),
-                                            )
-                                            .child(
-                                                text(directory_note, 11.7, look.soft)
-                                                    .id("voice-lab-key-note")
-                                                    .scene_probe("voice-lab-key-note"),
-                                            ),
-                                    )
-                                    .child(if let Some(routes) = routes {
-                                        dropdown(
-                                            "voice-lab-profile",
-                                            "Voice account",
-                                            Menu::Account,
-                                            routes
-                                                .choices
-                                                .iter()
-                                                .filter(|row| row.provider == cloud.integration())
-                                                .enumerate()
-                                                .map(|(index, row)| {
-                                                    let selected = selected_route
-                                                        .as_ref()
-                                                        .is_some_and(|route| route.matches(row));
-                                                    (
-                                                        index.to_string(),
-                                                        format!("{} · {}", row.label, row.model),
-                                                        selected,
-                                                        Action::Account(row.clone()),
-                                                    )
-                                                })
-                                                .collect(),
+                    let switch_label =
+                        format!("Speak Live control summaries with {}", cloud.label());
+                    let live_switch = if voice_ready {
+                        control(
+                            "voice-lab-live-cloud",
+                            switch_body,
+                            switch_label,
+                            Some(live),
+                            Action::LiveCloud(!live),
+                        )
+                    } else {
+                        gpui_view::disabled_button(
+                            "voice-lab-live-cloud".into(),
+                            "",
+                            format!("{switch_label}: {voice_issue}"),
+                        )
+                        .child(switch_body)
+                        .opacity(0.5)
+                        .tooltip(super::icons::hint(&voice_issue, palette))
+                    };
+                    body = body
+                        .child(
+                            div()
+                                .scene_probe("voice-lab-key")
+                                .mt(px(14.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .child(
+                                            text("API key".into(), 13., look.ink)
+                                                .font_weight(FontWeight::MEDIUM),
                                         )
+                                        .child(
+                                            text(directory_note, 11.7, look.soft)
+                                                .id("voice-lab-key-note")
+                                                .scene_probe("voice-lab-key-note"),
+                                        ),
+                                )
+                                .child(if let Some(routes) = routes {
+                                    dropdown(
+                                        "voice-lab-profile",
+                                        "Voice account",
+                                        Menu::Account,
+                                        routes
+                                            .choices
+                                            .iter()
+                                            .filter(|row| row.provider == cloud.integration())
+                                            .enumerate()
+                                            .map(|(index, row)| {
+                                                let selected = selected_route
+                                                    .as_ref()
+                                                    .is_some_and(|route| route.matches(row));
+                                                (
+                                                    index.to_string(),
+                                                    format!("{} · {}", row.label, row.model),
+                                                    selected,
+                                                    Action::Account(row.clone()),
+                                                )
+                                            })
+                                            .collect(),
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    div()
+                                        .id("voice-lab-profile")
+                                        .scene_probe("voice-lab-profile")
+                                        .h(px(29.))
+                                        .px(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(look.row_border)
+                                        .bg(look.quiet)
+                                        .text_size(px(12.5))
+                                        .text_color(if voice_ready { look.ink } else { look.soft })
+                                        .when(!voice_ready, |badge| {
+                                            badge
+                                                .opacity(0.7)
+                                                .tooltip(super::icons::hint(&voice_issue, palette))
+                                        })
+                                        .child(profile_label)
                                         .into_any_element()
-                                    } else {
-                                        div()
-                                            .id("voice-lab-profile")
-                                            .scene_probe("voice-lab-profile")
-                                            .h(px(29.))
-                                            .px(px(10.))
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(8.))
-                                            .border_1()
-                                            .border_color(look.row_border)
-                                            .bg(look.quiet)
-                                            .text_size(px(12.5))
-                                            .text_color(if voice_ready {
-                                                look.ink
-                                            } else {
-                                                look.soft
-                                            })
-                                            .when(!voice_ready, |badge| {
-                                                badge.opacity(0.7).tooltip(super::icons::hint(
-                                                    &voice_issue,
-                                                    palette,
-                                                ))
-                                            })
-                                            .child(profile_label)
-                                            .into_any_element()
-                                    }),
-                            )
-                            .child(
-                                live_switch
-                                    .role(Role::Switch)
-                                    .mt(px(12.))
-                                    .w_full()
-                                    .px(px(13.))
-                                    .py(px(10.))
-                                    .rounded(px(12.))
-                                    .border_1()
-                                    .border_color(look.row_border)
-                                    .shadow(Vec::new())
-                                    .font_weight(FontWeight::NORMAL)
-                                    .bg(if live && voice_ready {
-                                        look.selected
-                                    } else {
-                                        look.quiet.into()
-                                    })
-                                    .text_color(look.ink),
-                            );
-                    }
-                }
-                Tab::Persona => {
-                    body = body.child(
-                        div()
-                            .mb(px(12.))
-                            .text_size(px(13.))
-                            .line_height(px(20.))
-                            .text_color(look.soft)
-                            .child(
-                                "Choose how YCoding replies. Hear the same task in three styles.",
-                            ),
-                    );
-                    let mut list = div().flex().flex_col().gap(px(6.));
-                    for persona in Persona::ALL {
-                        list = list.child(
-                            row(
-                                format!("voice-lab-persona-{}", persona.label().to_lowercase()),
-                                persona.label().into(),
-                                persona.summary().into(),
-                                lab.draft.persona == persona,
-                                lab.is_playing_persona(persona),
-                                Action::Persona(persona),
-                                None,
-                                None,
-                            )
-                            .min_h(px(71.)),
+                                }),
+                        )
+                        .child(
+                            live_switch
+                                .role(Role::Switch)
+                                .mt(px(12.))
+                                .w_full()
+                                .px(px(13.))
+                                .py(px(10.))
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(look.row_border)
+                                .shadow(Vec::new())
+                                .font_weight(FontWeight::NORMAL)
+                                .bg(if live && voice_ready {
+                                    look.selected
+                                } else {
+                                    look.quiet.into()
+                                })
+                                .text_color(look.ink),
                         );
-                    }
-                    body = body.child(list).child(
+                }
+            }
+            Tab::Persona => {
+                body = body.child(
+                    div()
+                        .mb(px(12.))
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(look.soft)
+                        .child("Choose how YCoding replies. Hear the same task in three styles."),
+                );
+                let mut list = div().flex().flex_col().gap(px(6.));
+                for persona in Persona::ALL {
+                    list = list.child(
+                        row(
+                            format!("voice-lab-persona-{}", persona.label().to_lowercase()),
+                            persona.label().into(),
+                            persona.summary().into(),
+                            lab.draft.persona == persona,
+                            lab.is_playing_persona(persona),
+                            Action::Persona(persona),
+                            None,
+                            None,
+                        )
+                        .min_h(px(71.)),
+                    );
+                }
+                body = body.child(list).child(
                     div()
                         .mt(px(10.))
                         .text_size(px(11.7))
                         .line_height(px(17.))
                         .text_color(look.soft)
                         .child("Persona changes the wording and pace of a reply. Your coding model and permissions stay the same."),
-                ).when(active_screen == Some(VoiceScreen::PersonaAndSounds) && !wide, |body| {
+                ).when(active_screen == Some(VoiceScreen::PersonaAndSounds), |body| {
                     body.child(
                         div()
                             .id("voice-lab-sounds-summary")
@@ -3150,70 +3216,68 @@ impl Desktop {
                             ),
                     )
                 });
-                }
-                Tab::Sounds => {
-                    body = body.child(
-                        div()
-                            .mb(px(12.))
-                            .text_size(px(13.))
-                            .line_height(px(20.))
-                            .text_color(look.soft)
-                            .child("Pick a sound for Live control, then try each cue below."),
-                    );
-                    let mut list = div().flex().flex_col().gap(px(6.));
-                    for cue in Cue::ALL {
-                        list = list.child(row(
-                            format!("voice-lab-cue-{}", cue.label().to_lowercase()),
-                            cue.label().into(),
-                            cue.summary().into(),
-                            lab.draft.cue == cue,
-                            lab.is_playing_cue(cue),
-                            Action::Cue(cue),
-                            None,
-                            None,
-                        ));
-                    }
-                    let mut tries = div().mt(px(15.)).grid().grid_cols(3).gap(px(7.));
-                    for kind in CueKind::ALL {
-                        let id = format!("voice-lab-try-{}", kind.label().to_lowercase());
-                        tries = tries.child(if lab.draft.cue == Cue::Off {
-                            gpui_view::disabled_button(
-                                id,
-                                kind.label(),
-                                format!("Play {} cue", kind.label()),
-                            )
-                            .h(px(34.))
-                            .opacity(0.45)
-                        } else {
-                            control(
-                                &id,
-                                div()
-                                    .child(format!("▶  {}", kind.label()))
-                                    .into_any_element(),
-                                format!("Play {} cue", kind.label()),
-                                None,
-                                Action::Try(kind),
-                            )
-                            .h(px(34.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .bg(look.quiet)
-                            .text_size(px(12.))
-                            .text_color(look.ink)
-                        });
-                    }
-                    body = body.child(list).child(tries).child(
-                        cues_note()
-                            .mt(px(10.))
-                            .text_size(px(11.7))
-                            .line_height(px(17.))
-                            .text_color(look.soft),
-                    );
-                }
             }
-            bodies.push((tab, body));
+            Tab::Sounds => {
+                body = body.child(
+                    div()
+                        .mb(px(12.))
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(look.soft)
+                        .child("Pick a sound for Live control, then try each cue below."),
+                );
+                let mut list = div().flex().flex_col().gap(px(6.));
+                for cue in Cue::ALL {
+                    list = list.child(row(
+                        format!("voice-lab-cue-{}", cue.label().to_lowercase()),
+                        cue.label().into(),
+                        cue.summary().into(),
+                        lab.draft.cue == cue,
+                        lab.is_playing_cue(cue),
+                        Action::Cue(cue),
+                        None,
+                        None,
+                    ));
+                }
+                let mut tries = div().mt(px(15.)).grid().grid_cols(3).gap(px(7.));
+                for kind in CueKind::ALL {
+                    let id = format!("voice-lab-try-{}", kind.label().to_lowercase());
+                    tries = tries.child(if lab.draft.cue == Cue::Off {
+                        gpui_view::disabled_button(
+                            id,
+                            kind.label(),
+                            format!("Play {} cue", kind.label()),
+                        )
+                        .h(px(34.))
+                        .opacity(0.45)
+                    } else {
+                        control(
+                            &id,
+                            div()
+                                .child(format!("▶  {}", kind.label()))
+                                .into_any_element(),
+                            format!("Play {} cue", kind.label()),
+                            None,
+                            Action::Try(kind),
+                        )
+                        .h(px(34.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .bg(look.quiet)
+                        .text_size(px(12.))
+                        .text_color(look.ink)
+                    });
+                }
+                body = body.child(list).child(tries).child(
+                    cues_note()
+                        .mt(px(10.))
+                        .text_size(px(11.7))
+                        .line_height(px(17.))
+                        .text_color(look.soft),
+                );
+            }
         }
         let speed = (lab.tab != Tab::Sounds && lab.draft.speed_supported()).then(|| {
             let value = lab.draft.speed;
@@ -3308,50 +3372,16 @@ impl Desktop {
             .overflow_y_scroll()
             .px(px(inset))
             .pb(px(if compact { 13. } else { 16. }));
-        let content = if wide {
-            let (voices, others): (Vec<_>, Vec<_>) =
-                bodies.into_iter().partition(|(tab, _)| *tab == Tab::Voice);
-            content.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(58.))
-                    .w_full()
-                    .max_w(px(PAGE_WIDTH))
-                    .mx_auto()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .children(voices.into_iter().map(|(_, body)| body))
-                            .children(provider_shortcuts),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .pt(px(14.))
-                            .child(hero)
-                            .children(provider_focus_card)
-                            .children(recovery_panel)
-                            .children(error)
-                            .children(disclosure)
-                            .children(speed)
-                            .children(others.into_iter().map(|(_, body)| body)),
-                    ),
-            )
-        } else {
-            content
-                .child(hero)
-                .children(provider_focus_card)
-                .children(recovery_panel)
-                .children(error)
-                .children(disclosure)
-                .child(tabs)
-                .children(bodies.into_iter().map(|(_, body)| body))
-                .children(speed)
-                .children(provider_shortcuts)
-        };
+        let content = content
+            .child(hero)
+            .children(provider_focus_card)
+            .children(recovery_panel)
+            .children(error)
+            .children(disclosure)
+            .child(tabs)
+            .child(body)
+            .children(speed)
+            .children(provider_shortcuts);
         let footer = div()
             .scene_probe("voice-lab-footer")
             .flex()
@@ -3792,35 +3822,11 @@ impl Desktop {
             )
             .child(actions);
 
-        let body = div()
-            .flex_1()
-            .min_h_0()
-            .px(px(inset))
-            .pb(px(if compact { 13. } else { 16. }))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(12.))
-            .child(card)
-            .when_some(self.voice.gate.as_ref(), |body, (_, gate)| {
-                body.child(self.gate_strip(gate, palette))
-            })
-            .child(
-                div()
-                    .id("voice-conversation-note")
-                    .scene_probe("voice-conversation-note")
-                    .text_size(px(12.))
-                    .text_color(if view.is_error { look.warn } else { look.soft })
-                    .child({
-                        let note = if !voice_ready && !active && !view.is_error && scope.is_some() {
-                            voice_issue.clone()
-                        } else {
-                            view.note.to_owned()
-                        };
-                        crate::gpui_view::spoken(Role::Label, note.clone(), note)
-                    }),
-            );
-
+        let note = if !voice_ready && !active && !view.is_error && scope.is_some() {
+            voice_issue.clone()
+        } else {
+            view.note.to_owned()
+        };
         let footer = div()
             .scene_probe("voice-lab-footer")
             .flex()
@@ -3865,6 +3871,87 @@ impl Desktop {
                 .font_weight(FontWeight::MEDIUM)
                 .bg(look.primary)
                 .text_color(look.primary_ink),
+            );
+
+        if f32::from(viewport.width) >= WIDE_PAGE {
+            return div()
+                .id("voice-lab")
+                .scene_probe("voice-lab")
+                .role(Role::Group)
+                .aria_label(VoiceScreen::VoiceConversation.title())
+                .track_focus(&host.focus)
+                .occlude()
+                .absolute()
+                .inset_0()
+                .flex()
+                .bg(rgb(palette.canvas))
+                .text_color(look.ink)
+                .child(self.access_nav(112, true, palette))
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(16.))
+                        .p(px(48.))
+                        .child(panels::caps("Audio & access", palette))
+                        .child(
+                            div()
+                                .id("voice-lab-title")
+                                .role(Role::Heading)
+                                .text_size(px(28.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.ink))
+                                .child(VoiceScreen::VoiceConversation.title()),
+                        )
+                        .child(
+                            card.flex_none()
+                                .bg(rgb(palette.sheet))
+                                .border_color(rgb(palette.divider)),
+                        )
+                        .when_some(self.voice.gate.as_ref(), |page, (_, gate)| {
+                            page.child(self.gate_strip(gate, palette))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(crate::gpui_view::spoken(Role::Label, note.clone(), note)),
+                        )
+                        .child(
+                            footer
+                                .justify_start()
+                                .px_0()
+                                .py_0()
+                                .border_t_0()
+                                .bg(gpui::transparent_black()),
+                        ),
+                )
+                .into_any_element();
+        }
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .px(px(inset))
+            .pb(px(if compact { 13. } else { 16. }))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(12.))
+            .child(card)
+            .when_some(self.voice.gate.as_ref(), |body, (_, gate)| {
+                body.child(self.gate_strip(gate, palette))
+            })
+            .child(
+                div()
+                    .id("voice-conversation-note")
+                    .scene_probe("voice-conversation-note")
+                    .text_size(px(12.))
+                    .text_color(if view.is_error { look.warn } else { look.soft })
+                    .child(crate::gpui_view::spoken(
+                        Role::Label,
+                        note.clone(),
+                        note.clone(),
+                    )),
             );
 
         let sheet = div()
@@ -4023,5 +4110,20 @@ fn cues_note() -> gpui::Stateful<gpui::Div> {
         .child(text)
 }
 
+mod page;
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod voice_card_tests {
+    use super::*;
+
+    #[test]
+    fn leaving_the_voice_page_ends_the_card_sample() {
+        assert!(card_stays(Page::Settings, 56, false));
+        assert!(!card_stays(Page::Settings, 55, false));
+        assert!(!card_stays(Page::Settings, 56, true));
+        assert!(!card_stays(Page::Chat, 56, false));
+    }
+}

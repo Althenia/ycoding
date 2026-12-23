@@ -41,6 +41,8 @@ pub const EXIT_USAGE: u8 = 2;
 pub const USAGE: &str = "\
 Usage: ycoding-runtime [serve] [--hostname <host>] [--port <port>] [--service | --stdio] [--cors <origin>] [--meeting]
        ycoding-runtime compact
+       ycoding-runtime harness status
+       ycoding-runtime harness restore
        ycoding-runtime harness report <paired-json-file>
        ycoding-runtime harness validate <user|repository> <resource> <before-file> <after-file>
        ycoding-runtime harness adopt <user|repository> <resource> <before-file> <after-file>
@@ -246,6 +248,10 @@ pub enum Parsed {
     Paths(String),
     Compact(Storage),
     HarnessReport(PathBuf),
+    HarnessLessons {
+        roots: Box<config::Roots>,
+        restore: bool,
+    },
     HarnessPluginInit {
         roots: Box<config::Roots>,
         identity: String,
@@ -291,13 +297,21 @@ pub fn parse_launch(
                     .to_string()
             })
     };
+    let lessons = match args {
+        [group, action] if group == "harness" && action == "status" => Some(false),
+        [group, action] if group == "harness" && action == "restore" => Some(true),
+        _ => None,
+    };
     let plugin_init = match args {
         [group, action, identity, binary] if group == "harness" && action == "plugin-init" => {
             Some((identity, binary))
         }
         _ => None,
     };
-    let adoption = if plugin_init.is_none() && args.first().is_some_and(|arg| arg == "harness") {
+    let adoption = if lessons.is_none()
+        && plugin_init.is_none()
+        && args.first().is_some_and(|arg| arg == "harness")
+    {
         match args {
             [_, action, scope, path, before, after]
                 if matches!(action.as_str(), "adopt" | "validate")
@@ -460,6 +474,12 @@ pub fn parse_launch(
         roots
             .migrate_legacy(&channel, &environment)
             .map_err(message)?;
+    }
+    if let Some(restore) = lessons {
+        return Ok(Parsed::HarnessLessons {
+            roots: Box::new(roots),
+            restore,
+        });
     }
     if let Some((identity, binary)) = plugin_init {
         return Ok(Parsed::HarnessPluginInit {
@@ -634,7 +654,7 @@ async fn build_services(
     identity: Identity,
     ready: Option<see::sync::Receiver<bool>>,
 ) -> Result<Services, LaunchError> {
-    let core = crate::Core::production_with_recovery(
+    let mut core = crate::Core::production_with_recovery(
         owner,
         client,
         crate::Production {
@@ -685,6 +705,7 @@ async fn build_services(
     )
     .await
     .map_err(LaunchError::Production)?;
+    core.launch_mode = config.mode;
     Ok(Services {
         identity,
         auth: LocalAuth::with_password(config.password.clone()),
@@ -1063,16 +1084,7 @@ fn run_bootstrap(
         }
     };
     startup_stage("store_open", open_started);
-    let store_probe = crate::liveness::register_probe("store", {
-        let client = store.client();
-        Arc::new(move |bound| {
-            if client.is_fenced() {
-                Some("store_fenced")
-            } else {
-                client.writer_stalled(bound).then_some("writer_stalled")
-            }
-        })
-    });
+    let store_probe = crate::liveness::register_store_probe(store.client());
     let attached = diagnostics
         .attach_events(ycoding_core::event_feed::Feed::attach(&store.client()))
         .map_err(message);

@@ -87,102 +87,106 @@ impl PluginFixture {
         });
     }
     fn report_console_snapshot(&self) {
-        let fields = |pairs: Vec<(&str, ui::DisplayValue)>| {
-            ui::DisplayValue::Fields(pairs.into_iter().map(|(k, v)| (k.into(), v)).collect())
-        };
-        let text = |value: &str| ui::DisplayValue::Text(value.into());
-        let mut sections = BTreeMap::new();
-        sections.insert(
-            "Agents".into(),
-            ui::DisplayValue::List(vec![fields(vec![
-                ("name", text("build-agent")),
-                ("description", text("Default agent")),
-            ])]),
-        );
-        sections.insert(
-            "Skills".into(),
-            ui::DisplayValue::List(vec![
-                fields(vec![
-                    ("id", text("skill-a")),
-                    ("name", text("Skill A")),
-                    ("description", text("Checks build rules")),
-                    ("source", text("project")),
-                    ("scope", text("project")),
-                    ("slash", ui::DisplayValue::Flag(true)),
-                    ("autoinvoke", ui::DisplayValue::Flag(true)),
-                ]),
-                fields(vec![
-                    ("id", text("skill-c")),
-                    ("name", text("Skill C")),
-                    ("description", text("Built-in helper")),
-                    ("source", text("builtin")),
-                    ("scope", text("global")),
-                    ("autoinvoke", ui::DisplayValue::Flag(false)),
-                ]),
-            ]),
-        );
-        sections.insert(
-            "Session skills".into(),
-            ui::DisplayValue::List(vec![
-                fields(vec![
-                    ("id", text("skill-a")),
-                    ("name", text("Skill A")),
-                    ("state", text("active")),
-                    ("activatedBy", text("tool")),
-                    (
-                        "conflicts",
-                        ui::DisplayValue::List(vec![fields(vec![
-                            ("type", text("skill")),
-                            ("id", text("skill-b")),
-                            ("name", text("Skill B")),
-                        ])]),
-                    ),
-                ]),
-                fields(vec![
-                    ("id", text("skill-b")),
-                    ("name", text("Skill B")),
-                    ("state", text("active")),
-                    ("activatedBy", text("reference")),
-                    (
-                        "conflicts",
-                        ui::DisplayValue::List(vec![fields(vec![
-                            ("type", text("skill")),
-                            ("id", text("skill-a")),
-                            ("name", text("Skill A")),
-                        ])]),
-                    ),
-                ]),
-            ]),
-        );
-        sections.insert(
-            "Plugins".into(),
-            ui::DisplayValue::List(vec![
-                fields(vec![
-                    ("id", text("synthetic-z")),
-                    ("kind", text("builtin")),
-                    (
-                        "tools",
-                        ui::DisplayValue::List(vec![text("shell"), text("read_file")]),
-                    ),
-                ]),
-                fields(vec![
-                    ("id", text("synthetic-a")),
-                    ("kind", text("extension")),
-                    ("tools", ui::DisplayValue::List(vec![text("docs.search")])),
-                ]),
-            ]),
-        );
         Arc::make_mut(&mut *self.state.borrow_mut()).system = Read::Ready(ui::AtRevision {
             revision: REVISION,
-            value: ui::SystemView {
-                source: ui::ModelSource::Session(SESSION_ID.into()),
-                sections,
-                notices: Vec::new(),
-                pairing: None,
-                dots_attachment: None,
-                dots_consent_binding: None,
-            },
+            value: console_view(),
         });
+    }
+}
+
+pub(super) fn console_view() -> ui::SystemView {
+    let fields = |pairs: Vec<(&str, ui::DisplayValue)>| {
+        ui::DisplayValue::Fields(pairs.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    };
+    let text = |value: &str| ui::DisplayValue::Text(value.into());
+    let mut sections = BTreeMap::new();
+    sections.insert(
+        "Agents".into(),
+        ui::DisplayValue::List(vec![fields(vec![
+            ("name", text("build-agent")),
+            ("description", text("Default agent")),
+        ])]),
+    );
+    sections.insert(
+        "Skills".into(),
+        ui::DisplayValue::List(vec![
+            fields(vec![
+                ("id", text("skill-a")),
+                ("name", text("Skill A")),
+                ("description", text("Checks build rules")),
+                ("source", text("project")),
+                ("scope", text("project")),
+                ("slash", ui::DisplayValue::Flag(true)),
+                ("autoinvoke", ui::DisplayValue::Flag(true)),
+            ]),
+            fields(vec![
+                ("id", text("skill-c")),
+                ("name", text("Skill C")),
+                ("description", text("Built-in helper")),
+                ("source", text("builtin")),
+                ("scope", text("global")),
+                ("autoinvoke", ui::DisplayValue::Flag(false)),
+            ]),
+        ]),
+    );
+    sections.insert(
+        "Session skills".into(),
+        ui::DisplayValue::List(vec![
+            fields(vec![
+                ("id", text("skill-a")),
+                ("name", text("Skill A")),
+                ("state", text("active")),
+                ("activatedBy", text("tool")),
+                (
+                    "conflicts",
+                    ui::DisplayValue::List(vec![fields(vec![
+                        ("type", text("skill")),
+                        ("id", text("skill-b")),
+                        ("name", text("Skill B")),
+                    ])]),
+                ),
+            ]),
+            fields(vec![
+                ("id", text("skill-b")),
+                ("name", text("Skill B")),
+                ("state", text("active")),
+                ("activatedBy", text("reference")),
+                (
+                    "conflicts",
+                    ui::DisplayValue::List(vec![fields(vec![
+                        ("type", text("skill")),
+                        ("id", text("skill-a")),
+                        ("name", text("Skill A")),
+                    ])]),
+                ),
+            ]),
+        ]),
+    );
+    sections.insert(
+        "Plugins".into(),
+        ui::DisplayValue::List(vec![
+            fields(vec![
+                ("id", text("synthetic-z")),
+                ("kind", text("builtin")),
+                (
+                    "tools",
+                    ui::DisplayValue::List(vec![text("shell"), text("read_file")]),
+                ),
+            ]),
+            fields(vec![
+                ("id", text("synthetic-a")),
+                ("kind", text("extension")),
+                ("tools", ui::DisplayValue::List(vec![text("docs.search")])),
+            ]),
+        ]),
+    );
+    ui::SystemView {
+        source: ui::ModelSource::Session(SESSION_ID.into()),
+        sections,
+        notices: Vec::new(),
+        pairing: None,
+        dots_attachment: None,
+        dots_consent_binding: None,
     }
 }
 
@@ -328,6 +332,7 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                             }
                             fixture.allow_skill_resolve.set(true);
                             desktop.open_management_screen(105, window, cx);
+                            desktop.management_console.more = true;
                         }
                         8 if count == 5 && matches!(desktop.state.system, Read::Loading) => {
                             fixture.report_console_snapshot();

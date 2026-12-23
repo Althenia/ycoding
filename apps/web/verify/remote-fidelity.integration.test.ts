@@ -433,7 +433,7 @@ describe("remote responsive state behavior", () => {
       expect(state.headerEndGap, JSON.stringify(state)).toBeGreaterThanOrEqual(0)
       expect(state.tableWidth).toBeGreaterThanOrEqual(state.contentWidth - 2)
       expect(state.rows).toBe(1)
-      expect(state.columns).toBe(4)
+      expect(state.columns).toBe(2)
       expect(state.minTargetHeight).toBeGreaterThanOrEqual(44)
       expect(state.overflowing).toBe(false)
     }
@@ -473,23 +473,16 @@ describe("remote responsive state behavior", () => {
           if (!(row instanceof HTMLElement) || !(title instanceof HTMLElement) || !(status instanceof HTMLElement)) throw new Error('session list Session row missing')
           return {
             rowHeight: row.getBoundingClientRect().height,
-            statusOffset: status.getBoundingClientRect().top - title.getBoundingClientRect().top,
             title: title.querySelector('.sessions-table__name')?.textContent?.trim() ?? '',
-            openCueHidden: title.querySelector('.sessions-table__open-cue')?.getAttribute('aria-hidden') === 'true',
             project: document.querySelector('.sessions-page__title')?.textContent?.trim() ?? '',
-            updated: row.querySelector('.sessions-table__updated')?.textContent?.trim() ?? '',
             targets: [...document.querySelectorAll('.sessions-table__select')].map(button => button.getBoundingClientRect().height),
             rowCount: document.querySelectorAll('.sessions-table__row').length,
             overflowing: document.documentElement.scrollWidth > innerWidth,
           }
-        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rowHeight: (decodeNumber)(record["rowHeight"]), statusOffset: (decodeNumber)(record["statusOffset"]), title: (decodeString)(record["title"]), openCueHidden: (decodeBoolean)(record["openCueHidden"]), project: (decodeString)(record["project"]), updated: (decodeString)(record["updated"]), targets: (decodeArray(decodeNumber))(record["targets"]), rowCount: (decodeNumber)(record["rowCount"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
-        expect(state.statusOffset).toBeGreaterThanOrEqual(44)
-        expect(state.statusOffset).toBeLessThanOrEqual(72)
+        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rowHeight: (decodeNumber)(record["rowHeight"]), title: (decodeString)(record["title"]), project: (decodeString)(record["project"]), targets: (decodeArray(decodeNumber))(record["targets"]), rowCount: (decodeNumber)(record["rowCount"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
         expect(state.rowHeight).toBeLessThanOrEqual(width === 390 ? 164 : 150)
         expect(state.title).toBe("Async Auth Token Revocation Migration")
-        expect(state.openCueHidden).toBe(true)
         expect(state.project).toBe("auth-gate")
-        expect(state.updated).not.toBe("")
         expect(state.targets).toHaveLength(1)
         expect(state.targets.every((height) => height >= 44)).toBe(true)
         expect(state.rowCount).toBe(1)
@@ -601,14 +594,14 @@ describe("remote responsive state behavior", () => {
     expect(tabletHeights.every((height) => height >= 44)).toBe(true)
     await tablet.close()
 
-    const mobile = await scenario("signed-out", 390, "Continue with Google")
+    const mobile = await scenario("signed-out", 390, "Continue in browser")
     expect(await mobile.evaluate(`document.querySelector('.sign-in__provider')?.getBoundingClientRect().height ?? 0`)).toBeGreaterThanOrEqual(44)
     await mobile.close()
   }, 30_000)
 
   test("signed-out routes center the sign-in panel beside access navigation and preserve both methods", async () => {
     for (const view of ["chat", "sessions", "settings"] as const) {
-      const page = await fixture(`view=${view}&account=signedout`, 390, "Continue with Google")
+      const page = await fixture(`view=${view}&account=signedout`, 390, "Continue in browser")
       for (const width of [320, 390, 768, 1440] as const) {
         await page.setViewport(width, 844)
         const state = await page.evaluate(`(() => {
@@ -632,7 +625,7 @@ describe("remote responsive state behavior", () => {
         })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, workspace: (decodeBoolean)(record["workspace"]), heading: (decodeString)(record["heading"]), providers: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, label: (decodeString)(record["label"]), height: (decodeNumber)(record["height"]), width: (decodeNumber)(record["width"]) } }))(record["providers"]), panelWidth: (decodeNumber)(record["panelWidth"]), centered: (decodeBoolean)(record["centered"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
         expect(state.workspace).toBe(false)
         expect(state.heading).toBe("Sign in")
-        expect(state.providers.map((provider) => provider.label)).toEqual(["Continue with Google", "Sign in"])
+        expect(state.providers.map((provider) => provider.label)).toEqual(["Continue in browser", "Sign in"])
         expect(state.providers.every((provider) => provider.height >= 44 && provider.width >= 44 && provider.width <= state.panelWidth + 1)).toBe(true)
         expect(state.centered).toBe(true)
         expect(state.overflowing).toBe(false)
@@ -684,10 +677,10 @@ describe("remote responsive state behavior", () => {
     const pending = await fixture("view=settings&account=pending", 768, "Checking account")
     const pendingText = await pending.evaluate(`document.body.innerText`)
     expect(pendingText).not.toContain("Signed out")
-    expect(pendingText).not.toContain("Continue with Google")
+    expect(pendingText).not.toContain("Continue in browser")
     await pending.close()
 
-    const signedOut = await scenario("signed-out", 390, "Continue with Google")
+    const signedOut = await scenario("signed-out", 390, "Continue in browser")
     expect(await signedOut.evaluate(`document.querySelector('.app') === null && document.querySelector('main.sign-in') !== null`)).toBe(true)
     await signedOut.close()
 

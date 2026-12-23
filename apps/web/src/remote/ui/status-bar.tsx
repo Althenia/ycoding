@@ -55,7 +55,11 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
   const proposed = () => draft() ?? objective()
   const requestStatus = () => autonomy()?.goalRequest?.status
   const generating = () => requestStatus() === "accepted" || requestStatus() === "generating"
-  const goalSetting = () => remote.state().mutations.some((mutation) => mutation.sessionID === view()?.id && mutation.kind === "goal" && typeof mutation.input.goal === "string" && mutation.state === "sending")
+  const goalSetting = () => remote.state().mutations.some((mutation) => {
+    if (mutation.sessionID !== view()?.id || mutation.kind !== "goal" || typeof mutation.input.goal !== "string" || mutation.state !== "sending") return false
+    const reported = autonomy()?.goalRequest
+    return !(reported?.status === "active" && reported.generation === mutation.input.generation && reported.text === mutation.input.goal)
+  })
   const reachable = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
   const modes = () => autonomy()?.effective ?? autonomy()
   const execution = () => autonomy()?.effective?.execution ?? autonomy()?.execution ?? "sandboxed"

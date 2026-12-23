@@ -1460,7 +1460,6 @@ async fn member_control_boundaries(
     use ycoding_schema::{Nullable, model as model_schema};
 
     let master = sid("ses_master");
-    let alpha = sid("ses_alpha");
     let canonical = root.join("canonical");
     std::fs::create_dir_all(&canonical).unwrap();
     let directory: ycoding_schema::LosslessString = canonical.to_str().unwrap().into();
@@ -1604,21 +1603,6 @@ async fn member_control_boundaries(
         Some(selected)
     );
 
-    for pending in [&alpha, &input.id] {
-        assert!(
-            Box::pin(runtime.remove(
-                &master,
-                coordination::runtime::MemberInput {
-                    session_id: pending.clone(),
-                },
-                None,
-            ))
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("active work or pending requests")
-        );
-    }
     assert!(
         sessions
             .promote_next_queued(&input.id, chrono::Utc::now().timestamp_millis())

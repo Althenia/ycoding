@@ -277,6 +277,7 @@ impl Pane {
                         Write::Detach {
                             project: project.id.clone(),
                             session: member.session.clone(),
+                            stop: false,
                         },
                     )
                 };

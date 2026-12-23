@@ -439,8 +439,9 @@ test("a completed two-step response leaves the visible composer able to admit tw
 test("completed output and snapshot refresh leave trusted typing, agent/model controls and navigation interactive", async () => {
   const page = await browser.openPage()
   const click = async (selector: string) => {
+    await wait(page, `(() => { const target = document.querySelector(${JSON.stringify(selector)}); if (!target) return false; const box = target.getBoundingClientRect(); return target.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) })()`)
     const point = await page.evaluate(`(() => {const target=document.querySelector(${JSON.stringify(selector)});const box=target.getBoundingClientRect();const x=box.x+box.width/2,y=box.y+box.height/2;return{x,y,hit:target.contains(document.elementFromPoint(x,y))}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, x: (decodeNumber)(record["x"]), y: (decodeNumber)(record["y"]), hit: (decodeBoolean)(record["hit"]) } })
-    expect(point.hit).toBe(true)
+    expect(point.hit, selector).toBe(true)
     await page.mouse("mousePressed", point.x, point.y)
     await page.mouse("mouseReleased", point.x, point.y)
   }

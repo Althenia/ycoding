@@ -318,6 +318,7 @@ fn current_diagnostics_take_the_revert_boundary_from_the_same_snapshot() {
                 message_id: message_id(message),
                 snapshot: None,
                 files: None,
+                skipped: None,
             })
             .unwrap()
         }),

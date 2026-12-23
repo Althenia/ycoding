@@ -1,6 +1,9 @@
-use super::{compaction_gate, context_pressure, shared_context};
+use super::{compaction_gate, context_pressure, prompt_cache::sha256, shared_context};
 use crate::{
-    resources::memory::{self, Scope},
+    resources::{
+        memory::{self, Scope},
+        recall::event::{Delivery, Event, Lessons, PER_EVENT, Reason},
+    },
     tools::policy::{Effect, permissions::Permissions},
 };
 use std::{
@@ -18,6 +21,8 @@ pub use crate::resources::decision::workflows::{
 };
 
 pub const AUTOMATIC_TOKEN_LIMIT: usize = 2048;
+pub const MEMORY_TOKEN_LIMIT: usize = 768;
+const SIMILAR_SCORE: f64 = 0.95;
 
 pub fn message_tokens(message: &llm::Message) -> usize {
     context_pressure::estimate_json(&context_pressure::message_value(message)) as usize + 8
@@ -51,7 +56,7 @@ pub(super) fn fit_automatic(
     let mut omitted = BTreeSet::new();
     let mut tokens = ContextTokens::default();
     if automatic_skills.is_empty() && replayed.is_empty() {
-        return (AUTOMATIC_TOKEN_LIMIT, omitted, tokens);
+        return (MEMORY_TOKEN_LIMIT, omitted, tokens);
     }
     let mut optional = Vec::new();
     for (index, message) in std::mem::take(&mut request.messages)
@@ -71,7 +76,8 @@ pub(super) fn fit_automatic(
     }
     let headroom =
         input_limit.saturating_sub(compaction_gate::estimated_provider_input_tokens(request));
-    let mut remaining = AUTOMATIC_TOKEN_LIMIT.min(headroom.max(0) as usize);
+    let mut headroom = headroom.max(0) as usize;
+    let (mut memory, mut shared) = (0, 0);
     // Merge in original order without cloning mandatory messages and their attachments.
     let mut mandatory = std::mem::take(&mut request.messages).into_iter();
     let mut index = 0;
@@ -81,29 +87,39 @@ pub(super) fn fit_automatic(
             .extend(mandatory.by_ref().take(position - index));
         index = position + 1;
         let cost = message_tokens(&message);
-        if cost > remaining {
+        let recalled = replayed.contains_key(&position);
+        let own = recalled && cost <= MEMORY_TOKEN_LIMIT.saturating_sub(memory);
+        if cost > headroom || !own && cost > AUTOMATIC_TOKEN_LIMIT.saturating_sub(memory + shared) {
             if replayed.remove(&position).is_none() {
                 omitted.insert(message.id.expect("automatic skill message has an id"));
             }
         } else {
-            remaining -= cost;
-            if replayed.contains_key(&position) {
+            headroom -= cost;
+            if recalled {
                 tokens.replay += cost;
             } else {
                 tokens.automatic_skill += cost;
+            }
+            if own {
+                memory += cost;
+            } else {
+                shared += cost;
             }
             request.messages.push(message);
         }
     }
     request.messages.extend(mandatory);
+    let remaining = MEMORY_TOKEN_LIMIT.saturating_sub(memory).min(headroom);
     (remaining, omitted, tokens)
 }
 
 pub struct Appended {
     pub injected: bool,
     pub items: Vec<ycoding_schema::recall::Item>,
+    pub abstention: Option<recall::Abstention>,
     pub(super) opportunity: Option<Opportunity>,
     pub(super) context_tokens: usize,
+    pub(super) searched: Option<String>,
     selection: Option<replay::Block>,
 }
 
@@ -112,15 +128,24 @@ impl Appended {
         Self {
             injected: false,
             items: Vec::new(),
+            abstention: None,
             opportunity: None,
             context_tokens: 0,
+            searched: None,
             selection: None,
         }
     }
 
     fn skipped(opportunity: Opportunity) -> Self {
+        let abstention = match opportunity {
+            Opportunity::NoMatch => Some(recall::Abstention::NoMatch),
+            Opportunity::BelowThreshold => Some(recall::Abstention::BelowThreshold),
+            Opportunity::OutOfBudget => Some(recall::Abstention::OutOfBudget),
+            _ => None,
+        };
         Self {
             opportunity: Some(opportunity),
+            abstention,
             ..Self::none()
         }
     }
@@ -130,6 +155,28 @@ impl Appended {
 pub struct Window {
     pub input_limit: i64,
     pub automatic_budget: usize,
+}
+
+pub struct Step<'a> {
+    pub events: &'a [Event],
+    pub budget: usize,
+    pub delivered: Vec<(String, String)>,
+    pub lessons: Option<&'a dyn Lessons>,
+    pub shown: BTreeSet<String>,
+}
+
+pub struct Again<'a> {
+    pub text: String,
+    pub window: Window,
+    pub delivered: &'a [(String, String)],
+    pub searched: &'a BTreeSet<String>,
+}
+
+struct Query<'a> {
+    text: String,
+    window: Window,
+    delivered: &'a [(String, String)],
+    searched: Option<&'a BTreeSet<String>>,
 }
 
 pub struct Context {
@@ -146,6 +193,7 @@ pub struct Delegation<'a> {
     pub configuration: Option<&'a crate::resources::config::Configuration>,
     pub input_limit: i64,
     pub automatic_budget: usize,
+    pub memory_budget: usize,
 }
 
 fn same_location(store: &super::store::Service, child: &session::Info) -> bool {
@@ -310,6 +358,7 @@ impl Context {
             configuration,
             input_limit,
             automatic_budget,
+            memory_budget,
         } = delegation;
         let Some(parent) = &child.parent_id else {
             return Ok(Appended::none());
@@ -442,8 +491,15 @@ impl Context {
             };
             item.activation_message_id = None;
             values.push(value);
-            let message = replay::message(true, &values);
-            if message_tokens(&message) > remaining {
+            let memories = values
+                .iter()
+                .filter(|value| value["kind"] == "memory")
+                .cloned()
+                .collect::<Vec<_>>();
+            if message_tokens(&replay::message(true, &values)) > remaining
+                || item.kind == ycoding_schema::recall::Kind::Memory
+                    && message_tokens(&replay::message(true, &memories)) > memory_budget
+            {
                 values.pop();
                 item =
                     super::activation::refused(item, ycoding_schema::recall::Rejection::OverBudget);
@@ -504,8 +560,10 @@ impl Context {
         Ok(Appended {
             injected: true,
             items,
+            abstention: None,
             opportunity: None,
             context_tokens,
+            searched: None,
             selection: Some(replay::Block::capture(
                 Some(replay::binding(
                     child.id.as_lossless(),
@@ -527,17 +585,6 @@ impl Context {
         window: Window,
         delivered: &[(String, String)],
     ) -> Appended {
-        let Window {
-            input_limit,
-            automatic_budget,
-        } = window;
-        if !request
-            .tools
-            .iter()
-            .any(|tool| tool.name.as_str() == Some("memory"))
-        {
-            return Appended::skipped(Opportunity::Ineligible);
-        }
         let Some(user) = history.iter().rev().find_map(|message| match message {
             session_message::Info::User(user) => Some(user),
             _ => None,
@@ -548,14 +595,63 @@ impl Context {
         else {
             return Appended::skipped(Opportunity::Ineligible);
         };
-        if query.trim().is_empty() || query.encode_utf16().count() > 1024 {
+        let query = Query {
+            text: query,
+            window,
+            delivered,
+            searched: None,
+        };
+        self.select(session, agent, request, query).await
+    }
+
+    pub async fn append_again(
+        &self,
+        session: &session::Id,
+        agent: &LosslessString,
+        request: &mut llm::Request,
+        again: Again<'_>,
+    ) -> Appended {
+        let query = Query {
+            text: again.text,
+            window: again.window,
+            delivered: again.delivered,
+            searched: Some(again.searched),
+        };
+        self.select(session, agent, request, query).await
+    }
+
+    async fn select(
+        &self,
+        session: &session::Id,
+        agent: &LosslessString,
+        request: &mut llm::Request,
+        query: Query<'_>,
+    ) -> Appended {
+        let Query {
+            text: query,
+            window:
+                Window {
+                    input_limit,
+                    automatic_budget,
+                },
+            delivered,
+            searched: seen,
+        } = query;
+        if !request
+            .tools
+            .iter()
+            .any(|tool| tool.name.as_str() == Some("memory"))
+        {
+            return Appended::skipped(Opportunity::Ineligible);
+        }
+        if query.trim().is_empty() {
             return Appended::skipped(Opportunity::Ineligible);
         }
         let remaining = input_limit
             .saturating_sub(compaction_gate::estimated_provider_input_tokens(request))
             .clamp(0, AUTOMATIC_TOKEN_LIMIT as i64) as usize;
         let remaining = remaining.min(automatic_budget);
-        if remaining == 0 {
+        if remaining == 0 && seen.is_none() {
             return Appended::skipped(Opportunity::OutOfBudget);
         }
         let memory_for_status = self.memory.clone();
@@ -575,8 +671,37 @@ impl Context {
                 .into_iter()
                 .all(|action| self.allowed(session, agent, action, &resource))
         };
-        if !state.enabled || !allowed() {
+        if !state.enabled {
             return Appended::skipped(Opportunity::Ineligible);
+        }
+        let repeated = |key: &String| seen.is_some_and(|seen| seen.contains(key));
+        if !allowed() {
+            let searched = sha256(&format!("denied\n{query}"));
+            if repeated(&searched) {
+                return Appended::none();
+            }
+            return Appended {
+                abstention: Some(recall::Abstention::Denied),
+                searched: Some(searched),
+                ..Appended::skipped(Opportunity::Ineligible)
+            };
+        }
+        let memory = self.memory.clone();
+        let approved = state.clone();
+        let Ok(Ok(revision)) =
+            crate::exec::spawn_blocking(move || memory.revision_at(&approved)).await
+        else {
+            return Appended::skipped(Opportunity::Failed);
+        };
+        let searched = sha256(&format!("{revision}\n{query}"));
+        if repeated(&searched) {
+            return Appended::none();
+        }
+        if remaining == 0 {
+            return Appended {
+                searched: Some(searched),
+                ..Appended::skipped(Opportunity::OutOfBudget)
+            };
         }
         let memory = self.memory.clone();
         let approved = state.clone();
@@ -620,6 +745,7 @@ impl Context {
             };
             return Appended {
                 items,
+                searched: Some(searched),
                 ..Appended::skipped(opportunity)
             };
         }
@@ -629,11 +755,210 @@ impl Context {
         Appended {
             injected: true,
             items,
+            abstention: None,
             opportunity: Some(Opportunity::Injected),
             context_tokens,
+            searched: Some(searched),
             selection: Some(replay::Block::capture(None, selection)),
         }
     }
+
+    pub async fn append_events(
+        &self,
+        session: &session::Id,
+        agent: &LosslessString,
+        request: &mut llm::Request,
+        step: Step<'_>,
+    ) -> Appended {
+        let Step {
+            events,
+            budget,
+            delivered,
+            lessons,
+            shown,
+        } = step;
+        let (mut selection, mut items) = if request
+            .tools
+            .iter()
+            .any(|tool| tool.name.as_str() == Some("memory"))
+        {
+            self.event_memories(session, agent, events, budget, delivered)
+                .await
+        } else {
+            Default::default()
+        };
+        if let Some(lessons) = lessons {
+            add_lessons(lessons, events, shown, budget, &mut selection, &mut items).await;
+        }
+        if selection.iter().all(|source| source["kind"] == "withheld") {
+            return Appended {
+                items,
+                selection: (!selection.is_empty()).then(|| replay::Block::capture(None, selection)),
+                ..Appended::none()
+            };
+        }
+        let message = replay::message(false, &selection);
+        let context_tokens = message_tokens(&message);
+        request.messages.push(message);
+        Appended {
+            injected: true,
+            items,
+            context_tokens,
+            selection: Some(replay::Block::capture(None, selection)),
+            ..Appended::none()
+        }
+    }
+
+    async fn event_memories(
+        &self,
+        session: &session::Id,
+        agent: &LosslessString,
+        events: &[Event],
+        budget: usize,
+        delivered: Vec<(String, String)>,
+    ) -> (Vec<serde_json::Value>, Vec<ycoding_schema::recall::Item>) {
+        let memory = self.memory.clone();
+        let Ok(Ok(state)) =
+            crate::exec::spawn_blocking(move || memory.status(Scope::Repository)).await
+        else {
+            return Default::default();
+        };
+        let resource: LosslessString = state.root.to_string_lossy().as_ref().into();
+        let allowed = || {
+            ["memory", "memory_read"]
+                .into_iter()
+                .all(|action| self.allowed(session, agent, action, &resource))
+        };
+        if !state.enabled || !allowed() {
+            return Default::default();
+        }
+        let memory = self.memory.clone();
+        let events = events.to_vec();
+        let Ok(Ok((sources, candidates))) =
+            crate::exec::spawn_blocking(move || gather_events(&memory, &state, &events, delivered))
+                .await
+        else {
+            return Default::default();
+        };
+        if !allowed() {
+            return Default::default();
+        }
+        suffix(sources, candidates, budget)
+    }
+
+    pub async fn note_use(&self, ids: Vec<String>, text: String) {
+        let memory = self.memory.clone();
+        let _ = crate::exec::spawn_blocking(move || {
+            let state = memory.status(Scope::Repository)?;
+            memory.mark_used(&state, &ids, &text)
+        })
+        .await;
+    }
+}
+
+async fn add_lessons(
+    lessons: &dyn Lessons,
+    events: &[Event],
+    mut seen: BTreeSet<String>,
+    budget: usize,
+    selection: &mut Vec<serde_json::Value>,
+    items: &mut Vec<ycoding_schema::recall::Item>,
+) {
+    for event in events {
+        let mut matched = lessons
+            .candidates(event)
+            .await
+            .into_iter()
+            .filter_map(|lesson| lesson.matches(event).map(|hit| (lesson, hit)))
+            .filter(|(lesson, _)| !seen.contains(&lesson.id))
+            .collect::<Vec<_>>();
+        matched.sort_by_key(|(_, hit)| !hit.same_path);
+        let mut deliveries = Vec::new();
+        for (lesson, hit) in matched.into_iter().take(PER_EVENT) {
+            seen.insert(lesson.id.clone());
+            let delivery = Delivery {
+                id: lesson.id.clone(),
+                revision: lesson.revision.clone(),
+                reason: hit.reason,
+                withheld: lesson.withheld,
+            };
+            if lesson.withheld {
+                selection.push(serde_json::json!({"kind":"withheld","id":lesson.id}));
+                deliveries.push(delivery);
+                continue;
+            }
+            let reason = match hit.reason {
+                Reason::ToolError => "tool-error",
+                Reason::Path => "path",
+            };
+            selection.push(serde_json::json!({"kind":"lesson","id":lesson.id,"revision":lesson.revision,"title":lesson.title,"text":lesson.text}));
+            let fits = message_tokens(&replay::message(false, selection)) <= budget;
+            let mut item = super::activation::memory_item(
+                &format!("lesson/{}", lesson.id),
+                &lesson.revision,
+                reason,
+                1.0,
+                items.len(),
+                &lesson.text,
+            );
+            item.method = recall::Method::Exact;
+            item.scores = None;
+            item.source = recall::Source {
+                id: format!("harness:{}", lesson.id).into(),
+                revision: lesson.revision.as_str().into(),
+            };
+            if fits {
+                items.push(super::activation::delivered(item, budget));
+                deliveries.push(delivery);
+            } else {
+                selection.pop();
+                items.push(super::activation::refused(
+                    item,
+                    recall::Rejection::OverBudget,
+                ));
+            }
+        }
+        if !deliveries.is_empty() {
+            lessons.delivered(event, &deliveries).await;
+        }
+    }
+}
+
+type Found = (
+    Vec<serde_json::Value>,
+    Vec<(usize, ycoding_schema::recall::Item)>,
+);
+
+fn gather_events(
+    memory: &memory::Service,
+    state: &memory::State,
+    events: &[Event],
+    delivered: Vec<(String, String)>,
+) -> Result<Found, memory::Error> {
+    let origin = &state.repository.as_ref().ok_or(memory::Error::NotFound)?.id;
+    let mut seen = delivered.into_iter().collect::<BTreeSet<_>>();
+    let mut sources = Vec::new();
+    let mut candidates = Vec::new();
+    for event in events {
+        let mut taken = 0;
+        for hit in memory.event_at(state, event)? {
+            if taken == PER_EVENT {
+                break;
+            }
+            let revision = format!("sha256:{}", hit.summary.digest);
+            if !seen.insert((hit.summary.id.clone(), revision)) {
+                continue;
+            }
+            taken += 1;
+            let reason = if hit.tool_error { "tool-error" } else { "path" };
+            let mut item = memory_item(&hit.summary, reason, 1.0, candidates.len(), &hit.content);
+            item.method = recall::Method::Exact;
+            item.scores = None;
+            candidates.push((sources.len(), item));
+            sources.push(serde_json::json!({"kind":"memory","scope":"repository","origin":origin,"matches":[{"id":hit.summary.id,"mode":"exact","reason":reason}],"sha256":hit.summary.digest,"content":hit.content}));
+        }
+    }
+    Ok((sources, candidates))
 }
 
 type Gathered = (
@@ -649,15 +974,20 @@ fn gather(
     delivered: &[(String, String)],
 ) -> Result<Gathered, memory::Error> {
     let origin = &state.repository.as_ref().ok_or(memory::Error::NotFound)?.id;
-    let result = memory.search_at(
-        state,
-        memory::Search {
-            query,
-            limit: Some(5),
-            type_: None,
-            tag: None,
-        },
-    )?;
+    let mut result = memory.recall_at(state, query)?;
+    let used = memory.recently_used(state);
+    for index in 1..result.hits.len() {
+        let mut at = index;
+        while at > 0
+            && used.contains(&result.hits[at].summary.id)
+            && !used.contains(&result.hits[at - 1].summary.id)
+            && result.hits[at].automatic.is_some()
+            && result.hits[at].score >= result.hits[at - 1].score * SIMILAR_SCORE
+        {
+            result.hits.swap(at, at - 1);
+            at -= 1;
+        }
+    }
     let mut empty = if result.hits.is_empty() {
         Opportunity::NoMatch
     } else {
@@ -985,6 +1315,53 @@ mod tests {
             assert_eq!(tokens.automatic_skill, if fits { cost } else { 0 });
             assert_eq!(tokens.replay, 0);
         }
+    }
+
+    #[test]
+    fn automatic_context_stays_within_2816_tokens_in_every_order() {
+        let skill = |position: usize, size: usize| {
+            let mut message = llm::Message::user("x".repeat(size).as_str());
+            message.id = Some(format!("msg_{position}").into());
+            message
+        };
+        let memory = |size: usize| {
+            super::replay::message(
+                false,
+                &[serde_json::json!({"kind":"memory","content":"y".repeat(size)})],
+            )
+        };
+        let sizes = [400, 1600, 2700, 7600];
+        let mut largest = 0;
+        for combination in 0..8usize.pow(4) {
+            let choices = (0..4)
+                .map(|position| combination / 8usize.pow(position) % 8)
+                .collect::<Vec<_>>();
+            let mut request =
+                llm::Request::new(ycoding_ai::route::Route::openai_responses().model("fixture"));
+            let mut skills = BTreeSet::new();
+            let mut replayed = BTreeMap::new();
+            for (position, choice) in choices.iter().enumerate() {
+                let size = sizes[choice % 4];
+                if choice / 4 == 0 {
+                    let message = skill(position, size);
+                    skills.insert(message.id.clone().unwrap());
+                    request.messages.push(message);
+                } else {
+                    replayed.insert(position, vec![("id".to_owned(), "sha256:x".to_owned())]);
+                    request.messages.push(memory(size));
+                }
+            }
+            let (remaining, _, tokens) =
+                fit_automatic(&mut request, &skills, &mut replayed, 1_000_000);
+            let total = tokens.automatic_skill + tokens.replay;
+            assert!(
+                total + remaining <= 2816,
+                "{choices:?}: {total} + {remaining}"
+            );
+            assert!(remaining <= 768);
+            largest = largest.max(total);
+        }
+        assert!(largest > 2048, "memory has its own share: {largest}");
     }
 
     #[test]

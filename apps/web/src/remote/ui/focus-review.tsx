@@ -43,10 +43,10 @@ export function FocusReview(props: { readonly onOpenSession: (sessionID: string)
   return <div ref={list} class="focus-review">
     <div class="focus-heading focus-row">
       <h3>Decision queue</h3>
-      <button type="button" data-action="view-diff" onClick={() => window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "changes" }))}>View diff</button>
+      <button class="button button--secondary button--small" type="button" data-action="view-diff" onClick={() => window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "changes" }))}>View diff</button>
     </div>
     <Show when={!review()}><p class="focus-row" role="status">Reading reviews…</p></Show>
-    <Show when={review()?.status === "error"}><p class="focus-row" role="alert">Review items could not be loaded. <button type="button" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
+    <Show when={review()?.status === "error"}><p class="focus-row" role="alert">Review items could not be loaded. <button class="button button--secondary button--small" type="button" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
     <Show when={review()?.status === "unsupported"}><p class="focus-row">Review is unavailable on this machine.</p></Show>
     <WaitingRequests reviews={items().length} reviewsReady={review()?.status === "ready"} empty="focus-row" onOpenSession={props.onOpenSession} />
     <For each={[scope()]}>{() => <For each={items().map(item => item.itemID)}>{id => {

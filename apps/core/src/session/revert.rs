@@ -16,6 +16,24 @@ use ycoding_store::{
 
 pub type Plan = Vec<(RelativePath, snapshot::Id)>;
 
+const TOO_LARGE_BEFORE: &str =
+    "it existed before the turn but was too large to save (over 2 MiB), so it was kept";
+const IGNORE_CHANGED: &str =
+    "the turn changed .gitignore, so it cannot be shown that the turn created it";
+const CHANGED_AFTER: &str = "it was changed after the turn, so it was kept";
+const CHANGED_AFTER_UNDO: &str = "it was changed after Undo, so it was kept";
+const STILL_DIFFERS: &str = "it still differs after restoring";
+const NOT_SAVED: &str = "no snapshot was saved when this turn ran";
+
+struct Step {
+    start: Option<snapshot::Id>,
+    end: Option<snapshot::Id>,
+    files: Vec<RelativePath>,
+    reported: Vec<String>,
+    writes: bool,
+    unavailable: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotFailure {
     pub operation: &'static str,
@@ -40,6 +58,12 @@ pub enum Error {
     },
     Changed {
         files: Vec<String>,
+    },
+    Unrestorable {
+        files: Vec<session_revert::Skipped>,
+    },
+    NoSnapshot {
+        reason: String,
     },
     Wake(String),
     Snapshot(SnapshotFailure),
@@ -80,6 +104,25 @@ impl fmt::Display for Error {
                     more => write!(formatter, " and {more} more"),
                 }
             }
+            Self::Unrestorable { files } => {
+                formatter.write_str("Nothing was undone. Not restored: ")?;
+                for (index, file) in files.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str("; ")?;
+                    }
+                    write!(
+                        formatter,
+                        "{} ({})",
+                        readable(&file.file),
+                        readable(&file.reason)
+                    )?;
+                }
+                Ok(())
+            }
+            Self::NoSnapshot { reason } => write!(
+                formatter,
+                "Undo is not available for this turn: {reason}. Nothing was changed."
+            ),
             Self::Wake(message) => write!(formatter, "Session wake failed: {message}"),
             Self::Snapshot(failure) => {
                 write!(
@@ -117,6 +160,26 @@ pub trait Snapshots {
     ) -> Result<Vec<RelativePath>, SnapshotFailure>;
 
     fn restore(&self, files: &[(RelativePath, snapshot::Id)]) -> Result<(), SnapshotFailure>;
+
+    fn unavailable(&self) -> Option<String> {
+        None
+    }
+
+    fn unsaved(&self, _tree: &snapshot::Id) -> Vec<RelativePath> {
+        Vec::new()
+    }
+
+    fn holds(&self, _tree: &snapshot::Id, _file: &RelativePath) -> bool {
+        true
+    }
+
+    fn locate(&self, path: &str) -> String {
+        path.to_owned()
+    }
+
+    fn omitted(&self, _path: &str) -> Option<&'static str> {
+        None
+    }
 
     fn diff(
         &self,
@@ -161,10 +224,11 @@ pub async fn clear_idle(
     snapshots: &dyn Snapshots,
     session_id: &session::Id,
     now: i64,
-) -> Result<(), Error> {
+) -> Result<Option<session_revert::Revert>, Error> {
     let session = idle(service, runs, session_id)?;
-    clear(service, snapshots, &session, now).await?;
-    runs.wake(session_id).map_err(Error::Wake)
+    let report = clear(service, snapshots, &session, now).await?;
+    runs.wake(session_id).map_err(Error::Wake)?;
+    Ok(report)
 }
 
 pub async fn commit_idle(
@@ -259,6 +323,29 @@ pub fn plan(
     session_id: &session::Id,
     message_id: &session_message::Id,
 ) -> Result<Plan, Error> {
+    Ok(planned(&history(snapshot, session_id, message_id)?))
+}
+
+fn planned(steps: &[Step]) -> Plan {
+    let mut files = Plan::new();
+    for step in steps {
+        let Some(start) = &step.start else {
+            continue;
+        };
+        for file in &step.files {
+            if !files.iter().any(|(existing, _)| existing == file) {
+                files.push((file.clone(), start.clone()));
+            }
+        }
+    }
+    files
+}
+
+fn history(
+    snapshot: &Snapshot,
+    session_id: &session::Id,
+    message_id: &session_message::Id,
+) -> Result<Vec<Step>, Error> {
     let boundary = snapshot.get::<MessageTable>(&key(message_id.as_lossless()))?;
     super::history_pruning::validate_target(session_id, boundary.as_ref(), || {
         super::history_pruning::checkpoint(snapshot, session_id)
@@ -275,7 +362,7 @@ pub fn plan(
         KeyPart::String(&assistant),
         KeyPart::I64(boundary.seq),
     ]);
-    let mut files = Plan::new();
+    let mut steps = Vec::new();
     let mut after = None;
     loop {
         let rows = snapshot.index_range::<MessageTable>(
@@ -290,26 +377,121 @@ pub fn plan(
             },
         )?;
         if rows.is_empty() {
-            return Ok(files);
+            return Ok(steps);
         }
         after = rows.last().map(|row| row.cursor.clone());
         for row in &rows {
             let session_message::Info::Assistant(message) = row.record.info()? else {
                 continue;
             };
-            let Some(range) = message.snapshot else {
-                continue;
-            };
-            let Some(start) = range.start else {
-                continue;
-            };
-            for file in range.files.into_iter().flatten() {
-                if !files.iter().any(|(existing, _)| existing == &file) {
-                    files.push((file, start.clone()));
+            let mut reported = Vec::new();
+            let mut writes = false;
+            for content in &message.content {
+                let session_message::AssistantContent::Tool(tool) = content else {
+                    continue;
+                };
+                let name = tool.name.as_str().unwrap_or_default();
+                let edits = matches!(name, "edit" | "write" | "patch" | "apply_patch");
+                writes |= edits || name == "shell";
+                if !edits {
+                    continue;
                 }
+                let session_message::ToolState::Completed(state) = &tool.state else {
+                    continue;
+                };
+                let Some(JsonValue::Array(files)) = state.structured.get(&"files".into()) else {
+                    continue;
+                };
+                reported.extend(files.iter().filter_map(|file| match file {
+                    JsonValue::Object(file) => match file.get(&"file".into()) {
+                        Some(JsonValue::String(path)) => path.as_str().map(str::to_owned),
+                        _ => None,
+                    },
+                    _ => None,
+                }));
             }
+            let range = message.snapshot;
+            steps.push(Step {
+                start: range.as_ref().and_then(|range| range.start.clone()),
+                end: range.as_ref().and_then(|range| range.end.clone()),
+                unavailable: range
+                    .as_ref()
+                    .and_then(|range| range.unavailable.as_ref())
+                    .map(readable),
+                files: range.and_then(|range| range.files).unwrap_or_default(),
+                reported,
+                writes,
+            });
         }
     }
+}
+
+fn readable(value: &LosslessString) -> String {
+    String::from_utf16_lossy(&value.code_units().collect::<Vec<_>>())
+}
+
+fn path_text(file: &RelativePath) -> String {
+    readable(file.as_lossless())
+}
+
+fn skip(skipped: &mut Vec<session_revert::Skipped>, file: &str, reason: &str) {
+    if !skipped.iter().any(|entry| readable(&entry.file) == file) {
+        skipped.push(session_revert::Skipped {
+            file: file.into(),
+            reason: reason.into(),
+        });
+    }
+}
+
+fn changed_after(
+    snapshots: &dyn Snapshots,
+    steps: &[Step],
+    file: &RelativePath,
+    current: &snapshot::Id,
+) -> Result<bool, SnapshotFailure> {
+    let mut last: Option<&snapshot::Id> = None;
+    let mut touched = false;
+    for step in steps {
+        if touched
+            && let (Some(end), Some(start)) = (last, &step.start)
+            && end != start
+            && snapshots.files(end, start)?.contains(file)
+        {
+            return Ok(true);
+        }
+        touched |= step.files.contains(file);
+        if touched && let Some(end) = &step.end {
+            last = Some(end);
+        }
+    }
+    Ok(match last {
+        Some(end) if end != current => snapshots.files(end, current)?.contains(file),
+        _ => false,
+    })
+}
+
+fn restore_each(
+    snapshots: &dyn Snapshots,
+    restore: Plan,
+    skipped: &mut Vec<session_revert::Skipped>,
+) -> Result<Plan, SnapshotFailure> {
+    let Err(failure) = snapshots.restore(&restore) else {
+        return Ok(restore);
+    };
+    if restore.len() < 2 {
+        return Err(failure);
+    }
+    let mut restored = Plan::new();
+    for entry in restore {
+        match snapshots.restore(std::slice::from_ref(&entry)) {
+            Ok(()) => restored.push(entry),
+            Err(cause) => skip(skipped, &path_text(&entry.0), &cause.message),
+        }
+    }
+    if restored.is_empty() {
+        return Err(failure);
+    }
+    Ok(restored)
 }
 
 fn target_error(
@@ -344,52 +526,154 @@ pub async fn stage(
     files: bool,
     now: i64,
 ) -> Result<session_revert::Revert, Error> {
-    let next = plan(&service.client.snapshot()?, &session.id, message_id)?;
+    let steps = history(&service.client.snapshot()?, &session.id, message_id)?;
+    let next = planned(&steps);
     let before = snapshots.capture();
     let original = session
         .revert
         .as_ref()
         .and_then(|revert| revert.snapshot.clone())
         .or_else(|| before.clone());
+    let previous = session
+        .revert
+        .iter()
+        .flat_map(|revert| revert.files.iter().flatten())
+        .map(|file| relative(&file.file))
+        .collect::<Result<Vec<_>, _>>()?;
+    let previous_after = if previous.is_empty() {
+        None
+    } else {
+        undone_tree(service, &session.id)?
+    };
+    let mut skipped = Vec::new();
     let mut restore = Plan::new();
     if let Some(original) = &original {
-        for file in session
-            .revert
-            .iter()
-            .flat_map(|revert| revert.files.iter().flatten())
-        {
-            set(&mut restore, relative(&file.file)?, original.clone());
+        for file in &previous {
+            if let (Some(after), Some(before)) = (&previous_after, &before)
+                && snapshots.files(after, before)?.contains(file)
+            {
+                skip(&mut skipped, &path_text(file), CHANGED_AFTER_UNDO);
+                continue;
+            }
+            set(&mut restore, file.clone(), original.clone());
         }
     }
+    let mut chosen = 0usize;
     if files {
+        let ignore_changed = next
+            .iter()
+            .any(|(file, _)| path_text(file).ends_with(".gitignore"));
         for (file, tree) in &next {
+            let name = path_text(file);
+            if let Some(before) = &before {
+                let changed = match &previous_after {
+                    Some(after) if previous.contains(file) => {
+                        snapshots.files(after, before)?.contains(file)
+                    }
+                    _ => changed_after(snapshots, &steps, file, before)?,
+                };
+                if changed {
+                    skip(&mut skipped, &name, CHANGED_AFTER);
+                    restore.retain(|(existing, _)| existing != file);
+                    continue;
+                }
+            }
+            if !snapshots.holds(tree, file) {
+                if snapshots.unsaved(tree).contains(file) {
+                    skip(&mut skipped, &name, TOO_LARGE_BEFORE);
+                    continue;
+                }
+                if ignore_changed {
+                    skip(&mut skipped, &name, IGNORE_CHANGED);
+                    continue;
+                }
+            }
+            chosen += 1;
             set(&mut restore, file.clone(), tree.clone());
         }
+        let planned_files = next
+            .iter()
+            .map(|(file, _)| path_text(file))
+            .collect::<Vec<_>>();
+        for step in &steps {
+            for path in &step.reported {
+                let name = snapshots.locate(path);
+                if planned_files.contains(&name) {
+                    continue;
+                }
+                if step.start.is_none() || step.end.is_none() {
+                    let reason = step
+                        .unavailable
+                        .clone()
+                        .or_else(|| snapshots.unavailable())
+                        .unwrap_or_else(|| NOT_SAVED.into());
+                    skip(&mut skipped, &name, &reason);
+                } else if let Some(reason) = snapshots.omitted(path) {
+                    skip(&mut skipped, &name, reason);
+                }
+            }
+        }
+        if chosen == 0 && !skipped.is_empty() {
+            return Err(Error::Unrestorable { files: skipped });
+        }
+        let unrecorded = steps
+            .iter()
+            .find(|step| step.writes && (step.start.is_none() || step.end.is_none()));
+        if next.is_empty()
+            && let Some(step) = unrecorded
+        {
+            return Err(Error::NoSnapshot {
+                reason: step
+                    .unavailable
+                    .clone()
+                    .or_else(|| snapshots.unavailable())
+                    .unwrap_or_else(|| NOT_SAVED.into()),
+            });
+        }
     }
-    let rollback = if restore.is_empty() {
-        Vec::new()
+    let (restored, rollback) = if restore.is_empty() {
+        (Plan::new(), Vec::new())
     } else {
         let before = before.ok_or_else(|| SnapshotFailure {
             operation: "capture",
             message: "Could not capture working files before staging the revert".into(),
         })?;
-        snapshots.restore(&restore)?;
-        restore
-            .into_iter()
-            .map(|(path, _)| (path, before.clone()))
-            .collect::<Plan>()
-    };
-    let paths = if files {
-        next.into_iter().map(|(file, _)| file).collect()
-    } else {
-        Vec::new()
+        let restored = restore_each(snapshots, restore, &mut skipped)?;
+        let rollback = restored
+            .iter()
+            .map(|(path, _)| (path.clone(), before.clone()))
+            .collect::<Plan>();
+        (restored, rollback)
     };
     let result = async {
         let mut after = None;
         let diffs = match &original {
             Some(original) => {
                 after = snapshots.capture();
+                if after.is_none() && !restored.is_empty() {
+                    return Err(Error::Snapshot(SnapshotFailure {
+                        operation: "capture",
+                        message: "Could not read the files back after restoring".into(),
+                    }));
+                }
                 let current = after.clone().unwrap_or_else(|| original.clone());
+                let mut differing = Vec::new();
+                for (file, tree) in &restored {
+                    if tree != &current && snapshots.files(tree, &current)?.contains(file) {
+                        skip(&mut skipped, &path_text(file), STILL_DIFFERS);
+                        differing.push(file);
+                    }
+                }
+                let paths = next
+                    .iter()
+                    .map(|(file, _)| file)
+                    .filter(|file| {
+                        files
+                            && restored.iter().any(|(restored, _)| restored == *file)
+                            && !differing.contains(file)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
                 snapshots.diff(original, &current, &paths)?
             }
             None => Vec::new(),
@@ -398,6 +682,7 @@ pub async fn stage(
             message_id: message_id.clone(),
             snapshot: original,
             files: Some(diffs),
+            skipped: (!skipped.is_empty()).then_some(skipped),
         };
         let id = session.id.clone();
         let target = message_id.clone();
@@ -451,10 +736,12 @@ pub async fn clear(
     snapshots: &dyn Snapshots,
     session: &session::Info,
     now: i64,
-) -> Result<(), Error> {
+) -> Result<Option<session_revert::Revert>, Error> {
     let Some(revert) = &session.revert else {
-        return Ok(());
+        return Ok(None);
     };
+    let mut skipped = Vec::new();
+    let mut redone = Vec::new();
     if let Some(original) = &revert.snapshot {
         let files = revert
             .files
@@ -467,7 +754,27 @@ pub async fn clear(
         if !changed.is_empty() {
             return Err(Error::Changed { files: changed });
         }
-        snapshots.restore(&files)?;
+        if !files.is_empty() {
+            let restored = restore_each(snapshots, files, &mut skipped)?;
+            let current = snapshots.capture().ok_or_else(|| SnapshotFailure {
+                operation: "capture",
+                message: "Could not read the files back after restoring".into(),
+            })?;
+            for (file, tree) in &restored {
+                if tree != &current && snapshots.files(tree, &current)?.contains(file) {
+                    skip(&mut skipped, &path_text(file), STILL_DIFFERS);
+                } else {
+                    redone.extend(
+                        revert
+                            .files
+                            .iter()
+                            .flatten()
+                            .filter(|diff| readable(&diff.file) == path_text(file))
+                            .cloned(),
+                    );
+                }
+            }
+        }
     }
     publish(
         service,
@@ -479,7 +786,23 @@ pub async fn clear(
             .finish(),
     )
     .await?;
-    Ok(())
+    Ok(Some(session_revert::Revert {
+        message_id: revert.message_id.clone(),
+        snapshot: revert.snapshot.clone(),
+        files: Some(redone),
+        skipped: (!skipped.is_empty()).then_some(skipped),
+    }))
+}
+
+fn undone_tree(service: &Service, session_id: &session::Id) -> Result<Option<snapshot::Id>, Error> {
+    Ok(service
+        .client
+        .snapshot()?
+        .get::<KvTable>(&after_key(&after_name(session_id)))?
+        .and_then(|row| match row.value.value() {
+            JsonValue::String(tree) => snapshot::Id::new(tree.clone()).ok(),
+            _ => None,
+        }))
 }
 
 fn changed_since_undo(
@@ -501,15 +824,7 @@ fn changed_since_undo(
         operation: "capture",
         message: "Could not check the working files before Redo".into(),
     })?;
-    let after = service
-        .client
-        .snapshot()?
-        .get::<KvTable>(&after_key(&after_name(session_id)))?
-        .and_then(|row| match row.value.value() {
-            JsonValue::String(tree) => snapshot::Id::new(tree.clone()).ok(),
-            _ => None,
-        });
-    let changed = match after {
+    let changed = match undone_tree(service, session_id)? {
         Some(after) => snapshots
             .files(&after, &current)?
             .into_iter()

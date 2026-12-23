@@ -9,7 +9,7 @@ crate::schema::literal_enum_type!(Kind,{Memory=>"memory",Skill=>"skill"});
 crate::schema::literal_enum_type!(Method,{Explicit=>"explicit",Cue=>"cue",Exact=>"exact",Bm25=>"bm25",Semantic=>"semantic",Rrf=>"rrf"});
 crate::schema::literal_enum_type!(Stage,{Candidate=>"candidate",Rejected=>"rejected",Selected=>"selected",Injected=>"injected",Restored=>"restored"});
 crate::schema::literal_enum_type!(Rejection,{Denied=>"denied",Disabled=>"disabled",Stale=>"stale",OutOfScope=>"out_of_scope",OverBudget=>"over_budget",Duplicate=>"duplicate",Conflict=>"conflict",BelowThreshold=>"below_threshold",ManualOnly=>"manual_only",Missing=>"missing",Untrusted=>"untrusted"});
-crate::schema::literal_enum_type!(Abstention,{NoMatch=>"no_match",BelowThreshold=>"below_threshold",ExplicitUnavailable=>"explicit_unavailable",OutOfBudget=>"out_of_budget",Offline=>"offline"});
+crate::schema::literal_enum_type!(Abstention,{NoMatch=>"no_match",BelowThreshold=>"below_threshold",ExplicitUnavailable=>"explicit_unavailable",OutOfBudget=>"out_of_budget",Offline=>"offline",Denied=>"denied"});
 crate::schema::literal_enum_type!(Outcome,{Injected=>"injected",Abstained=>"abstained",Restored=>"restored"});
 crate::schema::literal_enum_type!(Trust,{Trusted=>"trusted",Unverified=>"unverified"});
 crate::schema::literal_enum_type!(Freshness,{Fresh=>"fresh",Stale=>"stale",Unknown=>"unknown"});

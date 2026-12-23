@@ -1,3 +1,5 @@
+mod floor;
+
 use crate::style::Color;
 use crate::{
     board::{RailRow, SWARM_BUCKETS, rail_rows},
@@ -661,7 +663,7 @@ fn office_floor(
     tick: Option<usize>,
 ) {
     let rooms = office_rooms(nodes);
-    let top = 2usize;
+    let top = 2 + floor::draw(canvas, nodes, selected, (width, height));
     let bottom = office_bottom(height);
     if bottom <= top || rooms.is_empty() {
         return;
@@ -1183,7 +1185,7 @@ fn hit(
     if page.office {
         let (width, height) = size;
         let rooms = office_rooms(nodes);
-        let top = 2usize;
+        let top = 2 + floor::rows(size, nodes.len());
         let bottom = office_bottom(height);
         if bottom <= top || rooms.is_empty() {
             return None;

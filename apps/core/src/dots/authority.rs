@@ -300,12 +300,12 @@ impl Admission {
             )
             .await
     }
-    pub fn validate(
+    pub async fn validate(
         &self,
         store: &crate::session::store::Service,
         owner: Option<&session::Id>,
     ) -> Result<(), ycoding_store::Error> {
-        self.validation_receipt(store, owner)?.wait()
+        self.validation_receipt(store, owner)?.await
     }
     pub(super) fn validation_receipt(
         &self,

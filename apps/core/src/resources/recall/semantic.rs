@@ -242,6 +242,14 @@ impl Semantic {
         Ok(directory)
     }
 
+    pub fn installed(&self) -> bool {
+        let config = &self.shared.config;
+        provision::is_marked(
+            &provision::directory(&config.models, &config.pin),
+            &config.pin,
+        )
+    }
+
     pub fn model(&self) -> (&'static str, &'static str) {
         (provision::MODEL_ID, self.shared.config.pin.revision)
     }

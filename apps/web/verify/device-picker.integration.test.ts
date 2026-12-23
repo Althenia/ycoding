@@ -66,7 +66,7 @@ async function openMachineSettings(page: VerifyPage): Promise<void> {
   await page.evaluate(`${machineButton}.click()`)
   for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.route-panel--active select[aria-label="Active machine"]') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(50)
   if (!await page.evaluate(`document.querySelector('.route-panel--active select[aria-label="Active machine"]')?.getClientRects().length > 0`, decodeBoolean)) throw new Error("Active machine switcher is not visible on Machine & pairing")
-  await openSettingsMore(page, "Machine names, safety details and monitoring")
+  await openSettingsMore(page, "More")
   for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.route-panel--active [aria-labelledby="machine-settings"]') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(50)
   if (!await page.evaluate(`document.querySelector('.route-panel--active [aria-labelledby="machine-settings"]') !== null`, decodeBoolean)) throw new Error("Machine & pairing section did not mount")
 }
@@ -175,7 +175,7 @@ describe("machine settings row", () => {
         const active = `document.querySelector('.route-panel--active select[aria-label="Active machine"]')?.selectedOptions[0]?.textContent?.trim() ?? ''`
         for (let attempt = 0; attempt < 40 && await page.evaluate(active) !== "Dev Linux"; attempt += 1) await Bun.sleep(50)
         expect(await page.evaluate(active)).toBe("Dev Linux")
-        await openSettingsMore(page, "Machine names, safety details and monitoring")
+        await openSettingsMore(page, "More")
         for (let attempt = 0; attempt < 40 && await page.evaluate(current) !== "Dev Linux"; attempt += 1) await Bun.sleep(50)
         expect(await page.evaluate(current)).toBe("Dev Linux")
       } finally { await page.close() }

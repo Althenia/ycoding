@@ -933,6 +933,28 @@ pub fn revert(value: &JsonValue) -> Result<v5::SessionRevert, DecodeError> {
                     .map(|items| v5::SessionRevertFiles { items })
             })
             .transpose()?;
+    let skipped =
+        object
+            .optional::<JsonValue>("skipped")?
+            .map(|skipped| {
+                let JsonValue::Array(skipped) = skipped else {
+                    return Err(path.error(
+                        ycoding_core::ycoding_schema::DecodeErrorKind::Expected("array"),
+                    ));
+                };
+                skipped
+                    .iter()
+                    .map(|entry| {
+                        let entry = ObjectDecoder::new(entry, &path)?;
+                        Ok(v5::SessionRevertSkippedFile {
+                            file: wire(&entry.field::<LosslessString>("file")?),
+                            reason: wire(&entry.field::<LosslessString>("reason")?),
+                        })
+                    })
+                    .collect::<Result<_, DecodeError>>()
+                    .map(|items| v5::SessionRevertSkipped { items })
+            })
+            .transpose()?;
     Ok(v5::SessionRevert {
         message_id: wire(&object.field::<LosslessString>("messageID")?),
         snapshot: object
@@ -940,6 +962,7 @@ pub fn revert(value: &JsonValue) -> Result<v5::SessionRevert, DecodeError> {
             .as_ref()
             .map(wire),
         files,
+        skipped,
     })
 }
 

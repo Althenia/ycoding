@@ -1559,6 +1559,107 @@ fn patch_tool(path: &str) -> JsonValue {
     parse_json(&format!(r#"{{"type":"tool","id":"patch_call","name":"patch","state":{{"status":"completed","input":{{}},"content":[],"structured":{{"files":[{{"file":"{path}","patch":"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+new\n"}}]}}}},"time":{{"created":1,"completed":2}}}}"#)).unwrap()
 }
 
+#[compio::test]
+async fn captured_changes_list_every_file_written_or_edited_and_no_failed_write() {
+    let fixture = Fixture::new().await;
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    let user = r#"{"text":"Task","time":{"created":1,"consumed":1}}"#;
+    let file_tool = |name: &str, path: &str, state: &str, change: &str| {
+        parse_json(&format!(r#"{{"type":"tool","id":"call_{path}","name":"{name}","state":{{"status":"{state}","input":{{}},"content":[],"structured":{{"files":[{{"file":"{path}","patch":"@@ -0,0 +1 @@\n+new","additions":1,"deletions":0,"status":"{change}"}}]}}}},"time":{{"created":1,"completed":2}}}}"#)).unwrap()
+    };
+    message(&fixture.root, "input", "user", 1, user).await;
+    let mixed = vec![
+        file_tool("edit", "edited.py", "completed", "modified"),
+        file_tool("write", "replaced.py", "completed", "modified"),
+        file_tool("write", "created.py", "completed", "added"),
+        file_tool("write", "refused.py", "error", "added"),
+    ];
+    message(
+        &fixture.root,
+        "mixed",
+        "assistant",
+        2,
+        &assistant(JsonValue::Array(mixed), true),
+    )
+    .await;
+    message(&fixture.root, "again", "user", 3, user).await;
+    let only = vec![file_tool("write", "only.py", "completed", "added")];
+    message(
+        &fixture.root,
+        "only",
+        "assistant",
+        4,
+        &assistant(JsonValue::Array(only), true),
+    )
+    .await;
+    let mut listed = Vec::new();
+    for later in [None, Some("later.py")] {
+        if let Some(path) = later {
+            message(&fixture.root, "third", "user", 5, user).await;
+            let written = vec![file_tool("write", path, "completed", "added")];
+            message(
+                &fixture.root,
+                "later",
+                "assistant",
+                6,
+                &assistant(JsonValue::Array(written), true),
+            )
+            .await;
+        }
+        let groups: v5::SessionCapturedChangesListResult = harness
+            .ask(
+                NAMES[9],
+                session_scope(&fixture.root),
+                v5::SessionCapturedChangesListRequest {
+                    payload: v5::SessionCapturedChangesListRequestPayload { cursor: None },
+                },
+            )
+            .await;
+        let mut files = groups
+            .data
+            .items
+            .iter()
+            .map(|group| {
+                (
+                    units(&group.path),
+                    group.status,
+                    units(&group.placement_message_id),
+                )
+            })
+            .collect::<Vec<_>>();
+        files.sort();
+        listed.push(files);
+    }
+    let file = |path: &str, status: i32, turn: &str| {
+        (
+            path.to_owned(),
+            status,
+            format!("msg_{}_{turn}", fixture.root),
+        )
+    };
+    assert_eq!(
+        listed[0],
+        [
+            file("created.py", 1, "mixed"),
+            file("edited.py", 3, "mixed"),
+            file("only.py", 1, "only"),
+            file("replaced.py", 3, "mixed"),
+        ]
+    );
+    assert_eq!(
+        listed[1],
+        [
+            file("created.py", 1, "mixed"),
+            file("edited.py", 3, "mixed"),
+            file("later.py", 1, "later"),
+            file("only.py", 1, "only"),
+            file("replaced.py", 3, "mixed"),
+        ]
+    );
+    harness.close().await;
+    fixture.close().await;
+}
+
 #[derive(Clone, Default)]
 struct CapturedTrace(
     Arc<std::sync::Mutex<Vec<u8>>>,

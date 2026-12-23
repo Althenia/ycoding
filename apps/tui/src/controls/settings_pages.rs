@@ -153,33 +153,7 @@ pub(super) fn build(app: &App, controls: &Controls, id: PageId, page: &mut Page<
     match id {
         PageId::Appearance => appearance(app, at, page),
         PageId::Workspace => workspace(app, controls, at, page),
-        PageId::Notifications => {
-            page.title = "Notifications";
-            page.section("This machine");
-            for (label, key, about) in [
-                (
-                    "Attention",
-                    "enabled",
-                    "Master switch for attention alerts.",
-                ),
-                (
-                    "System notifications",
-                    "notifications",
-                    "Notify about attention events.",
-                ),
-                ("Sounds", "sound", "Play the attention sound."),
-            ] {
-                let on = flag(app, &["attention", key], true);
-                page.setting(
-                    Row::Flag("attention", key, true),
-                    at,
-                    label,
-                    switch(on),
-                    about,
-                );
-            }
-            reset_row(page, at, "Reset notifications", "All three alerts on.");
-        }
+        PageId::Notifications => notifications(app, at, page),
         PageId::Office => {
             page.title = "Office";
             page.section("This machine");
@@ -198,8 +172,50 @@ pub(super) fn build(app: &App, controls: &Controls, id: PageId, page: &mut Page<
                 let on = flag(app, &["office", key], true);
                 page.setting(Row::Flag("office", key, true), at, label, switch(on), about);
             }
+            page.setting(
+                Row::Cycle(&["office", "start_view"], &["conversation", "office"]),
+                at,
+                "Start view",
+                stored(
+                    &text_setting(app, &["office", "start_view"], "conversation"),
+                    &[("conversation", "Conversation"), ("office", "Office")],
+                )
+                .to_owned(),
+                "Default workspace view.",
+            );
+            page.setting(
+                Row::Cycle(&["office", "bubbles"], &["off", "status", "excerpt"]),
+                at,
+                "Speech bubbles",
+                stored(
+                    &text_setting(app, &["office", "bubbles"], "status"),
+                    &[
+                        ("off", "Off"),
+                        ("status", "Status"),
+                        ("excerpt", "Completed text"),
+                    ],
+                )
+                .to_owned(),
+                "What a character says on the floor.",
+            );
+            page.setting(
+                Row::Cycle(&["office", "quality"], &["standard", "battery"]),
+                at,
+                "Rendering quality",
+                stored(
+                    &text_setting(app, &["office", "quality"], "standard"),
+                    &[("standard", "Standard"), ("battery", "Battery saver")],
+                )
+                .to_owned(),
+                "Animations or a static floor.",
+            );
             page.related(at, &[("Open Office floor", Row::Leave(Leave::Office))]);
-            reset_row(page, at, "Reset Office", "Labels and follow on.");
+            reset_row(
+                page,
+                at,
+                "Reset Office",
+                "Default view, labels, follow, bubbles and quality.",
+            );
         }
         PageId::Shortcuts => {
             page.title = "Keyboard shortcuts";
@@ -211,6 +227,32 @@ pub(super) fn build(app: &App, controls: &Controls, id: PageId, page: &mut Page<
                 "›",
                 "Record, unbind and reset keys.",
             );
+            let macos = cfg!(target_os = "macos");
+            for (section, keys) in [
+                (
+                    "Workspace",
+                    &[
+                        ("Commands", "command_list"),
+                        ("New session", "session_new"),
+                        ("Focus view", "view_focus"),
+                    ][..],
+                ),
+                ("Live Control", &[("Stop immediately", "session_interrupt")]),
+            ] {
+                page.section(section);
+                for (label, name) in keys {
+                    let chords = app.keymap.platform(name, macos);
+                    page.fact(
+                        label,
+                        if chords.is_empty() {
+                            "Unbound".to_owned()
+                        } else {
+                            chords
+                        },
+                        "",
+                    );
+                }
+            }
         }
         PageId::Voice => {
             page.title = "Voice & audio";
@@ -222,22 +264,130 @@ pub(super) fn build(app: &App, controls: &Controls, id: PageId, page: &mut Page<
                 "›",
                 "Choose the route and preview a voice.",
             );
-        }
-        PageId::LiveControl => {
-            page.title = "Live Control";
-            page.section("This Session");
+            let preferences = app.voice.preferences();
+            page.section("Current voice");
             page.fact(
-                "Live control",
-                NO_SWITCH,
-                "A terminal cannot show or approve a live control target. Use the desktop or web app.",
+                "Persona",
+                preferences.persona.label(),
+                "For voice chat and Live Control.",
+            );
+            page.fact(
+                "Sounds",
+                preferences.cue.label(),
+                "Start, pause and end cues.",
+            );
+            page.section("Output");
+            page.fact(
+                "Output device",
+                "System default",
+                "Uses the system audio route.",
             );
         }
+        PageId::LiveControl => live_control(app, at, page),
         PageId::Models => models(app, at, page),
         PageId::Agents => agents(app, at, page),
         PageId::Integrations => integrations(app, controls, at, page),
         PageId::App => diagnostics(app, controls, at, page),
         PageId::Meetings | PageId::Machine | PageId::Privacy | PageId::Account => {}
     }
+}
+
+fn notifications(app: &App, at: usize, page: &mut Page<'_>) {
+    page.title = "Notifications";
+    let alerts = flag(app, &["attention", "enabled"], true);
+    page.section("Attention");
+    page.setting(
+        Row::Flag("attention", "enabled", true),
+        at,
+        "Attention alerts",
+        switch(alerts),
+        "Master switch for the events below.",
+    );
+    for (label, about) in [
+        (
+            "Needs your input",
+            "Questions and decisions waiting for you.",
+        ),
+        ("Task complete", ""),
+        ("Task failed", ""),
+    ] {
+        page.fact(label, switch(alerts), about);
+    }
+    page.section("Delivery");
+    for (label, key, about) in [
+        ("Attention sound", "sound", "Play the attention sound."),
+        (
+            "System alerts",
+            "notifications",
+            "Show alerts outside YCoding.",
+        ),
+    ] {
+        let on = flag(app, &["attention", key], true);
+        page.setting(
+            Row::Flag("attention", key, true),
+            at,
+            label,
+            switch(on),
+            about,
+        );
+    }
+    page.fact(
+        "Notification content",
+        NO_SWITCH,
+        "The terminal has no lock-screen content filter.",
+    );
+    page.setting(
+        Row::Page(PageId::Voice),
+        at,
+        "Voice & audio",
+        "›",
+        "Preview or change alert sounds.",
+    );
+    page.related(at, &[("Notifications inbox", Row::Run(Command::Reviews))]);
+    reset_row(page, at, "Reset notifications", "All three alerts on.");
+}
+
+fn live_control(app: &App, at: usize, page: &mut Page<'_>) {
+    page.title = "Live Control";
+    page.section("Control pill");
+    for (label, about) in [
+        ("Pill position", "The pill belongs to the desktop app."),
+        ("Pause when I take over", "Set it in the desktop app."),
+        ("Screen highlights", "A terminal cannot draw on the screen."),
+    ] {
+        page.fact(label, NO_SWITCH, about);
+    }
+    let chords = app
+        .keymap
+        .platform("session_interrupt", cfg!(target_os = "macos"));
+    page.fact(
+        "Stop immediately",
+        if chords.is_empty() {
+            "Unbound".to_owned()
+        } else {
+            chords
+        },
+        "",
+    );
+    page.section("On this Mac");
+    page.setting(
+        Row::Page(PageId::Privacy),
+        at,
+        "System access",
+        "›",
+        "Accessibility, screen capture and microphone.",
+    );
+    page.setting(
+        Row::Run(Command::Interaction),
+        at,
+        "Open Live Control",
+        "›",
+        "Status and controls for this Session.",
+    );
+    page.related(
+        at,
+        &[("Browser targets", Row::Run(Command::IsolatedBrowser))],
+    );
 }
 
 fn appearance(app: &App, at: usize, page: &mut Page<'_>) {
@@ -258,7 +408,26 @@ fn appearance(app: &App, at: usize, page: &mut Page<'_>) {
         at,
         "Theme and accent",
         app.settings.theme_name().to_owned(),
-        "The accent is set by the theme.",
+        "Colour themes.",
+    );
+    page.setting(
+        Row::Cycle(
+            &["theme", "accent"],
+            &["theme", "cyan", "violet", "rose", "orange"],
+        ),
+        at,
+        "Accent color",
+        stored(
+            app.settings.accent(),
+            &[
+                ("theme", "Theme"),
+                ("cyan", "Cyan"),
+                ("violet", "Violet"),
+                ("rose", "Rose"),
+                ("orange", "Orange"),
+            ],
+        ),
+        "Selected controls and highlights.",
     );
     page.section("Interface");
     page.setting(
@@ -292,7 +461,18 @@ fn appearance(app: &App, at: usize, page: &mut Page<'_>) {
             &text_setting(app, &["session", "sidebar"], "auto"),
             &[("auto", "Auto"), ("hide", "Hidden")],
         ),
-        "The Session rail is on the right when it fits.",
+        "Auto shows the Session panel when it fits.",
+    );
+    page.setting(
+        Row::Cycle(&["session", "sidebar_side"], &["right", "left"]),
+        at,
+        "Panel position",
+        if app.settings.panel_left() {
+            "Left"
+        } else {
+            "Right"
+        },
+        "Where the Session panel docks.",
     );
     page.setting(
         Row::Cycle(&["office", "start_view"], &["conversation", "office"]),
@@ -316,7 +496,7 @@ fn appearance(app: &App, at: usize, page: &mut Page<'_>) {
 
 fn workspace(app: &App, controls: &Controls, at: usize, page: &mut Page<'_>) {
     page.title = "Workspace";
-    page.section("Workspace defaults · every new Session");
+    page.section("Session defaults · every new Session");
     match defaults(app, controls) {
         Some(value) => {
             for (label, key) in [
@@ -394,7 +574,7 @@ fn workspace(app: &App, controls: &Controls, at: usize, page: &mut Page<'_>) {
             "Open a Session to change them.",
         );
     }
-    page.section("Conversation · this machine");
+    page.section("Conversation");
     page.setting(
         Row::Cycle(&["session", "grouping"], &["auto", "none"]),
         at,
@@ -409,7 +589,7 @@ fn workspace(app: &App, controls: &Controls, at: usize, page: &mut Page<'_>) {
     page.setting(
         Row::Cycle(&["prompt", "paste"], &["compact", "full"]),
         at,
-        "Long pastes",
+        "Collapse long pastes",
         if app.settings.paste_summary() {
             "Collapsed"
         } else {
@@ -945,6 +1125,13 @@ fn reset(app: &mut App, controls: &mut Controls) -> Next {
         PageId::Office => {
             for key in ["labels", "follow"] {
                 save(app, controls, &["office", key], json!(true));
+            }
+            for (key, value) in [
+                ("start_view", "conversation"),
+                ("bubbles", "status"),
+                ("quality", "standard"),
+            ] {
+                save(app, controls, &["office", key], json!(value));
             }
             Next::None
         }

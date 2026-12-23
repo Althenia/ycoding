@@ -6,6 +6,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::Path,
     ptr,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub(super) struct Native {
@@ -37,6 +38,7 @@ impl DerefMut for Native {
 }
 
 unsafe extern "C" {
+    fn ycoding_analytics_contain_thread(report: extern "C" fn(*const std::ffi::c_char));
     fn ycoding_analytics_configure_storage(
         config: ffi::duckdb_config,
         root: *const std::ffi::c_char,
@@ -68,6 +70,28 @@ pub(super) fn storage_footprint(root: &Path) -> (u64, u64) {
         ycoding_analytics_measure_storage(root.as_ptr(), &mut apparent, &mut allocated)
     });
     (apparent, allocated)
+}
+
+static ABORTED_AT: AtomicU64 = AtomicU64::new(0);
+
+pub(super) extern "C" fn report_abort(message: *const std::ffi::c_char) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let _ = ABORTED_AT.compare_exchange(0, now.max(1), Ordering::AcqRel, Ordering::Acquire);
+    let message = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
+    tracing::error!(
+        error = %message,
+        "analytics stopped after DuckDB aborted; restart the service to restore usage reports"
+    );
+}
+
+pub(super) fn contain_thread() {
+    unsafe { ycoding_analytics_contain_thread(report_abort) }
+}
+
+pub(super) fn aborted_at() -> Option<u64> {
+    Some(ABORTED_AT.load(Ordering::Acquire)).filter(|seconds| *seconds > 0)
 }
 
 pub(super) fn storage_exhausted(message: &str) -> bool {

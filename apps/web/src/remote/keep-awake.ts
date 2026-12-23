@@ -159,7 +159,7 @@ function baseView(input: {
       ...base,
       tone: "attention",
       alert: status.lid === "error",
-      detail: `Idle ${status.state}; lid ${status.lid === "held" ? "held by another YCoding process" : status.lid ?? "not received"}. Held on by a deferred Session. The switch sets your manual preference only; the machine stays awake until the last deferred Session ends defer.${status.lid === "error" ? " Closing the lid may sleep this machine." : ""}`,
+      detail: `Idle ${status.state}; lid ${status.lid === "held" ? "held by another YCoding process" : status.lid ?? "not received"}. Held on by a deferred Session. The switch sets your manual preference only; the machine stays awake until the last deferred Session ends defer.${status.lid === "error" ? " Closing the lid may sleep this machine." : ""}${status.message ? ` ${status.message}` : ""}`,
     })
   if (status.lid === "error")
     return view({
@@ -168,7 +168,7 @@ function baseView(input: {
       alert: true,
       detail:
         status.message ??
-        "Idle sleep is held off, but lid-closed keep-awake could not be armed; closing the lid may sleep this machine.",
+        "Idle sleep is held off, but macOS does not confirm lid-closed keep-awake; closing the lid may sleep this machine.",
     })
   return view({
     ...base,

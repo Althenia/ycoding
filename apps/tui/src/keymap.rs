@@ -20,6 +20,9 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("command_list", "ctrl+p"),
     ("help_show", "<leader>?,f1"),
     ("sidebar_toggle", "<leader>b"),
+    ("sidebar_tab", "f9"),
+    ("board_column", "f3"),
+    ("board_classic", "f4"),
     ("panel_sessions", "f6"),
     ("panel_evidence", "f7"),
     ("panel_menu", "f8"),
@@ -733,6 +736,15 @@ impl Keymap {
             .filter(|(_, sequences)| sequences.contains(&sequence))
             .map(|(name, _)| *name)
             .collect()
+    }
+
+    /// Whether the user's own settings give this key to a command.
+    pub(crate) fn user_bound(&self, key: &Key) -> bool {
+        let defaults = Self::default();
+        let shipped = defaults.commands(false, key);
+        self.commands(false, key)
+            .iter()
+            .any(|name| !shipped.contains(name))
     }
 
     pub(crate) fn uses_leader(&self, name: &str) -> bool {

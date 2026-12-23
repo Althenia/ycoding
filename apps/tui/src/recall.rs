@@ -4,6 +4,8 @@ use crate::{
     wire,
 };
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use ycoding_client::Client;
 pub(crate) use ycoding_client::recall::Recall;
 
@@ -20,36 +22,293 @@ pub(crate) fn activation_ids(entry: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|item| wire::field(item, "activationMessageID"))
 }
 
-pub(crate) fn resident_entries(app: &crate::session::App) -> impl Iterator<Item = &Value> {
+/// Where each receipt belongs, rebuilt only when the receipts change.
+#[derive(Default)]
+pub(crate) struct Places {
+    stamp: (usize, usize, u64),
+    unlinked: Vec<(u64, usize)>,
+    linked: HashMap<String, Vec<(u64, usize)>>,
+    activated: HashMap<String, Vec<usize>>,
+    ids: HashMap<String, usize>,
+}
+
+impl Places {
+    fn read(stamp: (usize, usize, u64), entries: &[Value]) -> Self {
+        let mut places = Self {
+            stamp,
+            ..Self::default()
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            if entry["data"]["outcome"] == "abstained" && !entry["cue"].is_object() {
+                continue;
+            }
+            let created = entry["time"]["created"].as_u64().unwrap_or_default();
+            match wire::field(&entry["cue"], "messageID") {
+                Some(id) => places
+                    .linked
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push((created, index)),
+                None => places.unlinked.push((created, index)),
+            }
+            for id in activation_ids(entry) {
+                places
+                    .activated
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push(index);
+            }
+            if let Some(id) = wire::field(entry, "id") {
+                places.ids.insert(id.to_owned(), index);
+            }
+        }
+        places.unlinked.sort_unstable();
+        places
+    }
+}
+
+fn places(app: &crate::session::App) -> Rc<Places> {
+    let entries = &app.recall.entries;
+    let stamp = (
+        entries.as_ptr() as usize,
+        entries.len(),
+        app.recall.revision(),
+    );
+    let mut cache = app.recall_places.borrow_mut();
+    if cache.stamp != stamp {
+        *cache = Rc::new(Places::read(stamp, entries));
+    }
+    cache.clone()
+}
+
+fn visible(message: &Value) -> bool {
+    message["type"] != "compaction"
+        && !(matches!(wire::field(message, "type"), Some("system" | "synthetic"))
+            && crate::message::internal(message))
+}
+
+enum Run {
+    Message(usize),
+    Unlinked(std::ops::Range<usize>),
+    Linked(String),
+    Extra(usize),
+}
+
+/// Loaded messages and their receipts in reading order, addressed without copying the receipts, so its cost follows the loaded messages.
+pub(crate) struct Sequence<'a> {
+    messages: &'a [Value],
+    entries: &'a [Value],
+    places: Rc<Places>,
+    runs: Vec<(usize, Run)>,
+    len: usize,
+}
+
+impl<'a> Sequence<'a> {
+    pub(crate) fn new(app: &'a crate::session::App) -> Self {
+        let mut sequence = Self {
+            messages: &app.transcript.messages,
+            entries: &app.recall.entries,
+            places: Rc::default(),
+            runs: Vec::new(),
+            len: 0,
+        };
+        let messages = sequence.messages;
+        if app.recall.entries.is_empty() {
+            for index in 0..messages.len() {
+                sequence.push(Run::Message(index), 1);
+            }
+            return sequence;
+        }
+        sequence.places = places(app);
+        let places = sequence.places.clone();
+        let oldest = messages
+            .iter()
+            .filter(|message| visible(message))
+            .filter_map(|message| message["time"]["created"].as_u64())
+            .min();
+        let latest = messages
+            .iter()
+            .scan(0, |latest, message| {
+                *latest = message["time"]["created"]
+                    .as_u64()
+                    .map_or(*latest, |created| created.max(*latest));
+                Some(*latest)
+            })
+            .collect::<Vec<_>>();
+        let extras = sequence.activated(oldest, &latest);
+        for slot in 0..=messages.len() {
+            if let Some(index) = slot.checked_sub(1) {
+                sequence.push(Run::Message(index), 1);
+                if visible(&messages[index])
+                    && let Some(id) = wire::field(&messages[index], "id")
+                    && let Some(linked) = places.linked.get(id)
+                {
+                    sequence.push(Run::Linked(id.to_owned()), linked.len());
+                }
+            }
+            if let Some(oldest) = oldest {
+                let before = |bound: u64| {
+                    places
+                        .unlinked
+                        .partition_point(|(created, _)| *created < bound)
+                };
+                let start = before(
+                    slot.checked_sub(1)
+                        .map_or(oldest, |index| latest[index].max(oldest)),
+                );
+                let end = latest
+                    .get(slot)
+                    .map_or(places.unlinked.len(), |bound| before(*bound));
+                if start < end {
+                    sequence.push(Run::Unlinked(start..end), end - start);
+                }
+            }
+            for &(at, index) in &extras {
+                if at == slot {
+                    sequence.push(Run::Extra(index), 1);
+                }
+            }
+        }
+        sequence
+    }
+
+    fn activated(&self, oldest: Option<u64>, latest: &[u64]) -> Vec<(usize, usize)> {
+        let mut extras = std::collections::BTreeSet::new();
+        for message in self.messages {
+            if message["type"] != "skill" {
+                continue;
+            }
+            let Some(indices) =
+                wire::field(message, "id").and_then(|id| self.places.activated.get(id))
+            else {
+                continue;
+            };
+            for &index in indices {
+                let entry = &self.entries[index];
+                let created = entry["time"]["created"].as_u64().unwrap_or_default();
+                let linked = wire::field(&entry["cue"], "messageID");
+                let at = linked.and_then(|id| {
+                    self.messages
+                        .iter()
+                        .position(|message| wire::field(message, "id") == Some(id))
+                });
+                let placed = match linked {
+                    Some(_) => at.is_some_and(|at| visible(&self.messages[at])),
+                    None => oldest.is_some_and(|oldest| created >= oldest),
+                };
+                if !placed {
+                    let slot = at.map_or_else(
+                        || latest.partition_point(|bound| *bound <= created),
+                        |at| at + 1,
+                    );
+                    extras.insert((slot, index));
+                }
+            }
+        }
+        extras.into_iter().collect()
+    }
+
+    fn push(&mut self, run: Run, count: usize) {
+        self.runs.push((self.len, run));
+        self.len += count;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn get(&self, index: usize) -> &'a Value {
+        let run = self.runs.partition_point(|(start, _)| *start <= index) - 1;
+        let (start, run) = &self.runs[run];
+        let offset = index - start;
+        match run {
+            Run::Message(message) => &self.messages[*message],
+            Run::Unlinked(range) => &self.entries[self.places.unlinked[range.start + offset].1],
+            Run::Linked(id) => &self.entries[self.places.linked[id][offset].1],
+            Run::Extra(entry) => &self.entries[*entry],
+        }
+    }
+
+    pub(crate) fn position(&self, id: &str) -> Option<usize> {
+        let receipt = self.places.ids.get(id).copied();
+        let created = receipt.map(|index| {
+            self.entries[index]["time"]["created"]
+                .as_u64()
+                .unwrap_or_default()
+        });
+        self.runs.iter().rev().find_map(|(start, run)| match run {
+            Run::Message(message) => {
+                (wire::field(&self.messages[*message], "id") == Some(id)).then_some(*start)
+            }
+            Run::Unlinked(range) => {
+                let found = self.places.unlinked[range.clone()]
+                    .binary_search(&(created?, receipt?))
+                    .ok()?;
+                Some(start + found)
+            }
+            Run::Linked(message) => {
+                let found = self.places.linked[message]
+                    .iter()
+                    .position(|(_, index)| Some(*index) == receipt)?;
+                Some(start + found)
+            }
+            Run::Extra(entry) => (Some(*entry) == receipt).then_some(*start),
+        })
+    }
+}
+
+/// The newest receipts of the loaded history, oldest first, and whether older ones were left out.
+pub(crate) fn newest(app: &crate::session::App, limit: usize) -> (Vec<&Value>, bool) {
     let messages = &app.transcript.messages;
-    let visible = |message: &Value| {
-        message["type"] != "compaction"
-            && !(matches!(wire::field(message, "type"), Some("system" | "synthetic"))
-                && crate::message::internal(message))
-    };
+    let shown = messages
+        .iter()
+        .filter(|message| visible(message))
+        .filter_map(|message| wire::field(message, "id"))
+        .collect::<HashSet<_>>();
     let oldest = messages
         .iter()
         .filter(|message| visible(message))
         .filter_map(|message| message["time"]["created"].as_u64())
         .min();
-    app.recall.entries.iter().filter(move |entry| {
-        if activation_ids(entry).any(|id| {
-            app.transcript
-                .find(id)
-                .is_some_and(|message| message["type"] == "skill")
-        }) {
-            return true;
-        }
-        if let Some(id) = wire::field(&entry["cue"], "messageID") {
-            messages
-                .iter()
-                .any(|message| visible(message) && wire::field(message, "id") == Some(id))
-        } else {
+    let mut entries = app
+        .recall
+        .entries
+        .iter()
+        .rev()
+        .take_while(|entry| {
             oldest
                 .zip(entry["time"]["created"].as_u64())
-                .is_some_and(|(start, created)| created >= start)
-        }
-    })
+                .is_none_or(|(oldest, created)| created >= oldest)
+        })
+        .filter(|entry| {
+            activation_ids(entry).any(|id| {
+                app.transcript
+                    .find(id)
+                    .is_some_and(|message| message["type"] == "skill")
+            }) || match wire::field(&entry["cue"], "messageID") {
+                Some(id) => shown.contains(id),
+                None => oldest.is_some(),
+            }
+        })
+        .take(limit + 1)
+        .collect::<Vec<_>>();
+    let left_out = entries.len() > limit || app.recall.older_left_out;
+    entries.truncate(limit);
+    entries.reverse();
+    (entries, left_out)
+}
+
+#[cfg(test)]
+pub(crate) fn resident_entries(app: &crate::session::App) -> impl Iterator<Item = &Value> {
+    let sequence = Sequence::new(app);
+    (0..sequence.len())
+        .map(move |index| sequence.get(index))
+        .filter(|item| {
+            !app.transcript
+                .messages
+                .iter()
+                .any(|message| std::ptr::eq(message, *item))
+        })
 }
 
 pub(crate) fn lines(event: &Value, expanded: bool, withheld: bool, width: usize) -> Vec<Line> {
@@ -159,15 +418,25 @@ pub(crate) fn lines(event: &Value, expanded: bool, withheld: bool, width: usize)
     lines
 }
 
+pub(crate) async fn newest_rows(client: &Client, id: &str) -> Vec<Value> {
+    ycoding_client::recall::read_newest(client, id, false)
+        .await
+        .unwrap_or_default()
+}
+
 pub(crate) async fn load(client: &Client, id: &str) -> std::io::Result<Recall> {
-    let rows = ycoding_client::recall::read_history(client, id, false)
+    let history = ycoding_client::recall::read_history(client, id, false)
         .await
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    let mut recall = Recall::default();
-    for row in &rows {
-        recall.event(row);
-    }
-    Ok(recall)
+    compio::runtime::spawn_blocking(move || {
+        let mut recall = Recall::with_gaps(history.older_left_out, history.incomplete);
+        for row in &history.rows {
+            recall.event(row);
+        }
+        recall
+    })
+    .await
+    .map_err(|_| std::io::Error::other("Recall history could not be prepared"))
 }
 
 #[cfg(test)]

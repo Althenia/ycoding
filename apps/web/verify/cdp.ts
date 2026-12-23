@@ -125,7 +125,7 @@ export const cdpResponses = {
   },
 }
 
-export async function launchBrowser(executable: string, width: number, height: number, options: { readonly scrollbars?: boolean; readonly profile?: string } = {}) {
+export async function launchBrowser(executable: string, width: number, height: number, options: { readonly scrollbars?: boolean; readonly profile?: string; readonly replyDeadline?: number } = {}) {
   browserVersion(executable)
   const profile = options.profile ?? mkdtempSync(join(tmpdir(), "ycoding-web-verify-"))
   const child = spawn(executable, ["--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--disable-gpu", "--enable-unsafe-swiftshader", ...(options.scrollbars ? [] : ["--hide-scrollbars"]), "about:blank"], { stdio: ["ignore", "pipe", "pipe"] })
@@ -170,7 +170,16 @@ export async function launchBrowser(executable: string, width: number, height: n
         return
       }
       const id = ++next
-      pending.set(id, { method, resolve, reject })
+      const deadline = options.replyDeadline ?? 20_000
+      const timer = setTimeout(() => {
+        pending.delete(id)
+        reject(new Error(`${method}: no reply from Chrome within ${deadline}ms ${String(params.expression ?? params.type ?? "").slice(0, 200)}`))
+      }, deadline)
+      pending.set(id, {
+        method,
+        resolve: (value) => { clearTimeout(timer); resolve(value) },
+        reject: (error) => { clearTimeout(timer); reject(error) },
+      })
       socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }))
     })
   return {

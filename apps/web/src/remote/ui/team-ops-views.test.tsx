@@ -162,7 +162,7 @@ test("Screen 09 Subagents view filters and keeps completed work reachable with u
   expect(html).toContain("Restore Old subagent")
 })
 
-test("Screen 10 Shells view shows command, cwd, host, PID, exit status and empty vs unavailable states", () => {
+test("Screen 10 Shells view shows command, project, host, exit status and empty vs unavailable states", () => {
   const html = renderToString(() => (
     <ShellsOpsView
       data={() => data}
@@ -176,10 +176,9 @@ test("Screen 10 Shells view shows command, cwd, host, PID, exit status and empty
     />
   ))
   expect(html).toContain("cargo test -p ycoding-desktop")
-  expect(html).toContain("PID 4242")
+  expect(html).not.toContain("PID 4242")
   expect(html).toContain("Exit 0")
   expect(html).toContain("MacBook Pro")
-  expect(html).toContain("~/Code/ycoding")
 })
 
 test("Screen 11 Agent detail shows metadata, linked shell, steer form, stop and restart actions", () => {
@@ -373,7 +372,7 @@ test("TeamView renders ops views 08, 09, 10, 13 and 39 when opsView prop is supp
 
   const shellsHtml = renderTeamOps({ opsView: "shells" })
   expect(shellsHtml).toContain('data-ops-view="shells"')
-  expect(shellsHtml).toContain("PID 4242")
+  expect(shellsHtml).toContain("data-shell-id")
 
   const runningHtml = renderTeamOps({ opsView: "running" })
   expect(runningHtml).toContain('data-ops-view="running"')
@@ -528,7 +527,7 @@ test("a pending family change cannot display another root's agent or accept acti
 
 test("offline team retains confirmed process metadata but has no enabled stop or restart control", () => {
   const html = renderSelection("ses_root", data, false)
-  expect(html).toContain("PID 4242")
+  expect(html).toContain("data-shell-id")
   const actions = html.match(/<button[^>]*aria-label="(?:Stop|Restart) [^>]+>/g) ?? []
   expect(actions.length).toBeGreaterThan(0)
   expect(actions.filter(tag => !tag.includes("disabled"))).toEqual([])

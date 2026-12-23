@@ -73,8 +73,8 @@ pub struct ShellInput<'a> {
     pub session: &'a session::Id,
     pub id: Option<session_message::Id>,
     pub command: LosslessString,
-    pub shell: &'a Shell,
-    pub config: &'a Configuration,
+    pub shell: &'a Arc<Shell>,
+    pub config: &'a Arc<Configuration>,
 }
 
 impl Local {
@@ -660,9 +660,9 @@ impl Local {
                         .await
                         .map_err(|err| error("model.claude", &err.to_string()))?;
                 }
-                let budget = context_pressure::effective_input_window(&resolved.resolved.info)
-                    - self.0.services.compaction.context_safety_margin_tokens;
-                if budget <= 0 {
+                let window = context_pressure::effective_input_window(&resolved.resolved.info);
+                let budget = window - self.0.services.compaction.context_safety_margin_tokens;
+                if window > 0 && budget <= 0 {
                     return Err(IngressError::Compaction(
                         compaction_job::CompactionError::Conflict {
                             id: None,
@@ -670,7 +670,7 @@ impl Local {
                         },
                     ));
                 }
-                (resolved.binding, Some(budget))
+                (resolved.binding, (window > 0).then_some(budget))
             };
             if let Some(admission) = &admission {
                 admission
@@ -1016,7 +1016,12 @@ impl Local {
             return Err(IngressError::Compaction(
                 compaction_job::CompactionError::Conflict {
                     id: None,
-                    message: "Selected model has no positive compaction input budget".into(),
+                    message: if context <= 0 {
+                        "Selected model has no known context limit; set its limit.context to compact"
+                            .into()
+                    } else {
+                        "Selected model has no positive compaction input budget".into()
+                    },
                 },
             ));
         }
@@ -1385,20 +1390,21 @@ impl Local {
                             .unwrap_or(crate::session::autonomy::ExecutionMode::Sandboxed))
                     })
                     .await?;
-                let mut prepared = input
-                    .shell
-                    .prepare_with_execution(
-                        shell::CreateInput {
-                            command: input.command,
-                            cwd: Some(session.location.directory.as_lossless().clone()),
-                            timeout: ycoding_schema::schema::NonNegativeInt::new(0).expect("zero"),
-                            memory_limit_mb: None,
-                            metadata: Some(metadata),
-                        },
-                        input.config,
-                        execution,
-                    )
-                    .map_err(IngressError::Io)?;
+                let create = shell::CreateInput {
+                    command: input.command,
+                    cwd: Some(session.location.directory.as_lossless().clone()),
+                    timeout: ycoding_schema::schema::NonNegativeInt::new(0).expect("zero"),
+                    memory_limit_mb: None,
+                    metadata: Some(metadata),
+                };
+                let shell = input.shell.clone();
+                let config = input.config.clone();
+                let mut prepared = crate::exec::spawn_blocking(move || {
+                    shell.prepare_with_execution(create, &config, execution)
+                })
+                .await
+                .map_err(|_| ycoding_store::Error::Closed)?
+                .map_err(IngressError::Io)?;
                 let started = input
                     .shell
                     .create(&mut prepared)

@@ -15,6 +15,48 @@ pub fn grouped(value: u64) -> String {
     result
 }
 
+pub fn revert_report(undone: bool, revert: &Value) -> String {
+    let verb = if undone { "undone" } else { "redone" };
+    let files = revert["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file["file"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let skipped = revert["skipped"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some(format!(
+                "{} ({})",
+                entry["file"].as_str()?,
+                entry["reason"].as_str()?
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let missed = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!("Not restored: {skipped}.")
+    };
+    if !files.is_empty() {
+        let head = if undone { "Undone" } else { "Redone" };
+        return format!("{head}: {files}. {missed}").trim_end().to_owned();
+    }
+    if missed.is_empty() {
+        format!("Conversation {verb}. No files changed.")
+    } else {
+        format!("Nothing was {verb}. {missed}")
+    }
+}
+
+pub fn undo_unavailable(reason: &str) -> String {
+    format!("Undo is not available for this turn: {reason}. Nothing was changed.")
+}
+
 pub fn recorded(amount: &str) -> String {
     format!("{amount} recorded")
 }
@@ -141,6 +183,29 @@ mod tests {
 
     fn time(at: u64) -> String {
         format!("t{at} UTC")
+    }
+
+    #[test]
+    fn an_undo_or_redo_result_names_every_restored_and_every_kept_file() {
+        let kept =
+            json!({"file":"big.bin","reason":"it was changed after the turn, so it was kept"});
+        let full = json!({"files":[{"file":"src/a.ts"}],"skipped":[kept]});
+        assert_eq!(
+            revert_report(true, &full),
+            "Undone: src/a.ts. Not restored: big.bin (it was changed after the turn, so it was kept)."
+        );
+        assert_eq!(
+            revert_report(false, &json!({"files":[{"file":"src/a.ts"},{"file":"b"}]})),
+            "Redone: src/a.ts, b."
+        );
+        assert_eq!(
+            revert_report(false, &json!({"files":[],"skipped":[kept]})),
+            "Nothing was redone. Not restored: big.bin (it was changed after the turn, so it was kept)."
+        );
+        assert_eq!(
+            revert_report(true, &json!({})),
+            "Conversation undone. No files changed."
+        );
     }
 
     #[test]

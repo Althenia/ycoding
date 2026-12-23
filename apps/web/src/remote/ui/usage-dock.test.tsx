@@ -6,6 +6,7 @@ import { createRemoteHttp } from "../http"
 import { createRemoteStore, type RemoteStoreState } from "../store"
 import { buildUsageDockSeries, niceAxisCeiling, usageDockProjectRows } from "./usage-dock-model"
 import { UsageDock } from "./usage-dock"
+import { readDockReturn } from "./usage-period"
 import type { UsageReport } from "./usage-model"
 
 const now = Date.UTC(2026, 11, 19, 12, 0, 0)
@@ -111,6 +112,44 @@ test("expanded quota reports every account window, stale observation and reset w
   for (const label of ["Work", "85% left", "Hourly", "Resets", "Weekly credits", "$12.50", "$30.00", "Unlimited", "stale", "Timed out", "Last success", "3m ago"]) expect(html).toContain(label)
   expect(html).not.toContain("Local spend")
   expect(html).not.toMatch(/\b0% left/)
+})
+
+test("Back to the usage summary restores the range, metric and open quotas the drilldown left", () => {
+  const previousHistory = Object.getOwnPropertyDescriptor(globalThis, "history")
+  const left = { screen: 16, path: "/remote/session", range: "4w", metric: "cost", quotasOpen: false } as const
+  Object.defineProperty(globalThis, "history", { configurable: true, value: { state: { usageDock: left }, replaceState(state: unknown) { this.state = state as typeof this.state } } })
+  try {
+    const html = renderDock({ returnScreen: 16, initialRange: "7d", initialMetric: "tokens", now, timeZone: "UTC" })
+    expect(html).toMatch(/aria-pressed="true"[^>]*>Cost</)
+    expect(html).toMatch(/aria-pressed="true"[^>]*>4 weeks</)
+    const other = renderDock({ returnScreen: 17, initialRange: "7d", initialMetric: "tokens", now, timeZone: "UTC" })
+    expect(other).toMatch(/aria-pressed="true"[^>]*>Tokens</)
+  } finally {
+    if (previousHistory) Object.defineProperty(globalThis, "history", previousHistory)
+    else Reflect.deleteProperty(globalThis, "history")
+  }
+  expect(readDockReturn({ usageDock: left })).toEqual(left)
+  expect(readDockReturn({ usageDock: { ...left, range: "year" } })).toBeUndefined()
+  expect(readDockReturn(null)).toBeUndefined()
+})
+
+test("a restored view is taken once, so a later reopen or Back keeps newer choices and other history state", () => {
+  const previousHistory = Object.getOwnPropertyDescriptor(globalThis, "history")
+  const left = { screen: 16, path: "/remote/session", range: "4w", metric: "cost", quotasOpen: false } as const
+  const history = { state: { settingsSession: "kept", usageDock: left } as object, replaceState(state: object) { this.state = state } }
+  Object.defineProperty(globalThis, "history", { configurable: true, value: history })
+  try {
+    const back = renderDock({ returnScreen: 16, initialRange: "7d", initialMetric: "tokens", now, timeZone: "UTC" })
+    expect(back).toMatch(/aria-pressed="true"[^>]*>4 weeks</)
+    expect(history.state).toEqual({ settingsSession: "kept" })
+    expect(readDockReturn(history.state)).toBeUndefined()
+    const reopened = renderDock({ returnScreen: 16, initialRange: "7d", initialMetric: "tokens", now, timeZone: "UTC" })
+    expect(reopened).toMatch(/aria-pressed="true"[^>]*>7 days</)
+    expect(reopened).toMatch(/aria-pressed="true"[^>]*>Tokens</)
+  } finally {
+    if (previousHistory) Object.defineProperty(globalThis, "history", previousHistory)
+    else Reflect.deleteProperty(globalThis, "history")
+  }
 })
 
 test("a partially priced project and its period bar disclose missing prices", () => {

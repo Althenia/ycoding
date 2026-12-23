@@ -69,7 +69,7 @@ const decodePromptMutations = (value: unknown) => decodeArray((item) => {
 })(value)
 
 const readActionRects = (page: Page) => page.evaluate(
-  `[...document.querySelectorAll('[data-component-state="134"] .component-state__row button')].map((button) => {
+  `[...document.querySelectorAll('[data-component-state="134"] .component-state__row button')].filter((button) => !button.closest('.component-state__examples')).map((button) => {
     const rect = button.getBoundingClientRect()
     return { label: button.textContent?.trim() ?? '', x: rect.x, y: rect.y }
   })`,
@@ -178,6 +178,7 @@ test("#134 excludes a held-send failure belonging to another Session", async () 
     if (!rowAlreadyMounted) {
       await page.evaluate(`location.hash = '#screen/133'`)
       await until(page, `document.querySelector('[data-component-state="133"]') !== null`, "screen 133 mounted")
+      await page.evaluate(`document.querySelector('[data-component-state="133"] details.component-state__more').open = true`)
       await page.evaluate(`[...document.querySelectorAll('[data-component-state="133"] button')].find((button) => button.textContent?.trim() === 'Sessions sheet').click()`)
     }
     await until(page, `document.querySelector(${JSON.stringify(rowSelector)}) !== null`, "distinct actionable session row visible")

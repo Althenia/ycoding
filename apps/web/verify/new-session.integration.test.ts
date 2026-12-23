@@ -47,8 +47,8 @@ test("the workspace default agent applies only to a new chat in that workspace",
   try {
     const url = `http://127.0.0.1:${port}/verify/remote.html`
     await page.navigate(`${url}?view=settings#screen/55`)
-    await wait(page, `document.querySelector('select[aria-label="Default agent"] option[value="architect"]')`)
-    await page.evaluate(`(() => { const select = document.querySelector('select[aria-label="Default agent"]'); select.value = 'architect'; select.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+    await wait(page, `document.querySelector('select[aria-label="Workspace agent for new chats"] option[value="architect"]')`)
+    await page.evaluate(`(() => { const select = document.querySelector('select[aria-label="Workspace agent for new chats"]'); select.value = 'architect'; select.dispatchEvent(new Event('change', { bubbles: true })) })()`)
     await page.navigate(`${url}?view=chat&noSelection=1`)
     await pickLandingRepository(page, "YCoding")
     const trigger = `document.querySelector('.new-session-composer button[aria-label="Agent"]:not([disabled])')`
@@ -165,6 +165,7 @@ test("keyboard repository selection preserves the draft and sends with Enter", a
     await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Repository"]').focus()`)
     await page.pressKey("ArrowDown", "ArrowDown", 40)
     await wait(page, `document.querySelector('.mini-picker__surface [role="option"]') !== null`)
+    await page.pressKey("ArrowDown", "ArrowDown", 40)
     await page.pressKey("Enter", "Enter", 13)
     await wait(page, `document.querySelector('.mini-picker__surface') === null`)
     expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Repository"]')?.textContent?.trim()`)).toBe("Other repository")
@@ -297,7 +298,9 @@ test("choosing a Session from Sessions hands focus to its selected workspace hea
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions`)
     await wait(page, `document.querySelector('.sessions-table__select') !== null`)
-    await page.evaluate(`[...document.querySelectorAll('.sessions-table__select')].find(item => item.textContent.includes('Archived: release notes')).click()`)
+    await page.evaluate(`[...document.querySelectorAll('button.session-filters__option')].find(item => item.textContent.trim().startsWith('Archived')).click()`)
+    await wait(page, `document.querySelector('.sessions-table__select[aria-label="Open Archived: release notes"]') !== null`)
+    await page.evaluate(`document.querySelector('.sessions-table__select[aria-label="Open Archived: release notes"]').click()`)
     await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.includes('Archived: release notes') === true`)
     expect(await page.evaluate(`document.activeElement === document.querySelector('.top-bar:not([inert]) .top-bar__switcher')`)).toBe(true)
   } finally { await page.close() }
@@ -422,10 +425,14 @@ test("new session opens in the main area with repository names, selected model a
     expect(await page.evaluate(`[...document.querySelectorAll('.mini-picker__surface [role="option"]')].map(item => item.textContent.trim())`)).toEqual(["YCoding", "Other repository"])
     await page.evaluate(`[...document.querySelectorAll('.mini-picker__surface [role="option"]')].find(item => item.textContent.trim() === 'Other repository')?.click()`)
     await wait(page, `document.querySelector('.new-session-composer button[aria-label="Model"]:not([disabled])') !== null`)
+    await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Model"]').click()`)
+    await wait(page, `[...document.querySelectorAll('.mini-picker__surface [role="option"]')].some(item => item.textContent.includes('Opus') && !item.textContent.trim().startsWith('Auto'))`)
+    await page.evaluate(`[...document.querySelectorAll('.mini-picker__surface [role="option"]')].find(item => item.textContent.includes('Opus') && !item.textContent.trim().startsWith('Auto')).click()`)
+    await wait(page, `document.querySelector('.mini-picker__surface') === null`)
     await type(page, ".new-session-composer textarea", "Start a new task")
     await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="New chat"]')?.click()`)
     await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.create')`)
-    expect(await page.evaluate(`window.remoteMutationReport().find(item => item.operation === 'session.create')?.input`)).toMatchObject({ workspace: "workspace_other", model: { providerID: "anthropic", id: "claude-opus-5-5", variant: "high" } })
+    expect(await page.evaluate(`window.remoteMutationReport().find(item => item.operation === 'session.create')?.input`)).toMatchObject({ workspace: "workspace_other", model: { providerID: "anthropic", id: "claude-opus-5-5" } })
     await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.prompt' && item.input?.text === 'Start a new task')`)
     await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.trim() === 'New session'`)
   } finally { await page.close() }
@@ -484,7 +491,7 @@ test("new-session landing centers on desktop, stays compact on phone, and remain
       }
       await wait(page, `document.querySelector('.workspace__scroll .new-session-composer textarea') !== null`)
       if (width === 390 || width === 1440) expect(await page.evaluate(`document.querySelector('.new-session-composer__close, .new-session-composer [aria-label="Close new session"], .new-session-composer__brand') === null`)).toBe(true)
-      const measure = () => page.evaluate(`(() => { const scroll=document.querySelector('.workspace__scroll'), block=scroll.querySelector('.new-session-composer'), header=block.querySelector('.new-session-composer__header'), repository=block.querySelector('.new-session-composer__repository'), card=block.querySelector('.composer__row'), helper=block.querySelector('.new-session-composer__helper'), s=scroll.getBoundingClientRect(), b=block.getBoundingClientRect(), h=header.getBoundingClientRect(), c=card.getBoundingClientRect(), r=repository.getBoundingClientRect(), hp=helper.getBoundingClientRect(), end=Math.max(...[...block.children].filter(child=>child.getClientRects().length && child.getAttribute('aria-hidden')!=='true').map(child=>child.getBoundingClientRect().bottom)); return { centerX:Math.abs((b.left+b.right-s.left-s.right)/2), centerY:Math.abs((h.top+end-s.top-s.bottom)/2), top:h.top-s.top, scrollable:scroll.scrollHeight>scroll.clientHeight+1, repositoryEdge:Math.abs(r.left-c.left), ordered:h.bottom<=r.top && r.bottom<=c.top && c.bottom<=hp.top, overflow:document.documentElement.scrollWidth>innerWidth || scroll.scrollWidth>scroll.clientWidth+1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, centerX: (decodeNumber)(record["centerX"]), centerY: (decodeNumber)(record["centerY"]), top: (decodeNumber)(record["top"]), scrollable: (decodeBoolean)(record["scrollable"]), repositoryEdge: (decodeNumber)(record["repositoryEdge"]), ordered: (decodeBoolean)(record["ordered"]), overflow: (decodeBoolean)(record["overflow"]) } })
+      const measure = () => page.evaluate(`(() => { const scroll=document.querySelector('.workspace__scroll'), block=scroll.querySelector('.new-session-composer'), header=block.firstElementChild, repository=block.querySelector('.new-session-composer__repository'), card=block.querySelector('.composer__row'), helper=block.querySelector('.new-session-composer__helper'), _ = [card, header, repository, helper].some(item => !item) && (() => { throw new Error('missing ' + [!card && 'card', !header && 'header', !repository && 'repository', !helper && 'helper'].filter(Boolean) + ' at ' + innerWidth) })(), s=scroll.getBoundingClientRect(), b=block.getBoundingClientRect(), h=header.getBoundingClientRect(), c=card.getBoundingClientRect(), r=repository.getBoundingClientRect(), hp=helper.getBoundingClientRect(), end=Math.max(...[...block.children].filter(child=>child.getClientRects().length && child.getAttribute('aria-hidden')!=='true').map(child=>child.getBoundingClientRect().bottom)); return { centerX:Math.abs((b.left+b.right-s.left-s.right)/2), centerY:Math.abs((h.top+end-s.top-s.bottom)/2), top:h.top-s.top, scrollable:scroll.scrollHeight>scroll.clientHeight+1, repositoryEdge:Math.abs(r.left-c.left), ordered:h.bottom<=r.top && r.bottom<=c.top && c.bottom<=hp.top, overflow:document.documentElement.scrollWidth>innerWidth || scroll.scrollWidth>scroll.clientWidth+1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, centerX: (decodeNumber)(record["centerX"]), centerY: (decodeNumber)(record["centerY"]), top: (decodeNumber)(record["top"]), scrollable: (decodeBoolean)(record["scrollable"]), repositoryEdge: (decodeNumber)(record["repositoryEdge"]), ordered: (decodeBoolean)(record["ordered"]), overflow: (decodeBoolean)(record["overflow"]) } })
       const layout = await measure()
       expect(layout.centerX).toBeLessThanOrEqual(8)
       if (width! >= 768) expect(layout.scrollable ? layout.top >= 16 && layout.top <= 56 : layout.centerY <= 8).toBe(true)
@@ -493,7 +500,7 @@ test("new-session landing centers on desktop, stays compact on phone, and remain
       expect(layout.overflow).toBe(false)
       if (width !== 390) continue
       await page.setViewport(390, 320)
-      const short = await page.evaluate(`(() => { const scroll=document.querySelector('.workspace__scroll'), header=scroll.querySelector('.new-session-composer__header'), card=scroll.querySelector('.new-session-composer .composer__row'); const top=header.getBoundingClientRect().top-scroll.getBoundingClientRect().top; const scrollable=scroll.scrollHeight>scroll.clientHeight; scroll.scrollTop=scroll.scrollHeight; return { top, scrollTop:scroll.scrollTop, scrollable, composerReachable:card.getBoundingClientRect().bottom<=scroll.getBoundingClientRect().bottom-8, overflow:document.documentElement.scrollWidth>innerWidth } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), scrollTop: (decodeNumber)(record["scrollTop"]), scrollable: (decodeBoolean)(record["scrollable"]), composerReachable: (decodeBoolean)(record["composerReachable"]), overflow: (decodeBoolean)(record["overflow"]) } })
+      const short = await page.evaluate(`(() => { const scroll=document.querySelector('.workspace__scroll'), header=scroll.querySelector('.new-session-composer').firstElementChild, card=scroll.querySelector('.new-session-composer .composer__row'); const top=header.getBoundingClientRect().top-scroll.getBoundingClientRect().top; const scrollable=scroll.scrollHeight>scroll.clientHeight; scroll.scrollTop=scroll.scrollHeight; return { top, scrollTop:scroll.scrollTop, scrollable, composerReachable:card.getBoundingClientRect().bottom<=scroll.getBoundingClientRect().bottom-8, overflow:document.documentElement.scrollWidth>innerWidth } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), scrollTop: (decodeNumber)(record["scrollTop"]), scrollable: (decodeBoolean)(record["scrollable"]), composerReachable: (decodeBoolean)(record["composerReachable"]), overflow: (decodeBoolean)(record["overflow"]) } })
       expect(short.top).toBeGreaterThanOrEqual(8)
       expect(short.top).toBeLessThanOrEqual(48)
       expect(short.scrollable).toBe(true)

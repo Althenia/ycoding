@@ -1095,12 +1095,14 @@ fn patches<'a>(messages: impl Iterator<Item = &'a Input>) -> Result<Vec<Patch>, 
         .filter(|message| message.kind == InputType::Assistant)
         .flat_map(|message| message.content.iter().flatten())
     {
-        if !matches!(tool.name.as_str(), Some("edit" | "patch" | "apply_patch"))
-            || tool
-                .state
-                .status
-                .as_ref()
-                .is_none_or(|status| status.as_str() != Some("completed"))
+        if !matches!(
+            tool.name.as_str(),
+            Some("edit" | "write" | "patch" | "apply_patch")
+        ) || tool
+            .state
+            .status
+            .as_ref()
+            .is_none_or(|status| status.as_str() != Some("completed"))
         {
             continue;
         }

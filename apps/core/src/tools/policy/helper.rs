@@ -334,6 +334,13 @@ impl Models {
                 session.model.as_ref(),
             )
             .cloned()
+            .map(|selected| {
+                if role == Role::Compaction || agent.model.as_ref() == Some(&selected) {
+                    selected
+                } else {
+                    crate::session::persistent::automatic(selected)
+                }
+            })
             .or_else(|| self.models.catalog().default_selection(&saved))
             .ok_or_else(|| "No helper model is available".to_owned())?;
         self.resolve(session, &selected).await

@@ -10,6 +10,9 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+pub(crate) mod side;
+pub(crate) use side::{Tab, tab_at};
+
 const BORDER: Color = crate::chrome::BORDER;
 const PANEL: Color = crate::dialog::PANEL;
 pub(crate) const OVERLAY_ALPHA: u16 = 70;
@@ -50,6 +53,7 @@ pub(crate) struct State {
     pub hidden: bool,
     pub wide: bool,
     pub scroll: usize,
+    pub tab: Tab,
 }
 
 impl Default for State {
@@ -65,6 +69,7 @@ impl Default for State {
             hidden: false,
             wide: false,
             scroll: 0,
+            tab: Tab::default(),
         }
     }
 }
@@ -132,6 +137,20 @@ pub(crate) fn placement(app: &App, total: usize) -> Option<Placement> {
     } else {
         Placement::Overlay
     })
+}
+
+pub(crate) fn docked_left(app: &App, total: usize) -> bool {
+    app.settings.panel_left() && placement(app, total) == Some(Placement::Docked)
+}
+
+pub(crate) fn join_left(base: &Line, rail: Line, width: usize, cols: usize) -> Line {
+    let mut spans = rail.spans;
+    spans.extend(terminal::cells(base, width).into_iter().skip(cols));
+    let mut line = base.clone();
+    line.text = spans.iter().map(|(_, text)| text.as_str()).collect();
+    line.spans = spans;
+    line.links.retain(|link| link.cols.start >= cols);
+    line
 }
 
 pub(crate) fn toggle_panel(app: &mut App) {
@@ -252,6 +271,8 @@ pub(crate) enum Target {
     Section(Section),
     Child(String),
     TaskPage { older: bool },
+    Run(crate::palette::Command),
+    Tab(Tab),
 }
 
 pub(crate) struct Rendered {
@@ -708,15 +729,9 @@ pub(crate) fn sessions(
     lines
 }
 
-pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered {
-    let mut builder = Builder {
-        cols,
-        rail,
-        label_pad: usize::from(rail >= 50.0),
-        rows: Vec::new(),
-        targets: Vec::new(),
-    };
-    changes(&mut builder, app);
+fn sections(builder: &mut Builder, app: &App) {
+    let cols = builder.cols;
+    changes(builder, app);
     let expanded = |section: Section| app.rail.expanded.contains(&section);
     builder.header(
         Section::Session,
@@ -731,7 +746,7 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
         builder.blank();
     }
     goal(
-        &mut builder,
+        builder,
         &app.autonomy,
         expanded(Section::Goal),
         app.transcript.zone,
@@ -741,23 +756,38 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
         builder.row_between("Review", &format!("{reviews} waiting"), WARNING, 1, cols);
     }
     if app.settings.builtin_enabled("internal:sidebar-context") {
-        context(&mut builder, app, expanded(Section::Context));
+        context(builder, app, expanded(Section::Context));
     }
     if app.settings.builtin_enabled("internal:sidebar-todo") {
-        todo(&mut builder, &app.todos, expanded(Section::Todo));
+        todo(builder, &app.todos, expanded(Section::Todo));
     }
     if app.settings.builtin_enabled("internal:sidebar-subagents") {
-        subagents(&mut builder, app, expanded(Section::Subagents));
+        subagents(builder, app, expanded(Section::Subagents));
     }
     if app.settings.builtin_enabled("internal:sidebar-mcp") {
-        mcp(&mut builder, &app.mcp, expanded(Section::Mcp));
+        mcp(builder, &app.mcp, expanded(Section::Mcp));
     }
     for text in
         crate::view::frontend_slot_lines(app, crate::frontend_extensions::Slot::SidebarContent)
     {
         builder.text(text, TEXT, false, cols.saturating_sub(6));
     }
-    let viewport = rows.saturating_sub(1);
+}
+
+pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered {
+    let mut builder = Builder {
+        cols,
+        rail,
+        label_pad: usize::from(rail >= 50.0),
+        rows: Vec::new(),
+        targets: Vec::new(),
+    };
+    if app.rail.tab == Tab::Changes {
+        sections(&mut builder, app);
+    } else {
+        side::fill(&mut builder, app, app.rail.tab);
+    }
+    let viewport = rows.saturating_sub(2);
     let max_scroll = builder.rows.len().saturating_sub(viewport);
     let offset = app.rail.scroll.min(max_scroll);
     let overflow = max_scroll > 0;
@@ -777,9 +807,12 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     }
     let mut lines = canvases.into_iter().map(Canvas::line).collect::<Vec<_>>();
     let mut header = Canvas::band(cols);
-    header.put(2, "CHANGES", INFO, true);
-    header.put(cols.saturating_sub(11), "Diff   ›", INFO, true);
+    header.put(2, app.rail.tab.title(), INFO, true);
+    if app.rail.tab == Tab::Changes {
+        header.put(cols.saturating_sub(11), "Diff   ›", INFO, true);
+    }
     lines.insert(0, header.line());
+    lines.insert(1, side::tab_row(app.rail.tab, cols).line());
     while lines.len() < rows {
         lines.push(Canvas::new(cols).line());
     }
@@ -789,7 +822,7 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
         .filter_map(|(row, section)| {
             row.checked_sub(offset)
                 .filter(|row| *row < viewport)
-                .map(|row| (row + 1, section))
+                .map(|row| (row + 2, section))
         })
         .collect();
     Rendered {
@@ -1148,19 +1181,16 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         if let Some(variant) = field(model, "variant") {
             builder.row("Variant", &fit(variant, "Variant".len()), TEXT);
         }
-        let text = match window.and_then(|value| {
-            Some((
-                value["context"]["total"].as_f64()?,
-                value["context"]["limit"].as_f64()?,
-            ))
-        }) {
-            Some((total, limit)) => format!(
+        let text = match window.and_then(|value| value["context"]["total"].as_f64()) {
+            Some(total) => format!(
                 "{}{} / {}",
                 context_estimate_prefix(value),
                 grouped(total),
-                grouped(limit)
+                value["context"]["limit"]
+                    .as_f64()
+                    .map_or_else(|| "unknown".to_owned(), grouped)
             ),
-            _ => "not measured".to_owned(),
+            None => "not measured".to_owned(),
         };
         builder.row(
             if antigravity && window.is_some() {
@@ -1250,14 +1280,23 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
                 SUCCESS,
             );
         }
-        let compacted = app
-            .transcript
-            .messages
-            .iter()
-            .filter(|message| message["type"] == "compaction" && message["status"] == "completed")
-            .count();
-        if compacted > 0 {
-            builder.row("Compacted", &compacted.to_string(), LABEL);
+        if let Some((bars, compacted)) =
+            crate::context_page::turn_bars(&app.transcript.messages, row_width)
+        {
+            builder.blank();
+            let scope = if app.transcript.before.is_some() {
+                "loaded turns"
+            } else {
+                "per turn"
+            };
+            builder.row("Window history", scope, TEXT);
+            if !bars.is_empty() {
+                builder.row(&bars, "", SUCCESS);
+            }
+            if let Some((turn, before, after)) = compacted {
+                builder.row(&format!("Compacted at turn {turn}"), "", INFO);
+                builder.row(&fit(&format!("{before} → {after} tokens"), 0), "", SUBDUED);
+            }
         }
     }
     match hit {
@@ -2044,7 +2083,7 @@ mod tests {
                 BORDER
             };
             for index in 0..3 {
-                let row = index + 3;
+                let row = index + 4;
                 assert_eq!(
                     rail.targets[index],
                     (row, Target::Section(Section::Session))
@@ -2054,7 +2093,7 @@ mod tests {
                     Some(edge)
                 );
             }
-            assert!(rail.lines[4].text.contains(if expanded {
+            assert!(rail.lines[5].text.contains(if expanded {
                 "− SESSION"
             } else {
                 "+ SESSION"
@@ -2245,5 +2284,34 @@ mod tests {
             rendered.contains("no counts"),
             "missing unreported cache state:\n{rendered}"
         );
+    }
+}
+
+#[cfg(test)]
+mod panel_side_tests {
+    use super::*;
+
+    #[test]
+    fn a_left_panel_docks_before_the_conversation_and_keeps_its_tabs_clickable() {
+        let size = (160, 40);
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.id = Some("ses_test".into());
+        app.transcript.info = serde_json::json!({"id":"ses_test"});
+        app.rail.open = true;
+        app.settings
+            .update(&["session", "sidebar_side"], serde_json::json!("left"))
+            .unwrap();
+        let cols = columns(Placement::Docked, size.0);
+        assert!(crate::view::transcript_columns(&app, size).start >= cols);
+        assert!((0..cols).any(|col| (0..size.1).any(|row| matches!(
+            crate::view::rail_hit(&app, size, row, col),
+            Some(Target::Tab(_))
+        ))));
     }
 }

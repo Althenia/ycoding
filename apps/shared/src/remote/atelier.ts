@@ -124,6 +124,7 @@ export function toolComponent(name: string, input: unknown, structured: unknown,
       if (info.encoding !== "base64") return { ...item, kind: "code", title: "Read file", text: typeof info.content === "string" && info.content ? bounded(info.content, 8192) : item.text }
       break
     case "edit":
+    case "write":
     case "patch":
     case "apply_patch": {
       const patches = Array.isArray(info.files) ? info.files.slice(0, 64).flatMap(file => record(file) && typeof file.patch === "string" ? [file.patch.slice(0, 8193)] : []) : []

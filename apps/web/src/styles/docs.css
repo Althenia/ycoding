@@ -1063,3 +1063,4 @@
     grid-column: 1 / -1;
   }
 }
+.overlay--docs-search .overlay__body, .overlay--docs-nav .overlay__body, .overlay--docs-toc .overlay__body { padding: 0; }

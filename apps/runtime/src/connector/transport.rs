@@ -306,14 +306,16 @@ async fn supervise(
                 operations::record(Metric::RemoteConnection, 1, outcome);
             }
         }
+        let (side, close_code, reason) = lifetime
+            .end()
+            .unwrap_or_else(|| ("runtime", None, cause(&result).to_owned()));
         tracing::info!(
             attempt,
             connection = lifetime.connection(),
             cause = cause(&result),
-            close_code = match &result {
-                Err(Error::Connection(ConnectionFailure::Closed { code, .. })) => *code,
-                _ => None,
-            },
+            side,
+            close_code,
+            reason,
             established_ms,
             "remote connection attempt ended"
         );
@@ -569,6 +571,8 @@ async fn reap(jobs: &mut Vec<TaskHandle<()>>) -> Result<(), Error> {
     Ok(())
 }
 
+const INVALIDATION_WINDOW: Duration = Duration::from_millis(250);
+
 const QUOTA_REFRESH: Duration = Duration::from_secs(60);
 
 struct Pacing {
@@ -658,8 +662,11 @@ struct Driver {
     bound_tracks: BTreeMap<String, TrackPublisher>,
 }
 
+type ConnectionEnd = (&'static str, Option<u16>, String);
+
 struct ConnectionLifetime {
     opened: std::sync::Mutex<Option<(Instant, String)>>,
+    ended: std::sync::Mutex<Option<ConnectionEnd>>,
     attempt: u32,
     lost: Option<Instant>,
 }
@@ -668,6 +675,7 @@ impl ConnectionLifetime {
     fn new(attempt: u32, lost: Option<Instant>) -> Self {
         Self {
             opened: std::sync::Mutex::new(None),
+            ended: std::sync::Mutex::new(None),
             attempt,
             lost,
         }
@@ -707,6 +715,16 @@ impl ConnectionLifetime {
             .lock()
             .ok()
             .and_then(|opened| opened.as_ref().map(|(opened, _)| opened.elapsed()))
+    }
+
+    fn ended_by(&self, side: &'static str, code: Option<u16>, reason: &str) {
+        if let Ok(mut ended) = self.ended.lock() {
+            ended.get_or_insert_with(|| (side, code, reason.chars().take(64).collect()));
+        }
+    }
+
+    fn end(&self) -> Option<ConnectionEnd> {
+        self.ended.lock().ok().and_then(|ended| ended.clone())
     }
 
     fn connection(&self) -> Option<String> {
@@ -968,7 +986,7 @@ async fn connect(
         0,
     )
     .map_err(|_| Error::Setup)?;
-    machine.set_pong_timeout_ms(1_000);
+    machine.set_pong_timeout_ms(ycoding_protocol::connection::RELAY_PONG_TIMEOUT_MS);
     let (track_stop, _) = watch::channel(false);
     let dynamic_tracks = crate::tracks::DynamicTracks::new(tasks.pacing.wake.clone());
     dynamic_tracks.bind(&mut machine);
@@ -1013,7 +1031,8 @@ async fn connect(
         completion_channels::<(Done, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
     let mut next_quota_refresh: Option<Instant> = None;
     let mut invalidation_pending = false;
-    let mut shell_invalidation = None;
+    let mut due_invalidation = None;
+    let mut invalidated_at = None::<Instant>;
     let mut woken = false;
     let mut credential_expires_at = credential.expires_at;
     let mut expiry_at = Instant::now()
@@ -1025,253 +1044,279 @@ async fn connect(
     let mut renew_due = Instant::now() + renewal_delay(credential_expires_at, ids::now_millis());
     let mut renewal_failures = 0u32;
     let mut renewal: Option<crate::dispatch::Boxed<Result<super::Credential, Error>>> = None;
-    loop {
+    enum Event {
+        Expired,
+        StartRenew,
+        Renewed(Result<super::Credential, Error>),
+        SystemWake,
+        Woken,
+        Track(Result<TrackRequest, async_channel::RecvError>),
+        UsageChanged(bool),
+        Timer,
+        Notification(notifications::Finished),
+        LegacyRead,
+        Completed(Result<(Done, Option<Settled>), async_channel::RecvError>),
+        Incoming(Incoming),
+    }
+    'drive: loop {
         if !control.current(intent.generation) {
             return Err(local_fault("intent_changed"));
         }
         if !driver.established && Instant::now() >= ready_by {
             return Err(ConnectionFailure::HandshakeTimedOut.into());
         }
-        let now = driver.now();
-        for decision in driver.machine.advance(now) {
-            match decision {
-                Decision::Closed(close) => return Err(driver.timer_close(close.category)),
-                Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
-                _ => {}
+        let queued = driver
+            .machine
+            .pong_overdue(driver.now())
+            .then(|| carrier.try_recv())
+            .flatten();
+        let event = 'event: {
+            if let Some(incoming) = queued {
+                break 'event Event::Incoming(incoming);
             }
-        }
-        reap(&mut tasks.jobs).await?;
-        if driver.established {
-            let usage_changed = usage_published.as_mut().is_some_and(|publication| {
-                if publication.has_changed().unwrap_or(false) {
-                    let _ = publication.borrow_and_update();
-                    true
-                } else {
-                    false
+            let now = driver.now();
+            for decision in driver.machine.advance(now) {
+                match decision {
+                    Decision::Closed(close) => {
+                        driver.log_ping_timeout(&mut carrier);
+                        lifetime.ended_by(
+                            "runtime",
+                            Some(1011),
+                            driver.machine.close_cause().unwrap_or("protocol_limit"),
+                        );
+                        return Err(driver.timer_close(close.category));
+                    }
+                    Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
+                    _ => {}
                 }
-            });
-            let woke = std::mem::take(&mut woken) || usage_changed;
-            let mut raised = false;
-            let now = Instant::now();
-            let missed = subscriber.drain(&core.events, now, |item| {
+            }
+            reap(&mut tasks.jobs).await?;
+            if driver.established {
+                let usage_changed = usage_published.as_mut().is_some_and(|publication| {
+                    if publication.has_changed().unwrap_or(false) {
+                        let _ = publication.borrow_and_update();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                let woke = std::mem::take(&mut woken) || usage_changed;
+                let mut raised = false;
+                let now = Instant::now();
+                let missed = subscriber.drain(&core.events, now, |item| {
                 driver.notification_event(item);
                 if matches!(&item.payload, Payload::Ephemeral(event) if matches!(event.data.name(), "shell.created" | "shell.exited" | "shell.deleted"))
                 {
-                    shell_invalidation
-                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+                    due_invalidation
+                        .get_or_insert_with(|| Instant::now() + INVALIDATION_WINDOW);
                 }
                 raised |= matches!(&item.payload, Payload::Durable(event) if matches!(
                     event.type_.as_str(),
                     Some("session.created.2" | "session.deleted.2" | "session.updated.1" | "session.archived.2" | "session.unarchived.2")
                 ));
             });
-            if missed {
-                driver.notification_gap();
-                raised = true;
-                shell_invalidation.get_or_insert_with(Instant::now);
+                if missed {
+                    driver.notification_gap();
+                    raised = true;
+                    due_invalidation.get_or_insert_with(Instant::now);
+                }
+                if coordination.drain(&core.events, now, |_| raised = true) {
+                    raised = true;
+                }
+                invalidation_pending |= raised || usage_changed;
+                let inventory_ready = invalidation_pending
+                    && (raised || woke)
+                    && core.sessions.views_current().unwrap_or(false);
+                if inventory_ready {
+                    invalidation_pending = false;
+                    due_invalidation.get_or_insert_with(Instant::now);
+                }
+                let spaced = invalidated_at.map(|at| at + INVALIDATION_WINDOW);
+                if due_invalidation
+                    .is_some_and(|due| spaced.map_or(due, |next| due.max(next)) <= Instant::now())
+                {
+                    due_invalidation = None;
+                    invalidated_at = Some(Instant::now());
+                    let body = v5::frame::Body::Control(v5::Control {
+                        kind: Some(v5::control::Kind::InventoryInvalidated(
+                            v5::InventoryInvalidated {},
+                        )),
+                    });
+                    driver
+                        .machine
+                        .enqueue(
+                            body.clone(),
+                            driver.reserve(v5::LedgerClass::Normal, body),
+                            driver.now(),
+                        )
+                        .map_err(protocol_error)?;
+                }
             }
-            if coordination.drain(&core.events, now, |_| raised = true) {
-                raised = true;
+            if driver.established {
+                driver.notifications.start_reads(core);
             }
-            invalidation_pending |= raised || usage_changed;
-            let inventory_ready = invalidation_pending
-                && (raised || woke)
-                && core.sessions.views_current().unwrap_or(false);
-            if inventory_ready || shell_invalidation.is_some_and(|due| due <= Instant::now()) {
-                shell_invalidation = None;
-                invalidation_pending &= !inventory_ready;
-                let body = v5::frame::Body::Control(v5::Control {
-                    kind: Some(v5::control::Kind::InventoryInvalidated(
-                        v5::InventoryInvalidated {},
-                    )),
-                });
-                driver
-                    .machine
-                    .enqueue(
+            tasks.pacing.drain(&environment);
+            if tasks.pacing.quota.is_empty() {
+                next_quota_refresh = None;
+            } else if next_quota_refresh.is_none() {
+                next_quota_refresh = Some(Instant::now() + QUOTA_REFRESH);
+            }
+            if driver.established {
+                if next_quota_refresh.is_some_and(|due| Instant::now() >= due) {
+                    tasks.pacing.quota.refresh();
+                    next_quota_refresh =
+                        (!tasks.pacing.quota.is_empty()).then(|| Instant::now() + QUOTA_REFRESH);
+                }
+                let now = ids::now_millis().max(0) as u64;
+                while let Some(quota) = tasks.pacing.quota.next(serial, now) {
+                    let body = v5::frame::Body::Control(v5::Control {
+                        kind: Some(v5::control::Kind::QuotaPace(quota.clone())),
+                    });
+                    match driver.machine.enqueue(
                         body.clone(),
                         driver.reserve(v5::LedgerClass::Normal, body),
                         driver.now(),
-                    )
-                    .map_err(protocol_error)?;
-            }
-        }
-        if driver.established {
-            driver.notifications.start_reads(core);
-        }
-        tasks.pacing.drain(&environment);
-        if tasks.pacing.quota.is_empty() {
-            next_quota_refresh = None;
-        } else if next_quota_refresh.is_none() {
-            next_quota_refresh = Some(Instant::now() + QUOTA_REFRESH);
-        }
-        if driver.established {
-            if next_quota_refresh.is_some_and(|due| Instant::now() >= due) {
-                tasks.pacing.quota.refresh();
-                next_quota_refresh =
-                    (!tasks.pacing.quota.is_empty()).then(|| Instant::now() + QUOTA_REFRESH);
-            }
-            let now = ids::now_millis().max(0) as u64;
-            while let Some(quota) = tasks.pacing.quota.next(serial, now) {
-                let body = v5::frame::Body::Control(v5::Control {
-                    kind: Some(v5::control::Kind::QuotaPace(quota.clone())),
-                });
-                match driver.machine.enqueue(
-                    body.clone(),
-                    driver.reserve(v5::LedgerClass::Normal, body),
-                    driver.now(),
-                ) {
-                    Ok(()) => tasks.pacing.quota.sent(&quota, serial),
-                    Err(ProtocolError::Limit) => break,
-                    Err(error) => return Err(protocol_error(error)),
+                    ) {
+                        Ok(()) => tasks.pacing.quota.sent(&quota, serial),
+                        Err(ProtocolError::Limit) => break,
+                        Err(error) => return Err(protocol_error(error)),
+                    }
+                }
+                if tasks.pacing.quota.is_empty() {
+                    next_quota_refresh = None;
                 }
             }
-            if tasks.pacing.quota.is_empty() {
-                next_quota_refresh = None;
+            if !control.current(intent.generation) {
+                return Err(local_fault("intent_changed"));
             }
-        }
-        if !control.current(intent.generation) {
-            return Err(local_fault("intent_changed"));
-        }
-        driver.feed_events()?;
-        driver.feed_responses(&dispatcher)?;
-        driver.feed_transfers()?;
-        let has_more = pump_outgoing(&mut driver, &mut carrier, control, intent.generation)?;
-        for decision in driver.machine.take_decisions() {
-            match decision {
-                Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
-                Decision::Closed(close) => {
-                    tracing::info!(connection = %driver.epoch, initiator = "local", category = ?close.category, code = close.code, "remote connection closed while scheduling");
-                    return Err(driver.protocol_close(close.category));
+            driver.feed_events()?;
+            driver.feed_responses(&dispatcher)?;
+            driver.feed_transfers()?;
+            let has_more = pump_outgoing(&mut driver, &mut carrier, control, intent.generation)?;
+            for decision in driver.machine.take_decisions() {
+                match decision {
+                    Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
+                    Decision::Closed(close) => {
+                        tracing::info!(connection = %driver.epoch, initiator = "local", category = ?close.category, code = close.code, "remote connection closed while scheduling");
+                        return Err(driver.protocol_close(close.category));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        let mut deadline = if driver.established {
-            match (driver.notifications.next_deadline(), next_quota_refresh) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
-            }
-        } else {
-            Some(ready_by)
-        };
-        if let Some(due) = shell_invalidation {
-            deadline = Some(deadline.map_or(due, |value| value.min(due)));
-        }
-        for due in [
-            subscriber.deadline(),
-            coordination.deadline(),
-            tasks.pacing.deadline(),
-            driver.events.lag_deadline(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            deadline = Some(deadline.map_or(due, |value| value.min(due)));
-        }
-        if let Some(due) = driver.machine.next_deadline() {
-            let due = driver.started + Duration::from_millis(due);
-            deadline = Some(deadline.map_or(due, |value| value.min(due)));
-        }
-        enum Event {
-            Expired,
-            StartRenew,
-            Renewed(Result<super::Credential, Error>),
-            SystemWake,
-            Woken,
-            Track(Result<TrackRequest, async_channel::RecvError>),
-            UsageChanged(bool),
-            Timer,
-            Notification(notifications::Finished),
-            LegacyRead,
-            Completed(Result<(Done, Option<Settled>), async_channel::RecvError>),
-            Incoming(Incoming),
-        }
-        let wait_event = async {
-            let mut expiry = std::pin::pin!(ycoding_core::exec::sleep_until(expiry_at).fuse());
-            let mut renew_at = std::pin::pin!(if driver.established && renewal.is_none() {
-                ycoding_core::exec::sleep_until(renew_due).fuse()
+            let mut deadline = if driver.established {
+                match (driver.notifications.next_deadline(), next_quota_refresh) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
             } else {
-                futures_util::future::Fuse::terminated()
-            });
-            let mut renewed = std::pin::pin!(
-                async {
-                    match renewal.as_mut() {
-                        Some(fut) => fut.await,
-                        None => std::future::pending().await,
-                    }
-                }
-                .fuse()
-            );
-            let mut sys_wake = std::pin::pin!(wake_monitor.wait().fuse());
-            let mut wake_wait = std::pin::pin!(wake.wait().fuse());
-            let mut track_wait = std::pin::pin!(
-                async {
-                    match &track_requests {
-                        Some(receiver) => receiver.recv().await,
-                        None => std::future::pending().await,
-                    }
-                }
-                .fuse()
-            );
-            let established = driver.established;
-            let mut usage_wait = std::pin::pin!(
-                async {
-                    if established && let Some(publication) = &mut usage_published {
-                        if publication.changed().await.is_ok() {
-                            let _ = publication.borrow_and_update();
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        std::future::pending().await
-                    }
-                }
-                .fuse()
-            );
-            let mut timer = std::pin::pin!(
-                async {
-                    match deadline {
-                        Some(due) => ycoding_core::exec::sleep_until(due).await,
-                        None => std::future::pending().await,
-                    }
-                }
-                .fuse()
-            );
-            let mut completed_wait = std::pin::pin!(results.recv().fuse());
-            let mut resumed = std::pin::pin!(carrier.send_resumed().fuse());
-            let mut incoming_wait = std::pin::pin!(carrier.recv().fuse());
-            let mut notification = std::pin::pin!(driver.notifications.finished().fuse());
-            let mut legacy_read = std::pin::pin!(driver.events.read_ready().fuse());
-            futures_util::select! {
-                _ = expiry => Event::Expired,
-                _ = renew_at => Event::StartRenew,
-                renewed = renewed => Event::Renewed(renewed),
-                _ = sys_wake => Event::SystemWake,
-                _ = wake_wait => Event::Woken,
-                _ = resumed => Event::Woken,
-                request = track_wait => Event::Track(request),
-                changed = usage_wait => Event::UsageChanged(changed),
-                _ = timer => Event::Timer,
-                result = completed_wait => Event::Completed(result),
-                result = notification => Event::Notification(result),
-                _ = legacy_read => Event::LegacyRead,
-                incoming = incoming_wait => Event::Incoming(incoming),
+                Some(ready_by)
+            };
+            if let Some(due) = due_invalidation {
+                let due = invalidated_at.map_or(due, |at| due.max(at + INVALIDATION_WINDOW));
+                deadline = Some(deadline.map_or(due, |value| value.min(due)));
             }
-        };
-        let event = if has_more {
-            match futures_util::future::select(
-                std::pin::pin!(wait_event),
-                std::pin::pin!(ycoding_core::exec::yield_now()),
-            )
-            .await
+            for due in [
+                subscriber.deadline(),
+                coordination.deadline(),
+                tasks.pacing.deadline(),
+                driver.events.lag_deadline(),
+            ]
+            .into_iter()
+            .flatten()
             {
-                futures_util::future::Either::Left((event, _)) => event,
-                futures_util::future::Either::Right(_) => continue,
+                deadline = Some(deadline.map_or(due, |value| value.min(due)));
             }
-        } else {
-            wait_event.await
+            if let Some(due) = driver.machine.next_deadline() {
+                let due = driver.started + Duration::from_millis(due);
+                deadline = Some(deadline.map_or(due, |value| value.min(due)));
+            }
+            let wait_event = async {
+                let mut expiry = std::pin::pin!(ycoding_core::exec::sleep_until(expiry_at).fuse());
+                let mut renew_at = std::pin::pin!(if driver.established && renewal.is_none() {
+                    ycoding_core::exec::sleep_until(renew_due).fuse()
+                } else {
+                    futures_util::future::Fuse::terminated()
+                });
+                let mut renewed = std::pin::pin!(
+                    async {
+                        match renewal.as_mut() {
+                            Some(fut) => fut.await,
+                            None => std::future::pending().await,
+                        }
+                    }
+                    .fuse()
+                );
+                let mut sys_wake = std::pin::pin!(wake_monitor.wait().fuse());
+                let mut wake_wait = std::pin::pin!(wake.wait().fuse());
+                let mut track_wait = std::pin::pin!(
+                    async {
+                        match &track_requests {
+                            Some(receiver) => receiver.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }
+                    .fuse()
+                );
+                let established = driver.established;
+                let mut usage_wait = std::pin::pin!(
+                    async {
+                        if established && let Some(publication) = &mut usage_published {
+                            if publication.changed().await.is_ok() {
+                                let _ = publication.borrow_and_update();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                let mut timer = std::pin::pin!(
+                    async {
+                        match deadline {
+                            Some(due) => ycoding_core::exec::sleep_until(due).await,
+                            None => std::future::pending().await,
+                        }
+                    }
+                    .fuse()
+                );
+                let mut completed_wait = std::pin::pin!(results.recv().fuse());
+                let mut resumed = std::pin::pin!(carrier.send_resumed().fuse());
+                let mut incoming_wait = std::pin::pin!(carrier.recv().fuse());
+                let mut notification = std::pin::pin!(driver.notifications.finished().fuse());
+                let mut legacy_read = std::pin::pin!(driver.events.read_ready().fuse());
+                futures_util::select! {
+                    _ = expiry => Event::Expired,
+                    _ = renew_at => Event::StartRenew,
+                    renewed = renewed => Event::Renewed(renewed),
+                    _ = sys_wake => Event::SystemWake,
+                    _ = wake_wait => Event::Woken,
+                    _ = resumed => Event::Woken,
+                    request = track_wait => Event::Track(request),
+                    changed = usage_wait => Event::UsageChanged(changed),
+                    _ = timer => Event::Timer,
+                    result = completed_wait => Event::Completed(result),
+                    result = notification => Event::Notification(result),
+                    _ = legacy_read => Event::LegacyRead,
+                    incoming = incoming_wait => Event::Incoming(incoming),
+                }
+            };
+            if has_more {
+                match futures_util::future::select(
+                    std::pin::pin!(wait_event),
+                    std::pin::pin!(ycoding_core::exec::yield_now()),
+                )
+                .await
+                {
+                    futures_util::future::Either::Left((event, _)) => event,
+                    futures_util::future::Either::Right(_) => continue 'drive,
+                }
+            } else {
+                wait_event.await
+            }
         };
         let jumped = wake_monitor.check_sleep_jump().is_some();
         if jumped || matches!(event, Event::SystemWake) {
@@ -1429,6 +1474,7 @@ async fn connect(
                     let bytes = match incoming {
                         Incoming::Frame(bytes) => bytes,
                         Incoming::Closed { code: None, .. } => {
+                            lifetime.ended_by("relay", None, "closed_without_code");
                             tracing::warn!(
                                 cause = "relay_closed_without_code",
                                 established = driver.established,
@@ -1439,7 +1485,8 @@ async fn connect(
                             }
                             .into());
                         }
-                        Incoming::Closed { code, .. } => {
+                        Incoming::Closed { code, ref reason } => {
+                            lifetime.ended_by("relay", code, reason);
                             tracing::debug!(
                                 ?code,
                                 established = driver.established,
@@ -1468,6 +1515,7 @@ async fn connect(
                             return Err(Error::Incompatible);
                         }
                         Incoming::Failed => {
+                            lifetime.ended_by("transport", None, "carrier_failed");
                             tracing::warn!(
                                 cause = "carrier_failed",
                                 established = driver.established,
@@ -1859,7 +1907,9 @@ fn pump_outgoing(
     const MAX_BATCH: usize = 32;
     let mut control_cap = carrier.send_capacity();
     if control_cap == 0 {
-        for decision in driver.machine.advance(driver.now()) {
+        let decisions = driver.machine.advance(driver.now());
+        driver.log_ping_timeout(carrier);
+        for decision in decisions {
             match decision {
                 Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
                 Decision::Closed(close) => return Err(driver.protocol_close(close.category)),
@@ -2083,6 +2133,17 @@ impl Driver {
 
     fn now(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
+    }
+
+    fn log_ping_timeout(&self, carrier: &mut ycoding_moq::Carrier) {
+        if self.machine.close_cause() == Some("ping_timeout") {
+            tracing::warn!(
+                silent_ms = ?self.machine.silent_ms(self.now()),
+                waiting_frames = std::iter::from_fn(|| carrier.try_recv()).count(),
+                queued_bytes = self.machine.ping_timeout_backlog().map(|at| at.queued_bytes), unacknowledged_bytes = self.machine.ping_timeout_backlog().map(|at| at.unacknowledged_bytes),
+                "remote ping timeout"
+            );
+        }
     }
 
     fn reserve(&self, ledger: v5::LedgerClass, body: v5::frame::Body) -> u64 {

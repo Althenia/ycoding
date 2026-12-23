@@ -30,3 +30,9 @@ test("Voice commands name the selected voice and keep call, settings and current
   expect(html).toContain("Voice &amp; audio")
   expect(html).toContain("Direct")
 })
+
+test("the open Session's More tools menu keeps browsing machine files, and offers it only where it can open", () => {
+  const offered = renderToString(() => <ComposerShortcuts screen={38} browse={() => {}} />)
+  expect(offered).toContain('aria-label="Browse machine files or folders"')
+  expect(renderToString(() => <ComposerShortcuts screen={38} />)).not.toContain("Browse machine files or folders")
+})

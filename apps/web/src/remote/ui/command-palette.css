@@ -404,3 +404,4 @@
 .command-palette--catalog .command-palette__option {
   border-block-end: var(--yc-border-width) solid var(--yc-line-divider);
 }
+.overlay--command-palette .overlay__body { padding: 0; }

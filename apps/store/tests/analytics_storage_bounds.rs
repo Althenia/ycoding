@@ -463,9 +463,8 @@ fn analytics_write_with_exhausted_descriptors_returns_error_instead_of_aborting(
             .unwrap()
             .wait()
             .unwrap();
-        let engine = Engine::start(store.client(), &derived, SOURCES).unwrap();
+        let mut engine = Engine::start(store.client(), &derived, SOURCES).unwrap();
         engine.rebuild().unwrap();
-        std::fs::create_dir_all(derived.join("spill/nested")).unwrap();
         let query = || {
             vec![Query {
                 sql: "SELECT amount FROM bounded_facts ORDER BY source_id",
@@ -492,6 +491,10 @@ fn analytics_write_with_exhausted_descriptors_returns_error_instead_of_aborting(
                 .unwrap()
                 .wait()
                 .unwrap();
+            if spare == 2 {
+                engine.shutdown().unwrap();
+                engine = Engine::start(store.client(), &derived, SOURCES).unwrap();
+            }
             let mut held = Vec::new();
             loop {
                 match std::fs::File::open("/dev/null") {

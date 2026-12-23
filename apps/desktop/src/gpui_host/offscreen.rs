@@ -1,4 +1,9 @@
-use gpui::{App, WindowOptions, WindowingRequest};
+use gpui::{
+    App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, PromptButton, PromptHandle, PromptLevel,
+    PromptResponse, Render, RenderablePromptHandle, Role, StatefulInteractiveElement, Styled,
+    Window, WindowOptions, WindowingRequest, div, rgb,
+};
 use objc2::{
     class, msg_send,
     runtime::{AnyObject, Bool},
@@ -23,6 +28,92 @@ pub(super) fn options() -> WindowOptions {
         focus: false,
         ..Default::default()
     }
+}
+
+struct Confirm {
+    title: String,
+    detail: Option<String>,
+    answers: Vec<String>,
+    enter: Option<usize>,
+    escape: Option<usize>,
+    focus: FocusHandle,
+}
+
+impl EventEmitter<PromptResponse> for Confirm {}
+
+impl Focusable for Confirm {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Confirm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .occlude()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|confirm, event: &KeyDownEvent, _, cx| {
+                let answer = match event.keystroke.key.as_str() {
+                    "enter" => confirm.enter,
+                    "escape" => confirm.escape,
+                    _ => None,
+                };
+                if let Some(index) = answer {
+                    cx.emit(PromptResponse(index));
+                    cx.stop_propagation();
+                }
+            }))
+            .bg(rgb(0x101014))
+            .text_color(rgb(0xffffff))
+            .child(self.title.clone())
+            .children(self.detail.clone())
+            .children(self.answers.iter().enumerate().map(|(index, label)| {
+                div()
+                    .id(("offscreen-confirm", index))
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .px_3()
+                    .py_1()
+                    .border_1()
+                    .child(label.clone())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(PromptResponse(index));
+                        cx.stop_propagation();
+                    }))
+            }))
+    }
+}
+
+fn confirm(
+    _: PromptLevel,
+    title: &str,
+    detail: Option<&str>,
+    answers: &[PromptButton],
+    handle: PromptHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> RenderablePromptHandle {
+    let view = cx.new(|cx| Confirm {
+        title: title.to_owned(),
+        detail: detail.map(str::to_owned),
+        answers: answers
+            .iter()
+            .map(|answer| answer.label().to_string())
+            .collect(),
+        enter: answers
+            .first()
+            .filter(|answer| !answer.is_cancel())
+            .map(|_| 0),
+        escape: answers.iter().position(PromptButton::is_cancel),
+        focus: cx.focus_handle(),
+    });
+    handle.with_view(view, window, cx)
 }
 
 fn fail(message: &str) -> ! {
@@ -119,6 +210,7 @@ pub(super) fn run(
         .run(move |cx| {
             cx.set_quit_mode(gpui::QuitMode::Explicit);
             cx.set_global(Offscreen);
+            cx.set_prompt_builder(confirm);
             cx.on_app_quit(move |_| {
                 check_windows(false);
                 if let Err(error) = &*outcome.borrow() {

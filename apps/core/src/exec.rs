@@ -22,7 +22,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc, Condvar, LazyLock, Mutex, RwLock, Weak,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     thread::{self, JoinHandle as ThreadHandle},
@@ -30,6 +30,7 @@ use std::{
 };
 
 pub const CORE_JOB_QUEUE_CAPACITY: usize = 4096;
+const CORE_JOB_BATCH: usize = 64;
 pub const BLOCKING_THREAD_LIMIT: usize = 64;
 const BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(5);
 const ASYNCIFY_RECV_TIMEOUT: Duration = Duration::from_secs(10);
@@ -484,9 +485,130 @@ struct CoreState {
     activity: WaitQueue,
     changed: Arc<WaitQueue>,
     beat_ms: AtomicU64,
+    thread: AtomicU32,
+    pass_cpu_us: AtomicU64,
+    work: Mutex<Work>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Work {
+    running: Option<(&'static str, Instant)>,
+    last: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CoreStall {
+    pub role: &'static str,
+    pub core: usize,
+    pub running: Option<&'static str>,
+    pub running_for: Duration,
+    pub last: Option<&'static str>,
+    pub thread_state: &'static str,
+    pub cpu: Option<Duration>,
+}
+
+#[cfg(target_os = "macos")]
+fn current_thread() -> u32 {
+    unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn current_thread() -> u32 {
+    0
+}
+
+#[cfg(target_os = "macos")]
+fn current_thread_cpu_us() -> Option<u64> {
+    let mut used: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut used) } != 0 {
+        return None;
+    }
+    let seconds = u64::try_from(used.tv_sec).ok()?;
+    let nanoseconds = u64::try_from(used.tv_nsec).ok()?;
+    Some(seconds * 1_000_000 + nanoseconds / 1_000)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn current_thread_cpu_us() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn thread_sample(thread: u32) -> (&'static str, Option<u64>) {
+    let mut info: libc::thread_basic_info = unsafe { std::mem::zeroed() };
+    let mut count = libc::THREAD_BASIC_INFO_COUNT;
+    if thread == 0
+        || unsafe {
+            libc::thread_info(
+                thread,
+                libc::THREAD_BASIC_INFO as libc::thread_flavor_t,
+                (&raw mut info).cast(),
+                &raw mut count,
+            )
+        } != libc::KERN_SUCCESS
+    {
+        return ("unknown", None);
+    }
+    let state = match info.run_state {
+        libc::TH_STATE_RUNNING => "running",
+        libc::TH_STATE_STOPPED => "stopped",
+        libc::TH_STATE_WAITING => "waiting",
+        libc::TH_STATE_UNINTERRUPTIBLE => "uninterruptible",
+        libc::TH_STATE_HALTED => "halted",
+        _ => "unknown",
+    };
+    let used: u64 = [info.user_time, info.system_time]
+        .into_iter()
+        .map(|time| {
+            u64::try_from(time.seconds).unwrap_or(0) * 1_000_000
+                + u64::try_from(time.microseconds).unwrap_or(0)
+        })
+        .sum();
+    (state, Some(used))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn thread_sample(_thread: u32) -> (&'static str, Option<u64>) {
+    ("unknown", None)
+}
+
+fn work_label<T>() -> &'static str {
+    let name = std::any::type_name::<T>();
+    let name = name.find("ycoding").map_or(name, |start| &name[start..]);
+    let end = name
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .unwrap_or(name.len());
+    name[..end].trim_end_matches(':')
+}
+
+pub fn with_label<F: Future>(label: &'static str, future: F) -> impl Future<Output = F::Output> {
+    let mut future = Box::pin(future);
+    futures_util::future::poll_fn(move |context| {
+        let state = CURRENT_CORE.with_borrow(Clone::clone);
+        let previous = state.as_ref().map(|state| state.enter(label));
+        let polled = future.as_mut().poll(context);
+        if let Some((state, previous)) = state.zip(previous) {
+            state.leave(previous);
+        }
+        polled
+    })
 }
 
 impl CoreState {
+    fn work(&self) -> std::sync::MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn enter(&self, label: &'static str) -> Option<(&'static str, Instant)> {
+        let mut work = self.work();
+        work.last = Some(label);
+        work.running.replace((label, Instant::now()))
+    }
+
+    fn leave(&self, previous: Option<(&'static str, Instant)>) {
+        self.work().running = previous;
+    }
+
     fn new(write_core: Option<usize>, epoch: Instant, changed: Arc<WaitQueue>) -> Arc<Self> {
         Arc::new(Self {
             write_core,
@@ -495,6 +617,9 @@ impl CoreState {
             activity: WaitQueue::new(),
             changed,
             beat_ms: AtomicU64::new(0),
+            thread: AtomicU32::new(0),
+            pass_cpu_us: AtomicU64::new(0),
+            work: Mutex::default(),
         })
     }
 
@@ -507,13 +632,27 @@ impl CoreState {
         self.active_heartbeat_age(now).unwrap_or_default()
     }
 
+    fn sample(&self) -> (&'static str, Option<Duration>) {
+        let began = self.pass_cpu_us.load(Ordering::Acquire).checked_sub(1);
+        let (state, used) = thread_sample(self.thread.load(Ordering::Acquire));
+        let cpu = used
+            .zip(began)
+            .map(|(used, began)| Duration::from_micros(used.saturating_sub(began)));
+        (state, cpu)
+    }
+
     fn drive(&self, runtime: &compio::runtime::Runtime, jobs: impl Future<Output = ()>) {
+        self.thread.store(current_thread(), Ordering::Release);
         runtime.enter(|| {
             let waker = runtime.waker();
             let mut context = Context::from_waker(&waker);
             let mut jobs = pin!(jobs);
             loop {
                 let started = Instant::now();
+                self.pass_cpu_us.store(
+                    current_thread_cpu_us().map_or(0, |used| used + 1),
+                    Ordering::Release,
+                );
                 self.beat_ms.store(
                     elapsed_ms_at(self.epoch, started).saturating_add(1),
                     Ordering::Release,
@@ -574,7 +713,7 @@ where
     let cancelled_worker = cancelled.clone();
     let finished = Arc::new(AtomicBool::new(false));
     let done_flag = finished.clone();
-    compio::runtime::spawn(async move {
+    compio::runtime::spawn(with_label(work_label::<Fut>(), async move {
         let outcome = if cancelled_worker.load(Ordering::Acquire) {
             drop(future);
             Err(TaskError::Cancelled)
@@ -593,7 +732,7 @@ where
         drop(guard);
         done_flag.store(true, Ordering::Release);
         let _ = result_tx.send(outcome);
-    })
+    }))
     .detach();
     TaskHandle {
         kind: HandleKind::Remote {
@@ -844,9 +983,14 @@ impl CorePool {
                     CURRENT_CORE.with_borrow_mut(|core| *core = Some(worker_state.clone()));
                     worker_state.drive(&runtime, async {
                         let mut jobs = scheduled_jobs(decision_rx, session_rx, rx);
+                        let mut accepted = 0usize;
                         while let Some(job) = jobs.next().await {
                             worker_changed.wake_all();
                             job(&worker_state);
+                            accepted += 1;
+                            if accepted.is_multiple_of(CORE_JOB_BATCH) {
+                                yield_now().await;
+                            }
                         }
                         worker_changed.wake_all();
                         let deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
@@ -965,12 +1109,45 @@ impl CorePool {
     /// Cores whose reactor has not completed a heartbeat within `bound`. A core that is
     /// blocked by synchronous work or a busy loop stops beating; idle cores are not stalled.
     pub fn stalled_cores(&self, bound: Duration) -> Vec<usize> {
-        let now = elapsed_ms(self.epoch);
+        self.stalled_cores_at(elapsed_ms(self.epoch), bound)
+    }
+
+    fn stalled_cores_at(&self, now: u64, bound: Duration) -> Vec<usize> {
         self.core_states
             .iter()
             .enumerate()
             .filter(|(_, state)| state.lag(now) > bound)
             .map(|(core, _)| core)
+            .collect()
+    }
+
+    pub fn stall_details(&self, bound: Duration) -> Vec<CoreStall> {
+        let role = match self.kind {
+            PoolKind::Write => "write",
+            PoolKind::Read => "read",
+        };
+        self.stalled_cores(bound)
+            .into_iter()
+            .map(|core| {
+                let state = &self.core_states[core];
+                let (thread_state, cpu) = state.sample();
+                let work = state
+                    .work
+                    .try_lock()
+                    .map_or_else(|_| Work::default(), |work| *work);
+                CoreStall {
+                    role,
+                    core,
+                    running: work.running.map(|(label, _)| label),
+                    running_for: work.running.map_or_else(
+                        || state.lag(elapsed_ms(self.epoch)),
+                        |(_, since)| since.elapsed(),
+                    ),
+                    last: work.last,
+                    thread_state,
+                    cpu,
+                }
+            })
             .collect()
     }
 
@@ -1079,7 +1256,7 @@ impl CorePool {
                 let _ = result_tx.send(Err(TaskError::Cancelled));
                 return;
             }
-            compio::runtime::spawn(async move {
+            compio::runtime::spawn(with_label(work_label::<Fut>(), async move {
                 if cancelled_worker.load(Ordering::Acquire) {
                     drop(guard);
                     done_flag.store(true, Ordering::Release);
@@ -1105,7 +1282,7 @@ impl CorePool {
                 drop(guard);
                 done_flag.store(true, Ordering::Release);
                 let _ = result_tx.send(outcome);
-            })
+            }))
             .detach();
         });
         let handle = TaskHandle {
@@ -1127,6 +1304,8 @@ impl CorePool {
                 capacity = self.senders[core]
                     .capacity()
                     .unwrap_or(CORE_JOB_QUEUE_CAPACITY),
+                queued = self.senders[core].len(),
+                reads = matches!(self.kind, PoolKind::Read),
                 rejected_jobs = rejected,
                 "core job queue full; rejecting task"
             );
@@ -1150,14 +1329,9 @@ impl CorePool {
         mut job: CoreJob,
     ) -> Result<(), DispatchError> {
         let mut saw_full = false;
-        let now = elapsed_ms(self.epoch);
         for &core in ranked {
             let sender = &self.senders[core];
             if sender.is_closed() {
-                continue;
-            }
-            if self.core_states[core].lag(now) > CORE_RESPONSIVE_LAG {
-                saw_full = true;
                 continue;
             }
             match sender.try_send(job) {
@@ -1561,6 +1735,10 @@ impl ReadPool {
 
     pub fn stalled_cores(&self, bound: Duration) -> Vec<usize> {
         self.0.stalled_cores(bound)
+    }
+
+    pub fn stall_details(&self, bound: Duration) -> Vec<CoreStall> {
+        self.0.stall_details(bound)
     }
 
     pub fn active_heartbeat_age(&self) -> Option<Duration> {
@@ -3698,22 +3876,68 @@ mod tests {
     fn stalled_cores_names_only_a_blocked_reactor() {
         let pool = CorePool::new(2).unwrap();
         let bound = Duration::from_secs(1);
-        std::thread::sleep(Duration::from_millis(1200));
-        assert!(pool.stalled_cores(bound).is_empty());
-        assert_eq!(pool.active_heartbeat_age(), None);
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let limit = 1000;
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
         let wedge = pool.spawn_on_core(1, async move {
-            let _ = release_rx.recv();
+            entered.send(()).unwrap();
+            let _ = blocked.recv();
         });
-        std::thread::sleep(Duration::from_millis(1700));
-        assert_eq!(pool.stalled_cores(bound), vec![1]);
-        assert!(pool.active_heartbeat_age().is_some_and(|age| age > bound));
-        release_tx.send(()).unwrap();
+        started.recv().unwrap();
+        let stuck = pool.core_states[1].beat_ms.load(Ordering::Acquire);
+        let since = stuck.checked_sub(1).expect("the wedged reactor is active");
+        wait_past(&pool.core_states[0], stuck);
+        assert!(pool.stalled_cores_at(since + limit, bound).is_empty());
+        assert_eq!(pool.stalled_cores_at(since + limit + 1, bound), vec![1]);
+        assert!(pool.active_heartbeat_age().is_some());
+        release.send(()).unwrap();
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(wedge).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(pool.stalled_cores(bound).is_empty());
-        assert_eq!(pool.active_heartbeat_age(), None);
+        wait_past(&pool.core_states[1], stuck);
+        assert!(pool.stalled_cores_at(since + limit + 1, bound).is_empty());
+        pool.shutdown();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_core_sample_tells_a_blocked_thread_from_a_computing_one() {
+        let pool = CorePool::new(2).unwrap();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let waiting = pool.spawn_on_core(0, async move {
+            entered.send(()).unwrap();
+            let _ = blocked.recv();
+        });
+        started.recv().unwrap();
+        let spin = Arc::new(AtomicBool::new(true));
+        let spinning = spin.clone();
+        let computing = pool.spawn_on_core(1, async move {
+            while spinning.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+        });
+        let used = Duration::from_millis(50);
+        let waited = Instant::now();
+        loop {
+            let (blocked_state, _) = pool.core_states[0].sample();
+            let (computing_state, computed) = pool.core_states[1].sample();
+            if blocked_state == "waiting" && computing_state == "running" && computed >= Some(used)
+            {
+                break;
+            }
+            assert!(
+                waited.elapsed() < Duration::from_secs(60),
+                "{blocked_state} {computing_state} {computed:?}"
+            );
+            thread::yield_now();
+        }
+        let blocked_used = pool.core_states[0].sample().1.unwrap();
+        assert!(blocked_used < used, "a blocked core used {blocked_used:?}");
+        release.send(()).unwrap();
+        spin.store(false, Ordering::Release);
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(waiting).unwrap();
+        runtime.block_on(computing).unwrap();
         pool.shutdown();
     }
 
@@ -4025,11 +4249,44 @@ mod tests {
         runtime.block_on(wedge).unwrap();
         runtime.block_on(busy).unwrap();
         runtime.block_on(queued).unwrap();
+        let waited = saturated.map(|handle| runtime.block_on(handle));
         pool.shutdown();
 
         let cores = outcome.expect("round-robin work must not stall on a blocked core");
         assert_eq!(cores, vec![Some(1); 6]);
-        assert_eq!(saturated.unwrap_err(), DispatchError::Full);
+        assert_eq!(
+            waited,
+            Ok(Ok(())),
+            "a job was dropped while a slow core still had room for it"
+        );
+        assert_eq!(pool.diagnostics().rejected_jobs, 0);
+    }
+
+    #[test]
+    fn a_core_with_a_queued_flood_runs_accepted_work_before_taking_it_all() {
+        let pool = CorePool::new_with_capacity(1, 512).unwrap();
+        let (release, gate) = wedge_core(&pool, 0);
+        let observer = pool.clone();
+        let probe = pool
+            .try_spawn_on_core(0, async move { observer.diagnostics().queue_depths[0] })
+            .unwrap();
+        let flood = (0..300)
+            .map(|_| pool.try_spawn_on_core(0, async {}).unwrap())
+            .collect::<Vec<_>>();
+
+        release.send(()).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let waiting = runtime.block_on(probe).unwrap();
+        runtime.block_on(gate).unwrap();
+        for job in flood {
+            runtime.block_on(job).unwrap();
+        }
+        pool.shutdown();
+
+        assert!(
+            waiting > 0,
+            "the core took the whole backlog before running any of it"
+        );
     }
 
     fn wedge_core(
@@ -4070,40 +4327,50 @@ mod tests {
         assert!(write.stalled_cores(bound).is_empty());
     }
 
+    fn wait_past(state: &CoreState, beat: u64) {
+        let waiting = Instant::now();
+        while (1..=beat).contains(&state.beat_ms.load(Ordering::Acquire)) {
+            assert!(
+                waiting.elapsed() < Duration::from_secs(60),
+                "the reactor iteration never ended"
+            );
+            thread::yield_now();
+        }
+    }
+
     #[compio::test]
     async fn idle_reactors_are_healthy_and_wedged_read_reactors_are_detected() {
         let write = CorePool::new(1).unwrap();
         let read = ReadPool::new(2).unwrap();
-        let bound = Duration::from_millis(250);
-        sleep(bound * 2).await;
-        assert!(write.stalled_cores(bound).is_empty());
-        assert!(read.stalled_cores(bound).is_empty());
+        let bound = Duration::from_secs(1);
+        let limit = 1000;
 
         let (entered, started) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel::<()>();
-        let wedged = read.clone();
-        let task = spawn(async move {
-            wedged
-                .run_responsive(Duration::from_secs(5), async move {
-                    let _ = entered.send(());
-                    let _ = blocked.recv();
-                })
-                .await
+        let wedge = read.0.spawn_on_core(0, async move {
+            let _ = entered.send(());
+            let _ = blocked.recv();
         });
-        timeout(Duration::from_secs(2), started)
-            .await
-            .unwrap()
-            .unwrap();
-        sleep(bound * 2).await;
-        assert_eq!(read.stalled_cores(bound), vec![0]);
-        assert!(write.stalled_cores(bound).is_empty());
-        let sibling = read.run_responsive(bound, async {
+        started.await.unwrap();
+        let stuck = read.0.core_states[0].beat_ms.load(Ordering::Acquire);
+        let since = stuck.checked_sub(1).expect("the wedged reactor is active");
+        wait_past(&read.0.core_states[1], stuck);
+        wait_past(&write.core_states[0], stuck);
+        assert!(read.0.stalled_cores_at(since + limit, bound).is_empty());
+        assert_eq!(read.0.stalled_cores_at(since + limit + 1, bound), vec![0]);
+        assert!(write.stalled_cores_at(since + limit + 1, bound).is_empty());
+
+        let sibling = read.run_responsive(Duration::from_secs(3600), async {
             thread::current().name().unwrap().to_owned()
         });
         assert_eq!(sibling.await, Ok("ycoding-read-core-1".to_owned()));
+        wait_past(&read.0.core_states[1], stuck);
+        assert_eq!(read.0.stalled_cores_at(since + limit + 1, bound), vec![0]);
+
         release.send(()).unwrap();
-        assert_eq!(task.await, Ok(Ok(())));
-        assert!(read.stalled_cores(bound).is_empty());
+        wedge.await.unwrap();
+        wait_past(&read.0.core_states[0], stuck);
+        assert!(read.0.stalled_cores_at(since + limit + 1, bound).is_empty());
     }
 
     #[compio::test]

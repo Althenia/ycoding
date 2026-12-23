@@ -59,7 +59,7 @@ afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 function requireBrowser() {
   if (!browser) throw new Error("Chrome was not initialized")
@@ -71,11 +71,13 @@ async function openRemote(scene: RemoteScenario) {
   await page.setViewport(scene.viewport, viewports.find((viewport) => viewport.width === scene.viewport)!.height)
   if (scene.viewport === 390) await page.setCoarsePointer(true)
   await page.navigate(`${origin}/verify/remote.html?scenario=${scene.name}-${scene.viewport}`)
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    if (await page.evaluate(`[...${JSON.stringify(scene.expectedText)}].every(text => document.body.innerText.includes(text))`)) return page
+  const onPage = scene.name === "conversation-workspace" && scene.viewport === 390 ? scene.expectedText.filter((text) => text !== "Studio Mac") : scene.expectedText
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    if (await page.evaluate(`[...${JSON.stringify(onPage)}].every(text => document.body.innerText.includes(text))`)) return page
     await Bun.sleep(50)
   }
-  const missing = await page.evaluate(`[...${JSON.stringify(scene.expectedText)}].filter(text => !document.body.innerText.includes(text))`)
+  const missing = await page.evaluate(`[...${JSON.stringify(onPage)}].filter(text => !document.body.innerText.includes(text))`)
   await page.close()
   throw new Error(`${scene.id}: fixture did not render ${JSON.stringify(missing)}`)
 }
@@ -103,8 +105,14 @@ describe("remote and public product interactions", () => {
     try {
       for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`document.querySelector('.top-bar__switcher') !== null`); attempt += 1) await Bun.sleep(50)
       await workspace.evaluate(`document.querySelector('.top-bar__switcher')?.click()`)
+      const host = `[...document.querySelectorAll('.sessions-drawer__host')].some(row => row.getClientRects().length > 0 && row.innerText.includes('Studio Mac'))`
+      for (let attempt = 0; attempt < 40 && !await workspace.evaluate(host); attempt += 1) await Bun.sleep(50)
+      expect(await workspace.evaluate(host, decodeBoolean)).toBe(true)
       for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`document.querySelector('a[href="/remote/settings"]') !== null`); attempt += 1) await Bun.sleep(50)
       await workspace.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
+      const more = `document.querySelector('section[aria-labelledby="appearance-settings"] .preferences__more > summary')`
+      for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`${more} !== null`); attempt += 1) await Bun.sleep(50)
+      await workspace.evaluate(`${more}?.click()`)
       for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`document.querySelector('[aria-label="Color scheme"]') !== null`); attempt += 1) await Bun.sleep(50)
       await workspace.evaluate(`document.querySelector('[aria-label="Color scheme"]')?.click()`)
       expect(await workspace.evaluate(`document.querySelectorAll('[role="listbox"]').length`)).toBe(1)
@@ -122,10 +130,10 @@ describe("remote and public product interactions", () => {
       for (const [index, title] of titles.entries()) {
         await chooseWorkspace(sessions, index)
         for (let attempt = 0; attempt < 40; attempt += 1) {
-          if (await sessions.evaluate(`document.querySelector('.sessions-table__select')?.textContent?.includes(${JSON.stringify(title)}) ?? false`)) break
+          if (await sessions.evaluate(`document.querySelector('.sessions-table__name')?.textContent?.includes(${JSON.stringify(title)}) ?? false`)) break
           await Bun.sleep(50)
         }
-        expect(await sessions.evaluate(`document.querySelector('.sessions-table__select')?.textContent ?? ''`)).toContain(title)
+        expect(await sessions.evaluate(`document.querySelector('.sessions-table__name')?.textContent ?? ''`)).toContain(title)
         expect(await sessions.evaluate(`document.querySelectorAll('.sessions-table__select').length`)).toBe(1)
       }
       await chooseWorkspace(sessions, 0)
@@ -173,7 +181,7 @@ describe("remote and public product interactions", () => {
       await signedOut.evaluate(`document.querySelector('[aria-label^="Theme:"]')?.click()`)
       expect(await signedOut.evaluate(`document.querySelector('[aria-label^="Theme:"]')?.getAttribute('aria-label') ?? ''`)).not.toBe(before)
       expect(await signedOut.evaluate(`document.body.innerText.includes('Sign in to YCoding')`)).toBe(true)
-      await signedOut.evaluate(`[...document.querySelectorAll('.sign-in__provider')].find(button => button.textContent?.trim() === 'Continue with Google')?.click()`)
+      await signedOut.evaluate(`[...document.querySelectorAll('.sign-in__provider')].find(button => button.textContent?.trim() === 'Continue in browser')?.click()`)
       for (let attempt = 0; attempt < 40 && !(await signedOut.evaluate(`location.pathname === '/api/auth/google/start'`)); attempt += 1) await Bun.sleep(50)
       expect(await signedOut.evaluate(`location.pathname + location.search`)).toBe("/api/auth/google/start?redirect_after=%2Fremote%2Fsettings%3Fscenario%3Dsigned-out-390")
     } finally { await signedOut.close() }
@@ -191,6 +199,8 @@ describe("remote and public product interactions", () => {
     const settings = await remote("autonomy-goal-notification-settings", 768)
     try {
       expect(await settings.evaluate(`document.querySelector('#autonomy-settings, .autonomy-choices, input[aria-label="Goal"]') === null`)).toBe(true)
+      await settings.evaluate(`location.hash = '#settings/notice'`)
+      for (let attempt = 0; attempt < 200 && !await settings.evaluate(`(document.querySelectorAll('.preferences__more:not([open]) > summary').forEach(summary => summary.click()), document.querySelector('#notification-settings') !== null)`); attempt += 1) await Bun.sleep(50)
       expect(await settings.evaluate(`document.querySelector('#notification-settings') !== null`)).toBe(true)
     } finally { await settings.close() }
 

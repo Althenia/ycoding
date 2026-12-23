@@ -41,15 +41,15 @@ export function queuedDraftDelivery(draft: string, queued: string | undefined, s
 }
 
 export function effortLabel(variant: string): string {
-  const labels: Record<string, string> = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", "extra high": "Extra High", max: "Max", default: "Default" }
+  const labels: Record<string, string> = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", "extra high": "Extra High", max: "Max", persistent: "Persistent", default: "Default" }
   return Object.hasOwn(labels, variant.toLowerCase()) ? labels[variant.toLowerCase()]! : variant
 }
 
 export function orderedVariants(variants: readonly string[]): string[] {
-  const intensity = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+  const intensity = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
   return [...variants].sort((a, b) => {
-    const left = intensity.indexOf(effortLevel(a))
-    const right = intensity.indexOf(effortLevel(b))
+    const left = intensity.indexOf(a === "persistent" ? a : effortLevel(a))
+    const right = intensity.indexOf(b === "persistent" ? b : effortLevel(b))
     return (left < 0 ? intensity.length : left) - (right < 0 ? intensity.length : right)
   })
 }
@@ -165,6 +165,13 @@ export function modelSpeeds(models: readonly ModelOption[], selected: ModelRefVi
   })
   const base = options[0]!.model
   return { base: { ...base, name: modelDisplayName(models, base) }, active: current.speed?.tier ?? "standard", options } as const
+}
+
+export function nextMessageModel(
+  session: { readonly model?: ModelRefView; readonly agent?: string },
+  catalog: Pick<CatalogView, "agents" | "defaultModel"> | undefined,
+): ModelRefView | undefined {
+  return session.model ?? catalog?.agents.find((item) => item.id === session.agent)?.model ?? catalog?.defaultModel
 }
 
 export function autoModelLabel(models: readonly ModelOption[], using: ModelRefView | undefined): string {

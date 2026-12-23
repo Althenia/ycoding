@@ -96,3 +96,36 @@ test("push delivery interprets persisted coordinator filters as verified Master 
     .toEqual({ bs_selected: "accepted", bs_coordinators: "accepted", bs_all: "accepted" })
   expect(sent).toHaveLength(14)
 })
+
+test("a project's own choice decides for its Sessions and the earlier choice for every other Session", async () => {
+  const chosen = { ...await receiver("https://fcm.googleapis.com/send/projects", { scope: "coordinators" }),
+    projectFilters: [{ sessionIDs: ["ses_a", "ses_a_member"], allowedSessionIDs: ["ses_a", "ses_a_member"] }, { sessionIDs: ["ses_b", "ses_b_member"], allowedSessionIDs: ["ses_b"] }] }
+  const oldBrowser = await receiver("https://fcm.googleapis.com/send/old", { scope: "coordinators" })
+  const keys = await vapidKeys()
+  const deliver = async (sessionID: string) => Object.fromEntries((await sendPushToOwner({
+    store: memoryStore([chosen, oldBrowser]), accountID: "usr_1", ...keys, fetch: async () => new Response(null, { status: 201 }),
+    event: { category: "approval-requested", sessionID, deviceID: "dev_1", noticeID: "ntc_1", need: "question", coordinatorSessionIDs: ["ses_a", "ses_b", "ses_c"] },
+  })).map((row) => [row.owner, row.outcome]))
+
+  expect(await deliver("ses_a_member")).toEqual({ bs_projects: "accepted", bs_old: "unsent" })
+  expect(await deliver("ses_b_member")).toEqual({ bs_projects: "unsent", bs_old: "unsent" })
+  expect(await deliver("ses_b")).toEqual({ bs_projects: "accepted", bs_old: "accepted" })
+  expect(await deliver("ses_c")).toEqual({ bs_projects: "accepted", bs_old: "accepted" })
+  expect(await deliver("ses_c_member")).toEqual({ bs_projects: "unsent", bs_old: "unsent" })
+})
+
+test("D1 push store keeps project choices across renewal and clears them when a browser omits them", async () => {
+  const sqlite = await migratedDatabase()
+  try {
+    sqlite.prepare('INSERT INTO "user" (id, created_at) VALUES (?, ?)').run("usr_1", 1)
+    sqlite.prepare("INSERT INTO browser_session (id, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)").run("bs_phone", "usr_1", 1, 10_000)
+    const store = createD1PushStore(sqliteD1(sqlite))
+    const projectFilters = [{ sessionIDs: ["ses_a"], allowedSessionIDs: [] }]
+    const input = { endpoint: "https://web.push.apple.com/phone", keys: { p256dh: "phone", auth: "auth" } }
+    await store.upsert("usr_1", "bs_phone", { ...input, categories: allOn, projectFilters }, 1)
+    await store.renew("usr_1", "bs_phone", { ...input, endpoint: "https://web.push.apple.com/next", replaces: input.endpoint }, 2)
+    expect((await store.list("usr_1"))[0]?.projectFilters).toEqual(projectFilters)
+    await store.upsert("usr_1", "bs_phone", { ...input, endpoint: "https://web.push.apple.com/next", categories: allOn }, 3)
+    expect((await store.list("usr_1"))[0]?.projectFilters).toBeUndefined()
+  } finally { sqlite.close() }
+})

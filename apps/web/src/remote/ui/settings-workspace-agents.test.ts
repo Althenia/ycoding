@@ -31,9 +31,9 @@ test("Agents & skills (55) scopes defaultAgent with owner ID, removes disconnect
   expect(tsx).toContain("agents-skills-prefs")
   expect(tsx).toContain("agentsSkillsScopeKey(remote.state().activeDeviceID, workspaceID(), remote.state().owner?.id)")
   expect(tsx).toContain('agent.mode !== "subagent"')
-  expect(tsx).toContain('label="Default agent"')
-  expect(tsx).not.toContain('label="Skill activation"')
-  expect(tsx).not.toContain('label="Project memory"')
+  expect(await read("agent-settings.tsx")).toContain('label="Default agent"')
+  expect(tsx).toContain('label="Workspace agent for new chats"')
+  expect(tsx).toContain("<AgentSettingsRows")
   expect(tsx).not.toContain("skillActivationModes")
   expect(tsx).toContain("remote.state().view?.recall")
   expect(tsx).toContain('label="Team tree"')
@@ -44,4 +44,10 @@ test("Agents & skills (55) scopes defaultAgent with owner ID, removes disconnect
   expect(tsx).not.toContain('"Architect"')
   expect(tsx).not.toContain('"Builder"')
   expect(tsx).not.toContain('"Reviewer"')
+})
+
+test("the Team rows are link rows with a chevron, not boxed buttons", async () => {
+  const source = await Bun.file(new URL("./settings-page.tsx", import.meta.url)).text()
+  expect(source).toContain('<SettingsLink label="Team tree"')
+  expect(source).toContain('<SettingsLink label="Workspace"')
 })

@@ -516,7 +516,7 @@ describe("Web 73 session action commands and UI", () => {
     }
   })
 
-  test("SessionManagePanel omits Pin and Delete when callbacks are omitted so manageOnly rows avoid duplicates", () => {
+  test("SessionManagePanel omits Pin and Delete when callbacks are omitted for a caller that offers neither", () => {
     const panelHtml = renderToString(() => (
       <SessionManagePanel
         sessionTitle="Active"
@@ -552,27 +552,19 @@ describe("Web 73 session action commands and UI", () => {
     expect(panelHtml).not.toContain("Delete permanently")
   })
 
-  test("SessionManageActions clears aria-expanded on dismiss, hides duplicate Pin/Delete in manageOnly modal, and keeps screen 73 focus inside the dialog", async () => {
+  test("SessionManageActions clears aria-expanded on dismiss, keeps Pin and Delete in the Manage modal, and leaves screen 73 to its own page", async () => {
     const source = await Bun.file(new URL("./ui/session-actions.tsx", import.meta.url)).text()
     expect(source).toContain("onDismiss={() =>")
     expect(source).toContain("aria-expanded={menuExpanded()}")
-    expect(source).toContain("onPin={props.manageOnly ? undefined :")
-    expect(source).toContain("onDelete={props.manageOnly ? undefined :")
+    expect(source).toContain("onPin={() => void runPin()}")
+    expect(source).toContain("onDelete={() => { closeMenu?.();")
     expect(source).not.toContain('root?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus(')
-    expect(source).toContain("if (props.disabled === true) return")
+    expect(source).not.toContain("onSessionToolScreen(73")
   })
 
-  test("session-actions.css sizes the narrow row action track to fit three unclipped hit targets including labeled Manage and bounds modal controls", async () => {
+  test("session-actions.css keeps the labeled Manage target unclipped and bounds modal controls", async () => {
     const cssText = await Bun.file(new URL("./ui/session-actions.css", import.meta.url)).text()
     const sheet = parseStylesheet("session-actions.css", cssText)
-    const narrowRow = declarationsWhere(
-      sheet,
-      (rule) =>
-        rule.header === ".sessions-table .sessions-table__row"
-        && rule.conditions.some((entry) => entry.includes("max-width: 1023px")),
-    )
-    expect(narrowRow["grid-template-columns"]).toBe("auto minmax(0, 1fr) max-content")
-    expect(declarationsWhere(sheet, (rule) => rule.header === ".sessions-table .sessions-table__pin > *")["flex"]).toBe("none")
     const actionButton = declarationsWhere(sheet, (rule) => rule.header === ".session-actions__button")
     expect(actionButton["min-inline-size"]).toBe("var(--yc-hit-min)")
     expect(actionButton["min-block-size"]).toBe("var(--yc-hit-min)")

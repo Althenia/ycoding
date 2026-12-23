@@ -2867,8 +2867,9 @@ function FixturePage() {
       attempts += 1
       const button = [...document.querySelectorAll<HTMLButtonElement>("button")]
         .find((button) => button.textContent?.includes("Create enrollment code"))
+      if (button === undefined) document.querySelectorAll<HTMLElement>("details.preferences__more:not([open]) > summary").forEach((summary) => summary.click())
       if (button !== undefined) button.click()
-      if (button !== undefined || attempts === 40) clearInterval(timer)
+      if (button !== undefined || attempts === 600) clearInterval(timer)
     }
     const timer = setInterval(open, 50)
     open()

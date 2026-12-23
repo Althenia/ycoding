@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { autocompleteBound, autocompleteGap, createSelectionSlots, defaultVariantForModel, modelSelection, modelSelectionKey, optionsForTrigger, applyMention, pickModelOption, profileForModel, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, orderedVariants, visibleModels, orderedModelOptions, modelSpeeds, switchModelSpeed, effortLabel, effortLevel, needsCatalogRead, createDraftRevisions, selectedMachineName, settledCursor } from "./composer-logic"
+import { nextMessageModel, autocompleteBound, autocompleteGap, createSelectionSlots, defaultVariantForModel, modelSelection, modelSelectionKey, optionsForTrigger, applyMention, pickModelOption, profileForModel, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, orderedVariants, visibleModels, orderedModelOptions, modelSpeeds, switchModelSpeed, effortLabel, effortLevel, needsCatalogRead, createDraftRevisions, selectedMachineName, settledCursor } from "./composer-logic"
 import { readCatalog, type CatalogView, type ModelOption } from "../catalog"
 
 const models: ModelOption[] = [
@@ -501,4 +501,21 @@ describe("selection slots", () => {
     expect(slots.recall("ses_b", "x")).toEqual({ start: 1, end: 1, direction: "none" })
     expect(slots.recall("ses_c", "text")).toBeUndefined()
   })
+})
+
+test("the next message uses the Session model, else its agent's, else the Location default, also after the agent changes", () => {
+  const model = (id: string) => ({ providerID: "fixture", id })
+  const catalog = { defaultModel: model("default"), agents: [
+    { id: "build", name: "Build", mode: "primary" as const, hidden: false, model: model("agent") },
+    { id: "plain", name: "Plain", mode: "primary" as const, hidden: false },
+  ] }
+  expect(nextMessageModel({ agent: "build", model: model("own") }, catalog)?.id).toBe("own")
+  expect(nextMessageModel({ agent: "build" }, catalog)?.id).toBe("agent")
+  expect(nextMessageModel({ agent: "plain" }, catalog)?.id).toBe("default")
+  expect(nextMessageModel({}, catalog)?.id).toBe("default")
+})
+
+test("the persistent variant is named and listed after the strongest effort", () => {
+  expect(effortLabel("persistent")).toBe("Persistent")
+  expect(orderedVariants(["persistent", "max", "low"])).toEqual(["low", "max", "persistent"])
 })

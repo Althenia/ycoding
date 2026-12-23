@@ -817,6 +817,7 @@ async fn directory_with(
     if let Some(external) = &external {
         external
             .validate(&environment)
+            .await
             .map_err(|_| Problem::Cancelled)?;
     }
     let directory = admitted_direct_directory(direct, home, Path::new(&directory))?;

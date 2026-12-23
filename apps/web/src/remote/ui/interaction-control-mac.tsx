@@ -2,6 +2,8 @@ import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { macCapabilityRows, type MacCapabilityFeatures } from "../interaction-control"
 import { isAllowedSettingsUrl } from "./interaction-control"
+import { navigateWorkspace } from "./composer-shortcuts"
+import { FocusScenery } from "./workspace-overview"
 
 export function MacSetupPanel(props: {
   readonly capabilities: Readonly<Record<string, unknown>>
@@ -28,14 +30,10 @@ export function MacSetupPanel(props: {
     })
   })
   return <section class="mac-setup" aria-label="Mac setup">
-    <div class="mac-setup__band">
+    <div class="mac-setup__band focus-scenery">
+      <FocusScenery />
       <small>{props.machine ?? "This Mac"}</small>
       <strong>Set up Live Control</strong>
-    </div>
-    <div class="mac-setup__features" role="group" aria-label="Selected features">
-      <For each={features}>{([key, label]) => (
-        <button type="button" class="interaction-control__button" aria-label={label} aria-pressed={selected()[key] === true} onClick={() => setChoices({ ...choices(), [key]: !selected()[key] })}>{label}</button>
-      )}</For>
     </div>
     <Show when={rows().length > 0} fallback={<p class="mac-setup__empty">No extra device permissions are needed for the selected features.</p>}>
       <ul class="mac-setup__list">
@@ -60,7 +58,15 @@ export function MacSetupPanel(props: {
       <Show when={props.onOpenLiveControl}>
         <button type="button" class="interaction-control__button" onClick={props.onOpenLiveControl}>Open Live Control</button>
       </Show>
-      <button type="button" class="interaction-control__button" onClick={props.onRefresh}>Recheck access</button>
+      <button type="button" class="interaction-control__button" onClick={() => navigateWorkspace(61)}>Privacy settings</button>
     </div>
+    <details class="mac-setup__more"><summary>More</summary>
+    <div class="mac-setup__features" role="group" aria-label="Selected features">
+      <For each={features}>{([key, label]) => (
+        <button type="button" class="interaction-control__button" aria-label={label} aria-pressed={selected()[key] === true} onClick={() => setChoices({ ...choices(), [key]: !selected()[key] })}>{label}</button>
+      )}</For>
+    </div>
+      <button type="button" class="interaction-control__button" onClick={props.onRefresh}>Recheck access</button>
+    </details>
   </section>
 }

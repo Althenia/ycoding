@@ -77,7 +77,7 @@ export function capturedPatch(diff: string, path?: string, status?: string): Cap
 
 export function capturedPartPatches(part: CapturePart): CapturedPatch[] {
   return ToolInvocation.list(part).flatMap((invocation) =>
-    invocation.status === "completed" && ["edit", "patch", "apply_patch"].includes(invocation.name)
+    invocation.status === "completed" && ["edit", "write", "patch", "apply_patch"].includes(invocation.name)
       ? filePatches(record(invocation.structured)?.files) : [],
   )
 }

@@ -1,5 +1,5 @@
 import { measureD1, recordCost, type CostSink } from "../d1-cost"
-import { RemoteLimits, parseCoordinationPushFilter, type CoordinationPushFilter, type PushRegistration, type PushRenewal } from "../../../../apps/shared/src/remote/index"
+import { RemoteLimits, parseCoordinationPushFilter, parsePushProjectFilters, type CoordinationPushFilter, type PushProjectFilter, type PushRegistration, type PushRenewal } from "../../../../apps/shared/src/remote/index"
 import type { PushStore, PushSubscription } from "./store"
 
 type Row = {
@@ -15,9 +15,10 @@ type Row = {
   readonly machine_offline: number
   readonly quota_pace: number
   readonly coordination_filter: string | null
+  readonly project_filters: string | null
 }
 
-const columns = "endpoint, account_id, browser_session_id, p256dh, auth, created_at, failures, agent_completed, approval_requested, machine_offline, quota_pace, coordination_filter"
+const columns = "endpoint, account_id, browser_session_id, p256dh, auth, created_at, failures, agent_completed, approval_requested, machine_offline, quota_pace, coordination_filter, project_filters"
 const retention = "DELETE FROM push_subscription WHERE account_id = ? AND endpoint NOT IN (SELECT endpoint FROM push_subscription WHERE account_id = ? ORDER BY created_at DESC, endpoint DESC LIMIT 10)"
 const liveSession = "EXISTS (SELECT 1 FROM browser_session WHERE user_id = ? AND id = ? AND revoked_at IS NULL AND expires_at > ?)"
 
@@ -27,11 +28,12 @@ export function createD1PushStore(db: D1Database, sink: CostSink = recordCost): 
       const values = [input.endpoint, accountID, browserSessionID, input.keys.p256dh, input.keys.auth,
         Number(input.categories["agent-completed"]), Number(input.categories["approval-requested"]),
         Number(input.categories["machine-offline"]), Number(input.categories["quota-pace"]),
-        input.coordinationFilter === undefined ? null : JSON.stringify(input.coordinationFilter), accountID, browserSessionID, now]
+        input.coordinationFilter === undefined ? null : JSON.stringify(input.coordinationFilter),
+        input.projectFilters === undefined ? null : JSON.stringify(input.projectFilters), accountID, browserSessionID, now]
       const unchanged = await measureD1(sink, "push.lookup", db.prepare(`SELECT 1 FROM push_subscription
         WHERE endpoint = ? AND account_id = ? AND browser_session_id = ? AND p256dh = ? AND auth = ?
           AND agent_completed = ? AND approval_requested = ? AND machine_offline = ? AND quota_pace = ?
-          AND coordination_filter IS ? AND failures = 0 AND ${liveSession}`).bind(...values).all())
+          AND coordination_filter IS ? AND project_filters IS ? AND failures = 0 AND ${liveSession}`).bind(...values).all())
       if (unchanged.results.length) {
         if (label !== undefined)
           await db.prepare("UPDATE push_subscription SET label = ? WHERE endpoint = ? AND account_id = ? AND label IS NOT ?").bind(label, input.endpoint, accountID, label).run()
@@ -39,7 +41,7 @@ export function createD1PushStore(db: D1Database, sink: CostSink = recordCost): 
       }
       const results = await measureD1(sink, "push.reconcile", db.batch([
         db.prepare(`DELETE FROM push_subscription WHERE browser_session_id = ? AND endpoint <> ? AND ${liveSession}`).bind(browserSessionID, input.endpoint, accountID, browserSessionID, now),
-        db.prepare(`INSERT INTO push_subscription (endpoint, account_id, browser_session_id, p256dh, auth, created_at, agent_completed, approval_requested, machine_offline, quota_pace, coordination_filter) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${liveSession} ON CONFLICT(endpoint) DO UPDATE SET account_id = excluded.account_id, browser_session_id = excluded.browser_session_id, p256dh = excluded.p256dh, auth = excluded.auth, created_at = excluded.created_at, failures = 0, agent_completed = excluded.agent_completed, approval_requested = excluded.approval_requested, machine_offline = excluded.machine_offline, quota_pace = excluded.quota_pace, coordination_filter = excluded.coordination_filter`)
+        db.prepare(`INSERT INTO push_subscription (endpoint, account_id, browser_session_id, p256dh, auth, created_at, agent_completed, approval_requested, machine_offline, quota_pace, coordination_filter, project_filters) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${liveSession} ON CONFLICT(endpoint) DO UPDATE SET account_id = excluded.account_id, browser_session_id = excluded.browser_session_id, p256dh = excluded.p256dh, auth = excluded.auth, created_at = excluded.created_at, failures = 0, agent_completed = excluded.agent_completed, approval_requested = excluded.approval_requested, machine_offline = excluded.machine_offline, quota_pace = excluded.quota_pace, coordination_filter = excluded.coordination_filter, project_filters = excluded.project_filters`)
           .bind(...values.slice(0, 5), now, ...values.slice(5)),
         db.prepare(`${retention} AND ${liveSession}`).bind(accountID, accountID, accountID, browserSessionID, now),
       ]))
@@ -112,9 +114,20 @@ function storedFilter(value: string | null): CoordinationPushFilter | undefined 
   }
 }
 
+function storedProjects(value: string | null): readonly PushProjectFilter[] | undefined {
+  if (value === null) return undefined
+  try {
+    return parsePushProjectFilters(JSON.parse(value))
+  } catch {
+    return undefined
+  }
+}
+
 function subscription(row: Row): PushSubscription {
   const coordinationFilter = storedFilter(row.coordination_filter)
+  const projectFilters = storedProjects(row.project_filters)
   return { endpoint: row.endpoint, accountID: row.account_id, browserSessionID: row.browser_session_id, keys: { p256dh: row.p256dh, auth: row.auth }, createdAt: row.created_at, failures: row.failures,
     categories: { "agent-completed": row.agent_completed === 1, "approval-requested": row.approval_requested === 1, "machine-offline": row.machine_offline === 1, "quota-pace": row.quota_pace === 1 },
-    ...(coordinationFilter === undefined ? {} : { coordinationFilter }) }
+    ...(coordinationFilter === undefined ? {} : { coordinationFilter }),
+    ...(projectFilters === undefined ? {} : { projectFilters }) }
 }

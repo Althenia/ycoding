@@ -404,11 +404,11 @@ export const usePages: readonly DocPage[] = [
       {
         heading: "Sign in and connect",
         blocks: [
-          { kind: "paragraph", text: "The remote workspace is a browser client for Sessions on a machine running YCoding. Its three primary destinations are Sessions (/remote/sessions), Usage (/remote/usage), and Settings (/remote/settings). New session at /remote is the landing with the wordmark, repository choice and composer; a selected transcript is the Session detail at /remote/session?session_id=<id>&device_id=<id>. Open /remote; when signed out, use Continue with Google or enter an access key from a redeemed invite. After sign-in, select an online machine and one of its Sessions. Account and connection states remain distinct, so an offline device does not appear signed out." },
+          { kind: "paragraph", text: "The remote workspace is a browser client for Sessions on a machine running YCoding. Its three primary destinations are Sessions (/remote/sessions), Usage (/remote/usage), and Settings (/remote/settings). New session at /remote is the landing with the wordmark, repository choice and composer; a selected transcript is the Session detail at /remote/session?session_id=<id>&device_id=<id>. Open /remote; when signed out, use Continue in browser or enter an access key from a redeemed invite. After sign-in, select an online machine and one of its Sessions. Account and connection states remain distinct, so an offline device does not appear signed out." },
           {
             kind: "steps",
             items: [
-              { title: "Sign in", text: "Choose Continue with Google with an eligible account, or enter your access key. Success: the workspace loads the account and device state. If a key is invalid or attempts are limited, the form explains how to retry." },
+              { title: "Sign in", text: "Choose Continue in browser with an eligible account, or enter your access key. Success: the workspace loads the account and device state. If a key is invalid or attempts are limited, the form explains how to retry." },
               { title: "Accept an invite", text: "Open your invite link. Its secret fragment disappears from the address bar immediately. Select Accept invite to create your separate account, then store the access key shown once. Use that key to sign in on another device and choose Continue to open the workspace. A used, deleted, or fragment-less link cannot be accepted; use your existing access key to sign in instead." },
               { title: "Create an enrollment", text: "Open Settings, then Devices, and choose Create enrollment code. The page shows an enrollment ID, a copyable command, a one-use code and the time left. Replace enrollment code stops the old code and issues a new one; Revoke code stops it at once. A code is shown once. After you hide it, reload or open another tab, the page still lists it as pending with its time left, so you can replace or revoke it." },
               { title: "Enroll the machine", text: "Run the displayed command on the machine that runs YCoding. Enter the code at its hidden prompt; the code is not a command argument. Success: enrollment completes without placing the code in shell history." },
@@ -422,7 +422,7 @@ export const usePages: readonly DocPage[] = [
             kind: "table",
             head: ["State", "Visible result", "What to check"],
             rows: [
-              ["Signed out", "Dedicated sign-in screen with Continue with Google and an access-key form.", "Complete sign-in; if Google is rejected, confirm the account is eligible; an invalid key or too many attempts is reported separately."],
+              ["Signed out", "Dedicated sign-in screen with Continue in browser and an access-key form.", "Complete sign-in; if Google is rejected, confirm the account is eligible; an invalid key or too many attempts is reported separately."],
               ["Signed in, no machine", "Workspace offers device enrollment in Settings.", "Create a one-use enrollment and run the displayed CLI command."],
               ["Machine offline", "Device is not selectable; reconnect is offered for a selected device.", "Restore the machine's network and run ycoding remote status. An enabled connecting state recovers automatically. Enable an off connection; for error, repair the reported problem, then run ycoding remote connect or turn the TUI toggle off and then on."],
               ["Machine online, no Sessions", "Connected machine reports an empty Session list and offers New session.", "Choose a previously opened repository. If none is listed, open it locally, then refresh repositories."],
@@ -644,7 +644,7 @@ export const usePages: readonly DocPage[] = [
         heading: "Fork and revert from history",
         blocks: [
           { kind: "paragraph", text: "Message actions can fork a Session from a chosen point or stage a revert boundary. A staged revert changes the active transcript boundary; committing can also apply associated file changes. /undo stages a boundary at the preceding non-empty user message; /redo clears the staged revert." },
-          { kind: "paragraph", text: "In the web app, open a Session's Changes to compare captured, working and branch diffs. Restore lists the affected files, then Undo changes returns them to their versions before the turn you pick and Redo puts them back. Both are unavailable while the Session runs, and sending a new prompt makes an undo permanent." },
+          { kind: "paragraph", text: "In the web app, open a Session's Changes to compare captured, working and branch diffs. Restore lists the affected files, then Undo changes returns them to their versions before the turn you pick and Redo puts them back. The result names every file that was restored. A file you changed afterwards, an ignored or outside file, or one too large to save is left as it is and listed with the reason. Undo needs a Git repository with snapshots on. Both are unavailable while the Session runs, and sending a new prompt makes an undo permanent." },
           {
             kind: "steps",
             items: [

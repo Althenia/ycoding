@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod agent_settings;
 mod auth;
 mod autonomy_defaults;
 mod browser;

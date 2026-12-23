@@ -148,7 +148,7 @@ export function OfficeFloor(props: {
           <div class="office-floor__actions">
             <button type="button" class="office-floor__settings" onClick={() => navigate(53)}>Office settings</button>
             <button type="button" class="office-floor__team" onClick={() => navigate(8)}>Team tree</button>
-            <button type="button" class="office-floor__map" onClick={props.onMap}><Icon name="office" size={16} />Map &amp; rooms</button>
+            <details class="office-floor__more"><summary>More</summary><button type="button" class="office-floor__map" onClick={props.onMap}><Icon name="office" size={16} />Map &amp; rooms</button></details>
             <Show when={props.snapshot.team.more}><button type="button" onClick={props.onLoadMoreTeam}>Load more subagents</button></Show>
           </div>
           <Show when={props.snapshot.overflow > 0}><p>{props.snapshot.overflow} more subagents in the Team tree.</p></Show>

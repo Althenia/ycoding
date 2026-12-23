@@ -373,7 +373,7 @@ test("landing workspace choices load documents and Rust sign-in keeps the deep l
     ]) {
       await tab.navigate(`${origin}${deepLink}`)
       await waitFor(tab, `!!document.querySelector('#remote-access-key')`)
-      await tab.evaluate(`setTimeout(() => [...document.querySelectorAll('button')].find(button => button.textContent.includes('Continue with Google')).click(), 0)`)
+      await tab.evaluate(`setTimeout(() => [...document.querySelectorAll('button')].find(button => button.textContent.includes('Continue in browser')).click(), 0)`)
       await waitFor(tab, `location.pathname === '/api/auth/google/start'`)
       expect(await tab.evaluate(`({ path: location.pathname, target: new URLSearchParams(location.search).get('redirect_after') })`)).toEqual({ path: "/api/auth/google/start", target: expected })
     }
@@ -397,7 +397,7 @@ test("Rust invite redemption strips the token and continues into Rust", async ()
     await tab.navigate(`${origin}/remote/rust/invite#${token}`)
     await waitFor(tab, `!!document.querySelector('.sign-in__title')`)
     expect(await tab.evaluate(`({ path: location.pathname, hash: location.hash, title: document.querySelector('h1')?.textContent, calls: window.inviteCalls })`)).toEqual({ path: "/remote/invite", hash: "", title: "You're invited to YCoding Remote", calls: [] })
-    await tab.evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Accept invite').click()`)
+    await tab.evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Accept invitation').click()`)
     await waitFor(tab, `!!document.querySelector('#new-access-key')`)
     expect(await tab.evaluate(`({ revealed: !!document.querySelector('#new-access-key'), calls: window.inviteCalls })`)).toEqual({ revealed: true, calls: [{ token }] })
     await tab.evaluate(`setTimeout(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Continue').click(), 0)`)

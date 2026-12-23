@@ -109,6 +109,7 @@ fn team_tree_running_shell_retains_stopped_parent_and_opens_its_owner(
     let input = workspace(8, sent.clone());
     let (_, cx) = cx.add_window_view(move |_, _| input);
     cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+    click(cx, "team-filter-state-toggle");
     click(cx, "team-filter-state-active");
     let agent = cx
         .debug_bounds("tree-agent-detail-ses_owner")
@@ -269,6 +270,8 @@ fn team_shell_exit_drains_final_bytes_stops_following_and_keeps_the_owner_link(
     assert_eq!(sent.borrow().len(), 3);
     assert!(cx.debug_bounds("team-shell-detail-stop-sh_build").is_none());
     assert!(cx.debug_bounds("team-shell-exit-sh_build-1").is_some());
+    assert!(cx.debug_bounds("team-shell-session").is_some());
+    assert!(cx.debug_bounds("team-shell-command").is_some());
     assert!(cx.debug_bounds("team-shell-output-tail").is_some());
     click(cx, "team-shell-detail-restart-sh_build");
     assert!(
@@ -309,6 +312,7 @@ fn team_project_filter_survives_missing_catalog_and_running_view_never_leaks_oth
     });
     let (view, cx) = cx.add_window_view(move |_, _| input);
     cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+    click(cx, "team-filter-project-toggle");
     click(cx, "team-filter-project-docs");
     assert!(cx.debug_bounds("team-agent-detail-ses_other").is_some());
     assert!(cx.debug_bounds("team-agent-detail-ses_owner").is_none());
@@ -673,6 +677,7 @@ fn team_machine_disclosure_keeps_one_runtime_and_drops_out_of_scope_project_acti
     assert!(cx.debug_bounds("team-machine-single-source").is_some());
     assert!(cx.debug_bounds("team-machine-option-all").is_none());
     assert!(cx.debug_bounds("team-machine-option-active").is_none());
+    click(cx, "team-filter-project-toggle");
     click(cx, "team-filter-project-docs");
     assert!(cx.debug_bounds("tree-agent-detail-ses_owner").is_none());
     assert!(cx.debug_bounds("shell-open-output-sh_build").is_none());
@@ -732,11 +737,13 @@ fn team_project_filter_offers_the_folders_of_agents_and_shells(cx: &mut gpui::Te
     let input = across_folders();
     let (_view, cx) = cx.add_window_view(move |_, _| input);
     cx.simulate_resize(gpui::size(px(1363.), px(936.)));
-    assert!(cx.debug_bounds("team-filter-project-all").is_some());
+    assert!(cx.debug_bounds("team-filter-project-toggle").is_some());
+    click(cx, "team-filter-project-toggle");
     click(cx, "team-filter-project-dir:/docs");
     assert!(cx.debug_bounds("tree-agent-detail-ses_other").is_some());
     assert!(cx.debug_bounds("tree-agent-detail-ses_owner").is_none());
     assert!(cx.debug_bounds("shell-open-output-sh_build").is_none());
+    click(cx, "team-filter-project-toggle");
     click(cx, "team-filter-project-dir:/repo");
     assert!(cx.debug_bounds("tree-agent-detail-ses_other").is_none());
     assert!(cx.debug_bounds("tree-agent-detail-ses_owner").is_some());
@@ -750,6 +757,7 @@ fn team_project_and_state_filters_combine_and_an_empty_result_names_its_cause(
     let input = across_folders();
     let (_view, cx) = cx.add_window_view(move |_, _| input);
     cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+    click(cx, "team-filter-project-toggle");
     click(cx, "team-filter-project-dir:/docs");
     click(cx, "team-ops-views-shells");
     assert!(cx.debug_bounds("team-empty-project").is_some());

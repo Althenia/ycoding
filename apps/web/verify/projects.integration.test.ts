@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { launchBrowser, decodeArray, decodeBoolean, decodeDictionary, decodeNumber, decodeRecord } from "./cdp"
+import { launchBrowser, decodeArray, decodeBoolean, decodeDictionary, decodeNumber, decodeRecord, decodeString } from "./cdp"
 
 const port = 4603
 const browserPath = process.env.YCODING_WEB_CHROME
@@ -161,17 +161,14 @@ describe("Projects", () => {
         await until(page, `${home}?.innerText.includes('Release the checkout API')`)
         expect(await page.evaluate(`Array.from(${home}.querySelectorAll('h3'), x => x.textContent)`)).toEqual(["Outcome", "Next", "Priorities & blocks", "Responsibilities", "Verified results", "Inbox", "Recorded decisions", "Project context"])
         expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth && Array.from(${home}.querySelectorAll('section')).every(section => section.scrollWidth <= section.clientWidth)`)).toBe(true)
-        expect(await page.evaluate(`!!${home}.closest('dialog[open]')`)).toBe(width < 768)
+        expect(await page.evaluate(`!!${home}.closest('dialog[open]')`)).toBe(false)
         expect(await page.evaluate(`${home}.querySelector('[data-section="verified"]').innerText`)).toContain("Documentation and links checked")
-        const activeTab = `document.querySelector('.projects-detail__tabs [aria-selected="true"]')`
-        await page.evaluate(`${activeTab}.focus()`)
-        await page.pressKey("ArrowRight", "ArrowRight", 39)
-        expect(await page.evaluate(`document.activeElement.textContent.trim()`)).toBe("Sessions (5)")
-        expect(await page.evaluate(`${activeTab}.textContent.trim()`)).toBe("Home")
+        expect(await page.evaluate(`document.querySelectorAll('.projects-detail__tabs').length`)).toBe(0)
+        const homeAction = (label: string) => `Array.from(document.querySelectorAll('.projects-detail button'), x => x).find(x => x.textContent.trim() === ${JSON.stringify(label)})`
+        await page.evaluate(`${homeAction("Members")}.focus()`)
         await page.pressKey("Enter", "Enter", 13, "\r")
-        expect(await page.evaluate(`${activeTab}.textContent.trim()`)).toBe("Sessions (5)")
-        expect(await page.evaluate(`document.querySelectorAll('.projects-detail .project-member').length`)).toBe(5)
-        await page.pressKey("Home", "Home", 36)
+        await until(page, `document.querySelectorAll('.projects-detail .project-member').length === 5`)
+        await page.evaluate(`${homeAction("Project Home")}.focus()`)
         await page.pressKey("Enter", "Enter", 13, "\r")
         await until(page, `${home}?.innerText.includes('Release the checkout API')`)
         const dir = process.env.YCODING_WEB_CAPTURE_DIR
@@ -200,6 +197,25 @@ describe("Projects", () => {
       } finally { await page.close() }
     }
   }, 60_000)
+
+  for (const leave of ["All projects", "browser Back"] as const) test(`${leave} on a phone returns to the list with focus on the Project it came from`, async () => {
+    const page = await open(390)
+    try {
+      await until(page, `document.querySelectorAll('.project-box').length===2`)
+      const groupID = await page.evaluate(`document.querySelectorAll('.project-box')[1].dataset.projectId`, decodeString)
+      await page.evaluate(`${projectHomeButton(groupID)}.focus()`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await until(page, `!!document.querySelector('.project-home') && new URL(location.href).searchParams.get('group_id')===${JSON.stringify(groupID)}`)
+      if (leave === "All projects") {
+        await page.evaluate(`(() => { const more = document.querySelector('.project-focus__more'); more.open = true; const back = [...more.querySelectorAll('button')].find((button) => button.textContent.trim() === 'All projects'); back.focus() })()`)
+        await page.pressKey("Enter", "Enter", 13, "\r")
+      } else await page.evaluate(`history.back()`)
+      await until(page, `!document.querySelector('.project-home') && document.querySelectorAll('.project-box').length===2`)
+      expect(await page.evaluate(`new URL(location.href).searchParams.get('group_id')`)).toBeNull()
+      await until(page, `document.activeElement===${projectHomeButton(groupID)}`)
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+    } finally { await page.close() }
+  }, 45_000)
 
   test("Home reconciles inventory and reconnect without scrolling away or reading on streaming deltas", async () => {
     const page = await open()
@@ -309,11 +325,11 @@ describe("Projects", () => {
     const page = await open(320)
     const inbox = button("Open session Test runner to review")
     const home = `document.querySelector('.project-home')`
-    const position = () => page.evaluate(`window.inboxAction.getBoundingClientRect().top - window.inboxAction.closest('.overlay__body').getBoundingClientRect().top`, decodeNumber)
+    const position = () => page.evaluate(`window.inboxAction.getBoundingClientRect().top - window.inboxAction.closest('.workspace__scroll').getBoundingClientRect().top`, decodeNumber)
     try {
       await openProjectHome(page)
       await until(page, `${home}?.innerText.includes('publication-1')`)
-      await page.evaluate(`document.fonts.ready.then(() => Promise.allSettled(document.querySelector('dialog[open]').getAnimations({subtree:true}).filter(a=>a.effect.getComputedTiming().iterations!==Infinity).map(a=>a.finished))).then(()=>undefined)`)
+      await page.evaluate(`document.fonts.ready.then(() => Promise.allSettled(document.querySelector('.projects').getAnimations({subtree:true}).filter(a=>a.effect.getComputedTiming().iterations!==Infinity).map(a=>a.finished))).then(()=>undefined)`)
       await page.evaluate(`window.inboxAction=${inbox}; inboxAction.focus({preventScroll:true}); inboxAction.scrollIntoView({block:'center',behavior:'instant'})`)
       const top = await position()
       const checkAnchor = async () => {
@@ -992,7 +1008,8 @@ describe("Projects", () => {
       await click(page, "Save delegation")
       await until(page, `window.remoteMutationReport().filter(x=>x.operation==='coordination.update').length===3`)
       await click(page, "All masters")
-      expect(await page.evaluate(`JSON.parse(localStorage.getItem('ycoding.remote.notification-filter')).scope`)).toBe("coordinators")
+      expect(await page.evaluate(`Object.values(JSON.parse(localStorage.getItem('ycoding.remote.notification-filter.projects'))).map(filter => filter.scope).join()`)).toBe("coordinators")
+      expect(await page.evaluate(`localStorage.getItem('ycoding.remote.notification-filter')`)).toBe(null)
       await click(page, "Change master…")
       await click(page, "Use as master Docs worker")
       await until(page, `!document.querySelector('dialog[open]')`)

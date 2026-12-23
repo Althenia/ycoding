@@ -41,7 +41,7 @@ enum Phase {
     Review,
     Checking,
     Changed,
-    Failed(String),
+    Unavailable(String),
 }
 
 #[derive(Debug)]
@@ -55,6 +55,7 @@ pub(crate) struct State {
     serial: u64,
     scroll: usize,
     phase: Phase,
+    unchecked: Option<String>,
 }
 
 fn affected(app: &App, message: &str) -> Vec<String> {
@@ -73,6 +74,28 @@ fn affected(app: &App, message: &str) -> Vec<String> {
         }
     }
     files
+}
+
+fn refusal(app: &App, message: &str) -> Option<String> {
+    let replies = app
+        .transcript
+        .messages
+        .iter()
+        .skip_while(|item| item["id"] != message)
+        .filter(|item| item["type"] == "assistant");
+    replies
+        .filter(|item| {
+            item["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    matches!(
+                        part["name"].as_str(),
+                        Some("edit" | "write" | "patch" | "apply_patch" | "shell")
+                    )
+                })
+            })
+        })
+        .find_map(|item| item["snapshot"]["unavailable"].as_str())
+        .map(ycoding_client::wording::undo_unavailable)
 }
 
 fn turn(app: &App, message: &str) -> Option<usize> {
@@ -111,8 +134,15 @@ pub(crate) fn open(app: &mut App, message: String, text: String) -> actions::Nex
         tree: Value::Null,
         serial: 0,
         scroll: 0,
+        unchecked: None,
     };
-    let next = actions::Next::Review(read(app, &mut state));
+    let next = match refusal(app, &state.message).filter(|_| state.files.is_empty()) {
+        Some(reason) => {
+            state.phase = Phase::Unavailable(reason);
+            actions::Next::None
+        }
+        None => actions::Next::Review(read(app, &mut state)),
+    };
     app.modal = Modal::Undo(Box::new(state));
     next
 }
@@ -125,37 +155,47 @@ pub(crate) fn captures(key: &Key) -> bool {
     }
 }
 
-pub(crate) fn key(app: &mut App, key: Key) -> Option<Op> {
+fn stage(app: &App, message: String, text: String) -> actions::Op {
+    let staged = wire::field(&app.transcript.info["revert"], "messageID")
+        .unwrap_or_default()
+        .to_owned();
+    actions::Op::Undo(message, text, staged)
+}
+
+pub(crate) fn key(app: &mut App, key: Key) -> actions::Next {
     let mut state = match std::mem::take(&mut app.modal) {
         Modal::Undo(state) => state,
         other => {
             app.modal = other;
-            return None;
+            return actions::Next::None;
         }
     };
     if app.id.as_deref() != Some(&state.session) {
-        return None;
+        return actions::Next::None;
     }
-    let mut op = None;
+    let mut next = actions::Next::None;
     match key {
-        Key::Escape => return None,
+        Key::Escape => return actions::Next::None,
         Key::Up => state.scroll = state.scroll.saturating_sub(1),
         Key::Down => state.scroll = (state.scroll + 1).min(state.files.len().saturating_sub(1)),
         Key::Enter if matches!(state.phase, Phase::Review) => {
-            state.phase = Phase::Checking;
-            op = Some(read(app, &mut state));
+            if state.unchecked.is_none() {
+                state.phase = Phase::Checking;
+                next = actions::Next::Review(read(app, &mut state));
+            } else if affected(app, &state.message) == state.files {
+                return actions::Next::Act(stage(app, state.message, state.text));
+            } else {
+                state.phase = Phase::Changed;
+            }
         }
-        Key::Char('r') if matches!(state.phase, Phase::Changed | Phase::Failed(_)) => {
+        Key::Char('r') if matches!(state.phase, Phase::Changed) || state.unchecked.is_some() => {
             let (message, text) = (state.message.clone(), state.text.clone());
-            return match open(app, message, text) {
-                actions::Next::Review(op) => Some(op),
-                _ => None,
-            };
+            return open(app, message, text);
         }
         _ => {}
     }
     app.modal = Modal::Undo(state);
-    op
+    next
 }
 
 pub(crate) fn settle(app: &mut App, serial: u64, result: io::Result<Value>) -> Option<actions::Op> {
@@ -177,17 +217,17 @@ pub(crate) fn settle(app: &mut App, serial: u64, result: io::Result<Value>) -> O
             result
         };
         match result {
-            Err(error) => state.phase = Phase::Failed(error.to_string()),
+            Err(error) => {
+                state.unchecked = Some(error.to_string());
+                state.phase = Phase::Review;
+            }
             Ok(tree) if !checking => {
                 state.tree = tree["data"].clone();
                 state.phase = Phase::Review;
             }
             Ok(tree) => {
                 if tree["data"] == state.tree && affected(app, &state.message) == state.files {
-                    let staged = wire::field(&app.transcript.info["revert"], "messageID")
-                        .unwrap_or_default()
-                        .to_owned();
-                    return Some(actions::Op::Undo(state.message, state.text, staged));
+                    return Some(stage(app, state.message, state.text));
                 }
                 state.phase = Phase::Changed;
             }
@@ -208,8 +248,16 @@ pub(crate) fn notice(app: &App) -> Option<String> {
     } else {
         format!("{key} or /redo")
     };
+    let skipped = app.transcript.info["revert"]["skipped"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let kept = if skipped == 0 {
+        String::new()
+    } else {
+        format!(" · {skipped} not restored")
+    };
     Some(format!(
-        "Revert staged · {files} {} · {redo} · next prompt keeps it",
+        "Revert staged · {files} {}{kept} · {redo} · next prompt keeps it",
         if files == 1 { "file" } else { "files" }
     ))
 }
@@ -265,11 +313,20 @@ pub(crate) fn frame(state: &State, (width, height): (usize, usize)) -> Frame {
             chrome::TEXT,
             "Enter undo · Esc cancel",
         ),
-        Phase::Review => (
-            format!("These files return to their versions before {target}:"),
-            chrome::TEXT,
-            "Enter undo changes · Esc cancel",
-        ),
+        Phase::Review => match &state.unchecked {
+            Some(error) => (
+                format!(
+                    "Could not check for edits since the turn: {error}. Undo keeps edited files."
+                ),
+                chrome::ERROR,
+                "Enter undo changes · r check again · Esc cancel",
+            ),
+            None => (
+                format!("These files return to their versions before {target}:"),
+                chrome::TEXT,
+                "Enter undo changes · Esc cancel",
+            ),
+        },
         Phase::Checking => (
             "Checking the files again…".to_owned(),
             chrome::SUBDUED,
@@ -280,11 +337,7 @@ pub(crate) fn frame(state: &State, (width, height): (usize, usize)) -> Frame {
             chrome::ERROR,
             "r review again · Esc back",
         ),
-        Phase::Failed(error) => (
-            format!("Could not check the files. Nothing was restored. {error}"),
-            chrome::ERROR,
-            "r review again · Esc back",
-        ),
+        Phase::Unavailable(reason) => (reason.clone(), chrome::ERROR, "Esc back"),
     };
     lines[2] = row(&format!("“{prompt}”"), chrome::SUBDUED, background, width);
     let wrapped = terminal::wrap(&terminal::safe(&message), width.saturating_sub(4));
@@ -476,18 +529,64 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_working_tree_or_nothing_to_undo_restores_nothing() {
+    fn an_unreadable_working_tree_still_undoes_and_nothing_to_undo_restores_nothing() {
         let mut app = app();
         let read = undo(&mut app);
         settle(&mut app, &read, Err(io::Error::other("offline")));
-        both(&app, &["Could not check the files.", "offline"]);
-        assert_eq!(press(&mut app, Key::Enter), (None, None));
+        both(
+            &app,
+            &[
+                "Could not check for edits since the turn: offline.",
+                "CHANGELOG.md",
+                "Enter undo changes · r check again",
+            ],
+        );
+        let (read, stage) = press(&mut app, Key::Enter);
+        assert_eq!(read, None);
+        assert_eq!(
+            stage.expect("a stage"),
+            actions::Op::Undo("msg_3".into(), "Extend the changelog".into(), String::new())
+        );
 
         let mut app = self::app();
         app.transcript.messages.clear();
         assert_eq!(undo(&mut app), None);
         assert!(matches!(app.modal, Modal::None));
         both(&app, &["Nothing to undo"]);
+    }
+
+    #[test]
+    fn the_board_shows_the_message_that_is_steering_the_running_turn() {
+        let mut app = app();
+        app.transcript.pending = vec![json!({
+            "id":"msg_9","type":"user","delivery":"steer","data":{"text":"also run the tests"}
+        })];
+        app.sheets.view = crate::sheet::View::Board;
+        app.sheets.classic = true;
+        assert!(shown(&app, (140, 42)).contains("Steering the running turn · also run the tests"));
+        app.transcript.pending.clear();
+        assert!(!shown(&app, (140, 42)).contains("Steering the running turn"));
+    }
+
+    #[test]
+    fn a_pending_shell_notice_never_shows_as_the_steering_message() {
+        let notice = json!({
+            "id":"msg_10","type":"synthetic","delivery":"steer",
+            "data":{"text":"<shell id=\"shell_1\" state=\"cancelled\">"}
+        });
+        let mut app = app();
+        app.sheets.view = crate::sheet::View::Board;
+        app.sheets.classic = true;
+        app.transcript.pending = vec![
+            json!({
+                "id":"msg_9","type":"user","delivery":"steer",
+                "data":{"text":"also run the tests"}
+            }),
+            notice.clone(),
+        ];
+        assert!(shown(&app, (140, 42)).contains("Steering the running turn · also run the tests"));
+        app.transcript.pending = vec![notice];
+        assert!(!shown(&app, (140, 42)).contains("Steering the running turn"));
     }
 
     #[test]
@@ -499,6 +598,9 @@ mod tests {
             &app,
             &["Revert staged · 1 file ·", "/redo", "next prompt keeps it"],
         );
+        app.sheets.view = crate::sheet::View::Board;
+        app.sheets.classic = true;
+        assert!(shown(&app, (140, 42)).contains("Revert staged · 1 file ·"));
         app.transcript.info["revert"] = Value::Null;
         for size in SIZES {
             assert!(!shown(&app, size).contains("Revert staged"));

@@ -1,0 +1,12 @@
+{
+  "file": "tui/DESIGN.md",
+  "errors": 1,
+  "warnings": 0,
+  "findings": [
+    {
+      "level": "error",
+      "code": "parse",
+      "message": "DESIGN.md: extends target not found: ../../DESIGN.md"
+    }
+  ]
+}

@@ -206,13 +206,21 @@ impl Server {
         command.cwd = Some(launch.root.clone());
         command.env = launch.spec.env.clone();
         let describe = command.describe();
-        let command = sandbox::prepare_with_restrictions(
-            command,
-            launch.execution,
-            &launch.location,
-            &launch.configuration,
-            &launch.restrictions,
-        )
+        let execution = launch.execution;
+        let location = launch.location.clone();
+        let configuration = launch.configuration.clone();
+        let restrictions = launch.restrictions.clone();
+        let command = crate::exec::spawn_blocking(move || {
+            sandbox::prepare_with_restrictions(
+                command,
+                execution,
+                &location,
+                &configuration,
+                &restrictions,
+            )
+        })
+        .await
+        .map_err(|_| StartError::Unconfined("Sandbox preparation worker failed".into()))?
         .map_err(|error| StartError::Unconfined(error.to_string()))?;
         let process = process::spawn(command)
             .await

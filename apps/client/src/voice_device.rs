@@ -25,6 +25,14 @@ mod live;
 mod live_tests;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub fn microphone_granted() -> bool {
+    macos::microphone_granted()
+}
+#[cfg(target_os = "macos")]
+pub fn request_microphone() {
+    macos::request_microphone();
+}
 #[cfg(any(target_os = "macos", test))]
 mod neural;
 #[cfg(target_os = "macos")]

@@ -567,7 +567,9 @@ to the `*_by` producers.
 
 Browser launch and background tool-job/Session delivery remain caller-owned.
 The optional elicitation callback is caller-owned; the service does not create
-Forms or manage URL-completion acknowledgements. Service catalog ordering is
+Forms or manage URL-completion acknowledgements. The shipped runtime sets no
+callback, so it advertises no `elicitation` capability and answers input requests
+as unavailable. Service catalog ordering is
 lexical.
 
 Run the focused checks from the repository root with
@@ -577,12 +579,9 @@ for resource, Skills extension, list-changed, and Service lifecycle behavior; it
 needs `python3` only. The SDK subprocess checks require Bun and workspace-installed
 `@modelcontextprotocol/server` 2.3.1; set `YCODING_MCP_SERVER_ROOT` to an existing
 installation when the workspace package is unavailable. `extract-fixture.mjs`
-reads the HTTP and timeout peers from `tests/mcp_protocol_http.ts` and
-`tests/mcp_timeout.mjs` and other upstream fixtures through `git show main`, rewrites server package import
-locations, and installs nothing. Set `YCODING_MCP_FIXTURE_REF` to a committed ref
-when `main` is unavailable; verify the selected source files match the intended
-parity baseline. HTTP tests use real isolated loopback servers for JSON and SSE
-responses.
+copies the named peer from `tests/mcp_*.ts` or `tests/mcp_timeout.mjs`, rewrites
+server package import locations, and installs nothing. HTTP tests use real
+isolated loopback servers for JSON and SSE responses.
 
 ### MCP OAuth
 
@@ -1868,11 +1867,12 @@ Explicit Defer off clears the marker and releases the family's keep-awake hold;
 root removal releases its hold. Startup restores holds only for nonarchived roots.
 Committed autonomy changes notify descendants. The runtime's owned notification
 task reconciles live requests once under their current category and request fences.
-The `goal` tool calls `create_goal_unless_busy` only for an explicit user
-objective. The write checks the pre-authorization revision, cancellation, root
-and archive state, an active Goal and a pending request; a finished Goal is
-replaced. It records no prompt or wake.
-Use `get` to verify the stored result. The tool never replaces an active Goal or resumes one.
+Every Session's `goal` tool writes its own Goal through `edit_goal_if_current`,
+which checks the pre-authorization revision and cancellation. The tool refuses
+changes while a user `/goal` request is in flight and writes nothing for a
+repeated call. A replaced or cleared objective is admitted as a `Goal · <change>`
+synthetic steer in the same transaction; the tool never wakes a Session.
+Publishing a terminal `session.task.updated` stops that child's Goal.
 
 Every transition runs inside one Store transaction and bumps the revision when
 it writes: `report` spends one no-progress attempt (`exhausted` at the budget),

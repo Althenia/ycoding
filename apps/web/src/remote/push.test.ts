@@ -226,3 +226,40 @@ test("syncing an existing subscription re-registers the stored filter and an unr
   expect(saved.status).toBe("error")
   expect(saved.message).toContain("Closed-app alerts still use the previous choice")
 })
+
+async function withProjectChoice(run: () => Promise<void>) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage")
+  const items = new Map([
+    ["ycoding.remote.notification-filter", JSON.stringify({ scope: "coordinators" })],
+    ["ycoding.remote.notification-filter.projects", JSON.stringify({ prj_a: { scope: "all" } })],
+    ["ycoding.remote.notification-filter.members", JSON.stringify({ prj_a: ["ses_master", "ses_member"] })],
+  ])
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (key: string) => items.get(key) ?? null, setItem: (key: string, value: string) => { items.set(key, value) } } })
+  try { await run() } finally {
+    if (previous) Object.defineProperty(globalThis, "localStorage", previous)
+    else delete (globalThis as { localStorage?: unknown }).localStorage
+  }
+}
+
+test("a relay that keeps project choices renews the subscription with them, without asking for permission", async () => {
+  await withProjectChoice(async () => {
+    const h = fixture()
+    h.setPermission("granted")
+    h.setSubscription(existingSubscription(h, serverKey()))
+    const http = { ...h.http, key: async () => ({ ok: true as const, value: { publicKey: "BA" + "A".repeat(85), projectFilters: true as const } }) }
+    expect(await savePushCategories(h.platform, http, () => allOn, () => ({ scope: "coordinators" }))).toEqual({ status: "on" })
+    expect(h.inputs[0]).toMatchObject({ coordinationFilter: { scope: "coordinators" }, projectFilters: [{ sessionIDs: ["ses_master", "ses_member"], allowedSessionIDs: ["ses_master", "ses_member"] }] })
+    expect(h.calls).toEqual(["register"])
+  })
+})
+
+test("an older relay gets no new field and the widest of the choices, so nothing is missed", async () => {
+  await withProjectChoice(async () => {
+    const h = fixture()
+    h.setPermission("granted")
+    h.setSubscription(existingSubscription(h, serverKey()))
+    expect(await savePushCategories(h.platform, h.http, () => allOn, () => ({ scope: "coordinators" }))).toEqual({ status: "on" })
+    expect(h.inputs[0]).not.toHaveProperty("projectFilters")
+    expect(h.inputs[0]).not.toHaveProperty("coordinationFilter")
+  })
+})

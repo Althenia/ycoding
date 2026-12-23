@@ -461,6 +461,15 @@
   overflow: visible;
 }
 
+.preferences.suite-page.suite-page--bare {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.suite-page--bare > .preferences__rail,
+.suite-page--bare .preferences__back {
+  display: none;
+}
+
 .suite-page--wide > .preferences__body {
   padding: clamp(16px, 2.2vw, 28px) clamp(18px, 2.6vw, 32px) 48px;
 }
@@ -667,4 +676,8 @@
   .nav-item[aria-pressed="true"] {
     border-color: Highlight;
   }
+}
+
+@media (max-width: 767px) {
+  :is(:root, .app)[data-keyboard-open] #opsNav { display: none; }
 }

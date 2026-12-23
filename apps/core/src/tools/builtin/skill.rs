@@ -497,7 +497,8 @@ pub async fn read_local_resource(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let target = reader
                 .paths
-                .resolve(target.to_str().ok_or_else(unavailable)?, true)
+                .resolve_off_core(target.to_str().ok_or_else(unavailable)?, true)
+                .await
                 .map_err(|_| unavailable())?;
             if !filesystem::contains(&real_base, &target.mutation.canonical) {
                 return Err(unavailable());

@@ -1545,11 +1545,18 @@ pub(super) fn render(
             .child(floor_backdrop())
             .child(
                 div()
+                    .id("office-floor-desks")
+                    .debug_selector(|| "office-floor-desks".to_owned())
+                    .scene_probe("office-floor-desks")
                     .relative()
                     .grid()
                     .grid_cols(columns as u16)
                     .gap(px(metrics.floor_gap))
                     .w_full()
+                    .max_h(px(
+                        (f32::from(window.viewport_size().height) - 610.).max(150.)
+                    ))
+                    .overflow_y_scroll()
                     .children(visible_actors.iter().enumerate().map(|(index, actor)| {
                         let selected = active_actor_id == Some(actor.id.as_str());
                         let label = if store.preferences.labels {

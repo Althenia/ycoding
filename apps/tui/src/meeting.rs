@@ -340,6 +340,8 @@ enum Screen {
     Speech,
     Review,
     Link,
+    Actions,
+    Ask,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -357,6 +359,11 @@ enum Item {
     Leave,
     Refresh,
     Join,
+    Source,
+    Recent,
+    Mic,
+    Pause,
+    Ask,
 }
 
 fn meet_link(input: &str) -> Option<String> {
@@ -423,6 +430,7 @@ pub(crate) struct State {
     room: Value,
     notes: Value,
     speech: Editor,
+    ask: Editor,
     link: Editor,
     joining: Option<Value>,
     language: Option<&'static str>,
@@ -671,7 +679,10 @@ impl State {
     }
 
     fn reading(&self) -> bool {
-        matches!(self.screen, Screen::Transcript | Screen::Notes)
+        matches!(
+            self.screen,
+            Screen::Transcript | Screen::Notes | Screen::Actions
+        )
     }
 
     fn queue(&mut self, op: Op, call: Call) {
@@ -993,6 +1004,8 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
 pub(crate) enum Next {
     None,
     Chat(String),
+    Ask(String),
+    Recaps,
 }
 
 fn start_body(model: Option<Value>) -> Value {
@@ -1031,7 +1044,56 @@ fn join_link(app: &mut App) {
     }
 }
 
+/// The question was admitted to the private chat.
+pub(crate) fn asked(app: &mut App, sent: bool) {
+    if sent {
+        app.meeting.ask.clear();
+        app.meeting.feedback = Some("Question sent to the private chat".into());
+    } else {
+        app.meeting.feedback = Some("Not sent · open the private chat".into());
+    }
+}
+
+fn toggle_pause(app: &mut App) {
+    let state = &mut app.meeting;
+    if !app.online || !state.fresh {
+        state.feedback = Some("Refresh Meetings before using this control".into());
+    } else if state.active() && state.phase() != "leaving" {
+        let action = if state.paused() { "resume" } else { "pause" };
+        state.request(&app.location, Op::Control, json!({"action":action}));
+    }
+}
+
 fn activate(app: &mut App, item: Item) -> Next {
+    match item {
+        Item::Source | Item::Mic => {
+            let (source, include_mic) = crate::controls::capture_defaults(app);
+            let (name, value) = if item == Item::Mic {
+                ("include_mic", json!(!include_mic))
+            } else if source == "meet-tab" {
+                ("source", json!("system-audio"))
+            } else {
+                ("source", json!("meet-tab"))
+            };
+            if let Err(error) = app.settings.update(&["meeting", name], value) {
+                app.meeting.feedback = Some(format!("Could not save: {error}"));
+            }
+            return Next::None;
+        }
+        Item::Ask => {
+            if attached(app) {
+                app.meeting.screen = Screen::Ask;
+                return Next::None;
+            }
+            return field(&app.meeting.room, "session_id")
+                .map_or(Next::None, |id| Next::Chat(id.to_owned()));
+        }
+        Item::Pause => {
+            toggle_pause(app);
+            return Next::None;
+        }
+        _ => {}
+    }
     let model = crate::target::model(app);
     let ready_to_start = app.capabilities.meeting_ready();
     let issue = app.capabilities.meeting_issue();
@@ -1042,6 +1104,7 @@ fn activate(app: &mut App, item: Item) -> Next {
     let place = &app.location;
     let ready = state.phase() == "ready";
     match item {
+        Item::Recent => return Next::Recaps,
         Item::Refresh => {
             state.feedback = None;
             state.request(place, Op::Current, json!({}));
@@ -1182,11 +1245,39 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             Screen::Activity => state.return_to_room(Item::Activity),
             Screen::Speech => state.return_to_room(Item::Speak),
             Screen::Link => state.return_to_room(Item::Join),
+            Screen::Actions => state.return_to_room(Item::Notes),
+            Screen::Ask => state.return_to_room(Item::Ask),
             Screen::Room => app.modal = Modal::None,
         }
         return Next::None;
     }
     if !presentation::usable(size) {
+        return Next::None;
+    }
+    if state.screen == Screen::Ask {
+        if matches!(action, Some(Submit)) {
+            let text = state.ask.text();
+            if !text.trim().is_empty() {
+                return Next::Ask(text);
+            }
+        } else {
+            state.ask.edit(key);
+        }
+        return Next::None;
+    }
+    if state.reading() && matches!(key, Key::Left | Key::Right) {
+        const TABS: [Screen; 3] = [Screen::Transcript, Screen::Notes, Screen::Actions];
+        let at = TABS
+            .iter()
+            .position(|tab| *tab == state.screen)
+            .unwrap_or_default();
+        let step = if key == Key::Right { 1 } else { 2 };
+        state.screen = TABS[(at + step) % TABS.len()];
+        state.scroll = (state.screen != Screen::Transcript).then_some(0);
+        return Next::None;
+    }
+    if state.reading() && key == Key::Char('p') {
+        toggle_pause(app);
         return Next::None;
     }
     if state.screen == Screen::Link {

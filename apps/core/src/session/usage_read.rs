@@ -1,4 +1,4 @@
-use super::{projector::record_error, store::Service};
+use super::{orchestration, projector::record_error, store::Service};
 use chrono::{DateTime, Offset, Utc};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
@@ -8,12 +8,14 @@ use std::{
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectEncoder, model,
     provider_request::{self, Selection},
+    schema::NonNegativeInt,
     session, usage_anchor,
 };
 use ycoding_store::{
     Decimal, Error, KeyPart, Snapshot, TableSpec,
     analytics::{self, Value, reports},
-    session::SessionTable,
+    resources::KvTable,
+    session::{SessionTable, TaskTable},
     tuple_key,
     usage_cells::{Cell, CellTable, Sample, SampleTable},
 };
@@ -191,6 +193,9 @@ pub fn prepared_or_reason<T>(
 
 impl Service {
     pub fn usage_unavailable_reason(&self) -> String {
+        if let Some(reason) = analytics::stopped_reason() {
+            return reason;
+        }
         let reason = (|| -> Result<String, Error> {
             let snapshot = self.client.snapshot()?;
             let revision = self
@@ -733,16 +738,65 @@ fn read_report(
         return Err(unavailable());
     };
     match batch.items.into_iter().next() {
-        Some(analytics::PresentationRead::Ready(value)) => value
-            .reports
-            .first()
-            .cloned()
-            .ok_or(Error::Rejected("Missing Usage report")),
+        Some(analytics::PresentationRead::Ready(value)) => {
+            let mut report = value
+                .reports
+                .first()
+                .cloned()
+                .ok_or(Error::Rejected("Missing Usage report"))?;
+            add_task_details(&snapshot, &mut report, Utc::now().timestamp_millis())?;
+            Ok(report)
+        }
         Some(analytics::PresentationRead::Failed) => {
             Err(analytics_error(analytics::Error::Preparation))
         }
         Some(analytics::PresentationRead::Missing { .. }) | None => Err(unavailable()),
     }
+}
+
+fn add_task_details(
+    snapshot: &Snapshot,
+    report: &mut provider_request::Report,
+    now: i64,
+) -> Result<(), Error> {
+    for row in &mut report.rows {
+        let Some(provider_request::ReportDimensions::Task {
+            session_id: Some(id),
+            ..
+        }) = &row.dimensions
+        else {
+            continue;
+        };
+        let Some(task) = snapshot.get::<TaskTable>(&super::key(id.as_lossless()))? else {
+            continue;
+        };
+        let running = !matches!(
+            task.state.as_str(),
+            Some("completed" | "failed" | "cancelled" | "lost")
+        );
+        let end = if running { now } else { task.time_updated };
+        row.duration = (task.time_created > 0 && end >= task.time_created)
+            .then(|| end - task.time_created)
+            .and_then(|elapsed| NonNegativeInt::new(elapsed).ok())
+            .map(|milliseconds| provider_request::TaskDuration {
+                milliseconds,
+                running,
+                resumed: false,
+            });
+        if let Some(duration) = &mut row.duration {
+            let run =
+                snapshot.get::<KvTable>(&super::key(&orchestration::run_key(id.as_lossless())))?;
+            duration.resumed = run.is_some_and(
+                |run| matches!(run.value.value(), JsonValue::Number(run) if *run > 1.0),
+            );
+        }
+        let owner = snapshot.get::<SessionTable>(&super::key(&task.parent_id))?;
+        row.owner = Some(provider_request::TaskOwner {
+            session_id: session::Id::new(task.parent_id.clone()).map_err(record_error)?,
+            title: owner.map(|owner| owner.title),
+        });
+    }
+    Ok(())
 }
 
 fn session_exists(snapshot: &Snapshot, id: &session::Id) -> Result<(), Error> {

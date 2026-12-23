@@ -13,17 +13,17 @@ function makeScrollHost(options: {
   readonly clientHeight: number
   readonly bounds?: { readonly top: number; readonly bottom: number; readonly width: number; readonly height: number }
   readonly connected?: boolean
-  readonly hidden?: HTMLElement["hidden"]
+  readonly hidden?: FocusAnchorHost["hidden"]
   readonly hiddenAttribute?: "" | "until-found"
   readonly hiddenAncestor?: boolean
   readonly inertAncestor?: boolean
   readonly transcriptPresent?: boolean
-  readonly transcriptHidden?: HTMLElement["hidden"]
+  readonly transcriptHidden?: FocusAnchorHost["hidden"]
   readonly transcriptExiting?: boolean
   readonly rows?: MockRow[]
 }): FocusAnchorHost {
   const bounds = options.bounds ?? { top: 56, bottom: 756, width: 390, height: 700 }
-  const hidden: HTMLElement["hidden"] =
+  const hidden: FocusAnchorHost["hidden"] =
     options.hidden ?? (options.hiddenAttribute === "until-found" ? "until-found" : options.hiddenAttribute === "")
   const rows = (options.rows ?? []).map((entry) => ({
     getAttribute: (name: string) => (name === "data-message-id" ? entry.id : null),

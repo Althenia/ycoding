@@ -335,8 +335,8 @@ changes may be sent.
 
 Client goal text enters the generation-fenced request path: acceptance precedes
 synthesis and the initial synthetic steer. A failed or superseded calculation
-does not replace the Goal. The Core `goal` tool instead records the user's first
-objective in the running Session without submitting another input or wake.
+does not replace the Goal. The Core `goal` tool instead lets the running Session
+set, update, stop and clear its own Goal without a helper call or wake.
 
 ```sh
 cargo test --locked -p ycoding-runtime --test team --test goal_autonomy

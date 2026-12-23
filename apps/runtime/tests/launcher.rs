@@ -1993,6 +1993,106 @@ mod store_path {
     }
 
     #[compio::test]
+    async fn service_is_ready_while_a_previous_owner_runs_and_recovers_its_task_after_it_exits() {
+        use ycoding_core::{
+            ycoding_schema::{model, parse_json, tool_invocation},
+            ycoding_store::session::{Document, Task, TaskTable},
+        };
+        let directory = Directory::new();
+        let project = directory.0.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (runtime, url, password, _) = service(&directory, "local");
+        let parent = create_session(&url, &password, &project).await;
+        let child = create_session(&url, &password, &project).await;
+        stop(runtime);
+
+        let mut previous = Command::new("/bin/sleep").arg("120").spawn().unwrap();
+        let owner = ycoding_core::platform::shell::ledger::identify(previous.id())
+            .await
+            .unwrap();
+        let file = directory.0.join("data/ycoding/ycoding-local.redb");
+        let open = || {
+            Store::open(
+                &file,
+                Options::core(),
+                native::catalog(native::DatabaseKind::Core),
+            )
+            .unwrap()
+        };
+        let store = open();
+        let source = tool_invocation::Source::External(tool_invocation::ExternalSource {
+            invocation_id: "inv_previous".into(),
+        });
+        let task = Task {
+            session_id: child.as_str().into(),
+            parent_id: parent.as_str().into(),
+            parent_assistant_message_id: None,
+            tool_call_id: None,
+            source: Some(Document::from_domain(&source).unwrap()),
+            invocation_id: Some("inv_previous".into()),
+            input_id: "msg_previous".into(),
+            description: "previous work".into(),
+            agent: "build".into(),
+            model: Document::<model::Ref>::new(
+                parse_json(r#"{"providerID":"local","id":"test"}"#).unwrap(),
+            )
+            .unwrap(),
+            prompt_digest: "digest".into(),
+            background: 1,
+            delivery: "steer".into(),
+            state: "running".into(),
+            progress: None,
+            progress_time: None,
+            question_id: None,
+            question: None,
+            question_data: None,
+            question_time: None,
+            attempt_started: 0,
+            owner_pid: Some(i64::from(owner.pid)),
+            owner_started: Some(owner.started.clone().into()),
+            revision: 1,
+            time_created: 1,
+            time_updated: 1,
+            usage_anchor: None,
+        };
+        store
+            .submit(move |tx| TaskTable::insert(tx, &task))
+            .unwrap()
+            .await
+            .unwrap();
+        store.shutdown().unwrap();
+
+        let state = || {
+            let store = open();
+            let state = store
+                .snapshot()
+                .unwrap()
+                .scan::<TaskTable>(Bound::Unbounded, Bound::Unbounded, 10)
+                .unwrap()
+                .remove(0)
+                .state;
+            store.shutdown().unwrap();
+            state
+        };
+        let restarted = Instant::now();
+        let (runtime, _, _, _) = service(&directory, "local");
+        assert!(
+            restarted.elapsed() < Duration::from_secs(30),
+            "readiness waited for the previous owner: {:?}",
+            restarted.elapsed()
+        );
+        stop(runtime);
+        assert_eq!(state().as_str(), Some("running"));
+
+        let (runtime, _, _, _) = service(&directory, "local");
+        previous.kill().unwrap();
+        previous.wait().unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+        stop(runtime);
+        assert_eq!(state().as_str(), Some("lost"));
+    }
+
+    #[compio::test]
     async fn restarted_runtime_recovers_session_events_after_the_saved_cursor() {
         use prost::Message;
         let directory = Directory::new();

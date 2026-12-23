@@ -96,16 +96,16 @@ fn nonblank(value: &LosslessString) -> bool {
     value.code_units().any(|unit| !matches!(unit, 0x9..=0xd | 0x20 | 0xa0 | 0x1680 | 0x2000..=0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff))
 }
 
-fn registry(invocation: &Invocation, location: &location::Info) -> Result<Registry, Failure> {
-    Ok(invocation
+async fn registry(invocation: &Invocation, location: &location::Info) -> Result<Registry, Failure> {
+    let resolver = invocation
         .core()?
         .integrations
         .as_ref()
-        .ok_or_else(|| target::error(10, "Location integration services are not composed"))?(
-        location,
-    )
-    .map_err(|_| target::error(10, "Location integration services unavailable"))?
-    .registry)
+        .ok_or_else(|| target::error(10, "Location integration services are not composed"))?;
+    Ok(crate::services::off_core(resolver, location)
+        .await
+        .map_err(|_| target::error(10, "Location integration services unavailable"))?
+        .registry)
 }
 
 async fn offered(
@@ -121,7 +121,7 @@ async fn offered(
 > {
     let catalogs = catalog::services(invocation, location).await?;
     let providers = catalogs.models.catalog().integrations();
-    let registry = registry(invocation, location)?;
+    let registry = registry(invocation, location).await?;
     ycoding_core::exec::spawn_read_blocking(move || {
         let mut integrations = Vec::new();
         for provider in &providers {
@@ -673,7 +673,7 @@ async fn bound(
         .native
         .clone()
         .ok_or_else(|| target::error(1, "Authentication has not begun"))?;
-    Ok((registry(invocation, &location.info)?, entry, native))
+    Ok((registry(invocation, &location.info).await?, entry, native))
 }
 
 async fn status(

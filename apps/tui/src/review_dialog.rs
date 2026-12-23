@@ -10,6 +10,8 @@ use crate::{
 };
 use std::ops::Range;
 
+pub(crate) mod page;
+
 type Cells = Vec<(usize, String, ContentStyle)>;
 pub(crate) const MAX_ROWS: usize = 13;
 const LABEL_COL: usize = 10;
@@ -248,6 +250,7 @@ pub(crate) struct Layout {
     pub dialog: CompactPanel,
     choices: Vec<(usize, usize)>,
     buttons: Vec<(usize, Range<usize>, usize)>,
+    links: Vec<(usize, Range<usize>, page::Link)>,
     first: usize,
     page: usize,
     limit: usize,
@@ -261,6 +264,15 @@ impl Layout {
         self.buttons.iter().find_map(|(at, columns, index)| {
             (*at == row && columns.contains(&col)).then_some(*index)
         })
+    }
+
+    pub fn link_at(&self, row: usize, col: usize) -> Option<page::Link> {
+        let panel = &self.dialog.panel;
+        let row = row.checked_sub(panel.y)?;
+        let col = col.checked_sub(panel.x)?;
+        self.links
+            .iter()
+            .find_map(|(at, columns, link)| (*at == row && columns.contains(&col)).then_some(*link))
     }
 
     pub fn page_offset(&self, down: bool) -> usize {
@@ -492,7 +504,10 @@ fn status_badge(draft: &DecisionDraft, state: DecisionState) -> (Vec<String>, Co
 }
 
 pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
-    let dock = crate::view::decision_dock_budget(app, size);
+    let full = app.decision_page && app.decision_draft.is_some() && page::fits(size);
+    let dock = (!full)
+        .then(|| crate::view::decision_dock_budget(app, size))
+        .flatten();
     let (width, max_height) = dock.map_or_else(
         || {
             (
@@ -502,6 +517,11 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
         },
         |dock| (dock.width, dock.height),
     );
+    let (width, max_height) = if full {
+        (size.0, size.1.saturating_sub(page::CHROME + 2))
+    } else {
+        (width, max_height)
+    };
     let (left, right) = if width >= 30 {
         (dock::INSET, dock::RIGHT)
     } else {
@@ -858,6 +878,21 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
             line.selectable = terminal::SelectionArea::Text(2..width - 2);
         }
     }
+    let mut links = Vec::new();
+    if let Some(draft) = draft.filter(|_| full) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let framed = page::frame(&draft.request, now, size, left, lines);
+        lines = framed.lines;
+        links = framed.links;
+        close_row += framed.offset;
+        cursor = cursor.map(|(x, y)| (x, y + framed.offset));
+        hits.iter_mut().for_each(|(row, _)| *row += framed.offset);
+        targets
+            .iter_mut()
+            .for_each(|(row, _, _)| *row += framed.offset);
+    }
     let panel = Panel {
         x: 0,
         y: 0,
@@ -874,6 +909,12 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
             cursor: panel.cursor.map(|(x, y)| (dock.left + x, top + y)),
             ..panel
         }
+    } else if full {
+        Panel {
+            y: 1,
+            cursor: panel.cursor.map(|(x, y)| (x, y + 1)),
+            ..panel
+        }
     } else {
         panel.centered(size)
     };
@@ -886,6 +927,7 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
         },
         choices: hits,
         buttons: targets,
+        links,
         first,
         page,
         limit,

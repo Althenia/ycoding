@@ -86,6 +86,7 @@ use crate::test_support;
 struct TextFragment {
     id: LosslessString,
     ordinal: usize,
+    content: usize,
     chunks: Vec<LosslessString>,
     state: Option<JsonObject>,
     first_emitted: bool,
@@ -147,6 +148,7 @@ pub struct Publisher {
     pub reject_local_tools: bool,
     pub rejected_local_tool: bool,
     pub tool_input_error: bool,
+    last_tool_content: Option<usize>,
 }
 
 impl Publisher {
@@ -184,6 +186,7 @@ impl Publisher {
             reject_local_tools: false,
             rejected_local_tool: false,
             tool_input_error: false,
+            last_tool_content: None,
         }
     }
     pub(super) fn with_live_draft(mut self, live_draft: draft::LiveDraft) -> Self {
@@ -399,6 +402,7 @@ impl Publisher {
                 }
                 let ordinal = self.text_ordinal;
                 self.text_ordinal += 1;
+                let content = self.next_content;
                 self.next_content += 1;
                 let initial_state = state(&self.metadata_key, block.provider_metadata.as_ref());
                 self.live_draft
@@ -407,6 +411,7 @@ impl Publisher {
                     state: initial_state,
                     id: block.id,
                     ordinal,
+                    content,
                     chunks: Vec::new(),
                     first_emitted: false,
                     pending_deltas: Vec::new(),
@@ -888,6 +893,10 @@ impl Publisher {
         }
         let ordinal = self.next_content;
         self.next_content += 1;
+        if provider || self.reject_local_tools {
+            self.assistant_text = false;
+            self.last_tool_content = Some(ordinal);
+        }
         self.tools.insert(
             id.clone(),
             Tool {
@@ -958,6 +967,9 @@ impl Publisher {
         let phase = phase(fragment.state.as_ref());
         self.assistant_text |= phase.as_ref().and_then(LosslessString::as_str)
             != Some("commentary")
+            && self
+                .last_tool_content
+                .is_none_or(|tool| fragment.content > tool)
             && super::messages::meaningful(&text);
         self.enqueue(
             "session.text.ended",

@@ -1,5 +1,5 @@
 use crate::{
-    chrome::{self, ERROR, INFO, LABEL, SUBDUED, TEXT, WARNING},
+    chrome::{self, ERROR, INFO, LABEL, SUBDUED, SUCCESS, TEXT, WARNING},
     dialog::style,
     graphics::{Picture, Slice, decode, store::Image},
     session::{App, Modal},
@@ -8,7 +8,7 @@ use crate::{
     wire::field,
 };
 use serde_json::{Value as Json, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -325,7 +325,16 @@ fn rollout_plan(spec: &Spec, state: &State) -> Option<ycoding_client::atelier::R
 
 fn rollout_rows(plan: &ycoding_client::atelier::RolloutSchedule) -> Vec<(String, Color, bool)> {
     let bar_width = 16usize;
-    let mut out = vec![(plan.summary.clone(), TEXT, true)];
+    let mut out = vec![
+        ("BETA INVITATIONS".to_owned(), LABEL, true),
+        (plan.summary.clone(), TEXT, true),
+        ("Total invited".to_owned(), SUBDUED, false),
+    ];
+    out.extend(
+        invited_chart(&plan.cumulative, plan.people.max(1) as usize)
+            .into_iter()
+            .map(|row| (row, SUCCESS, false)),
+    );
     for (index, (&daily, &cumulative)) in plan.daily.iter().zip(&plan.cumulative).enumerate() {
         let filled = ((cumulative as usize * bar_width) + (plan.people as usize / 2))
             / (plan.people.max(1) as usize);
@@ -351,6 +360,25 @@ fn rollout_rows(plan: &ycoding_client::atelier::RolloutSchedule) -> Vec<(String,
         false,
     ));
     out
+}
+
+fn invited_chart(cumulative: &[i64], people: usize) -> Vec<String> {
+    const LEVELS: usize = 4;
+    let heights = cumulative
+        .iter()
+        .map(|&total| (total.max(0) as usize * LEVELS).div_ceil(people))
+        .collect::<Vec<_>>();
+    let mut rows = (1..=LEVELS)
+        .rev()
+        .map(|level| {
+            heights
+                .iter()
+                .map(|&height| if height >= level { "██ " } else { "   " })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    rows.push((1..=heights.len()).map(|day| format!("{day:<3}")).collect());
+    rows
 }
 
 struct CanvasPlot {
@@ -1920,6 +1948,13 @@ pub(crate) struct Explore {
     last_valid: Option<Block>,
     table: bool,
     notice: Option<String>,
+    hits: RefCell<Vec<(usize, PartHit)>>,
+}
+
+#[derive(Clone, Copy)]
+enum PartHit {
+    Part(usize),
+    Ask,
 }
 
 pub(crate) enum Outcome {
@@ -2078,7 +2113,34 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
         };
         match block {
             Some(block) => {
-                if *key == Key::Char('?') && explore.entry.is_none() {
+                let clicked = match *key {
+                    Key::Click { row, col } => explore
+                        .hits
+                        .borrow()
+                        .iter()
+                        .find(|(at, _)| *at == row)
+                        .map(|(_, hit)| (*hit, col)),
+                    _ => None,
+                };
+                if let Some((PartHit::Part(index), col)) = clicked {
+                    if let Some(part) = block
+                        .spec
+                        .scene
+                        .as_ref()
+                        .and_then(|scene| scene.parts.get(index))
+                    {
+                        if col < 4 {
+                            if !explore.hidden.remove(&part.id) {
+                                explore.hidden.insert(part.id.clone());
+                            }
+                        } else {
+                            explore.selected = Some(part.id.clone());
+                        }
+                    }
+                    Outcome::Stay
+                } else if (*key == Key::Char('?') || matches!(clicked, Some((PartHit::Ask, _))))
+                    && explore.entry.is_none()
+                {
                     let part_note = explore
                         .selected
                         .as_deref()
@@ -2331,6 +2393,7 @@ impl Explore {
             last_valid: None,
             table: false,
             notice: None,
+            hits: RefCell::default(),
         }
     }
 
@@ -3116,7 +3179,12 @@ impl Explore {
                     Row::spans(vec![
                         (
                             format!(
-                                "  {}{}",
+                                "  {} {}{}",
+                                if self.hidden.contains(&part.id) {
+                                    "○"
+                                } else {
+                                    "◉"
+                                },
                                 display_label,
                                 " ".repeat(
                                     width.saturating_sub(terminal::cell_width(display_label))
@@ -3135,7 +3203,8 @@ impl Explore {
                             false,
                         ),
                     ])
-                    .selected(selected),
+                    .selected(selected)
+                    .hit(PartHit::Part(index)),
                 );
             }
             if let Some(part) = self
@@ -3161,6 +3230,7 @@ impl Explore {
                         .join(", ");
                     rows.push(Row::text(&format!("  Connects {names}"), SUBDUED, false));
                 }
+                rows.push(Row::text("  [Ask about this · ?]", INFO, false).hit(PartHit::Ask));
             }
         }
         heading(&mut rows, "HISTORY");
@@ -3299,6 +3369,7 @@ struct Row {
     spans: Vec<Span>,
     selected: bool,
     overlay: Option<Slice>,
+    hit: Option<PartHit>,
 }
 
 impl Row {
@@ -3311,6 +3382,7 @@ impl Row {
             spans,
             selected: false,
             overlay: None,
+            hit: None,
         }
     }
 
@@ -3332,6 +3404,11 @@ impl Row {
 
     fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    fn hit(mut self, hit: PartHit) -> Self {
+        self.hit = Some(hit);
         self
     }
 
@@ -3507,6 +3584,7 @@ pub(crate) fn frame(app: &App, explore: &Explore, (width, height): (usize, usize
     let room = height.saturating_sub(header.len() + footer.len());
     let mut body = Vec::new();
     let mut focus_line = 0;
+    let mut targets = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         if index == focus {
             focus_line = body.len();
@@ -3516,6 +3594,9 @@ pub(crate) fn frame(app: &App, explore: &Explore, (width, height): (usize, usize
         } else {
             background
         };
+        if let Some(hit) = row.hit {
+            targets.push((body.len(), hit));
+        }
         body.extend(wrapped_lines(row, width, ground));
     }
     let follow = if focus_line + 2 > room {
@@ -3530,6 +3611,12 @@ pub(crate) fn frame(app: &App, explore: &Explore, (width, height): (usize, usize
     explore.below.set(below);
     explore.page.set(room.saturating_sub(1).max(1));
     let offset = follow + below;
+    let top = header.len();
+    *explore.hits.borrow_mut() = targets
+        .into_iter()
+        .filter(|(at, _)| (offset..offset + room).contains(at))
+        .map(|(at, hit)| (top + at - offset, hit))
+        .collect();
     let mut lines = header;
     lines.extend(body.into_iter().skip(offset).take(room));
     while lines.len() + footer.len() < height {
@@ -3558,6 +3645,21 @@ pub(crate) fn hint(app: &App) -> Vec<Span> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_invite_chart_rises_to_full_height_over_the_days() {
+        let rows = invited_chart(&[10, 20, 30, 40], 40);
+        assert_eq!(
+            rows,
+            [
+                "         ██ ",
+                "      ██ ██ ",
+                "   ██ ██ ██ ",
+                "██ ██ ██ ██ ",
+                "1  2  3  4  "
+            ]
+        );
+    }
 
     #[test]
     fn companion_links_carry_the_exact_block_identity_only_when_remote_is_on() {
@@ -4172,5 +4274,30 @@ mod tests {
         assert!(joined.contains("Scoped MCP output"), "{joined}");
         assert!(joined.contains("42"), "{joined}");
         assert!(!joined.contains('\x1b'), "{joined:?}");
+    }
+
+    #[test]
+    fn clicking_a_part_hides_it_and_ask_about_this_fills_the_composer_without_sending() {
+        let mut app = test_app("ses_drone", "m_drone", SECOND_ASSEMBLY, false);
+        assert!(open(&mut app));
+        let row = |app: &App, needle: &str| {
+            render_explore(app)
+                .lines()
+                .position(|line| line.contains(needle))
+                .unwrap()
+        };
+        let at = row(&app, "◉ Carbon chassis");
+        key(&mut app, &Key::Click { row: at, col: 2 });
+        assert!(render_explore(&app).contains("○ Carbon chassis"));
+        let at = row(&app, "○ Carbon chassis");
+        key(&mut app, &Key::Click { row: at, col: 8 });
+        let at = row(&app, "Ask about this");
+        key(&mut app, &Key::Click { row: at, col: 4 });
+        assert!(matches!(app.modal, Modal::None));
+        assert!(
+            app.draft.text().contains("Carbon chassis"),
+            "{}",
+            app.draft.text()
+        );
     }
 }

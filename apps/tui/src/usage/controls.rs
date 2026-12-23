@@ -350,6 +350,12 @@ impl Usage {
         })
     }
 
+    pub(super) fn day_rows(&self) -> Option<&[Value]> {
+        self.controls.charts[0].data.as_ref()?.report["rows"]
+            .as_array()
+            .map(Vec::as_slice)
+    }
+
     pub(super) fn chart_refresh(&mut self) -> Option<Request> {
         let surface = self.view;
         if surface > 1 || self.controls.charts[surface].pending {
@@ -566,7 +572,13 @@ impl Usage {
             return;
         }
         let chart = &self.controls.charts[surface];
-        let noun = if surface == 1 { "SPEND" } else { "TOKENS" };
+        let metric = if surface == 1 { 1 } else { self.metric };
+        let noun = ["TOKENS", "SPEND", "REQUESTS"][metric];
+        if surface == 0 {
+            blocks.push(Block::text(&[bold("Activity", TEXT)]));
+            let (tabs, _) = super::dashboard::tabs(metric);
+            blocks.push(Block::Tagged(Tag::Metrics, tabs));
+        }
         if chart.failed {
             blocks.push(Block::text(&[span(
                 &format!("▌ {noun} chart could not be loaded · r retry"),
@@ -613,7 +625,12 @@ impl Usage {
             .collect::<Vec<_>>();
         let values = days
             .iter()
-            .map(|(_, _, row)| row.map_or((0.0, 0.0), |row| parts(row, surface)))
+            .map(|(_, _, row)| {
+                row.map_or((0.0, 0.0), |row| match metric {
+                    2 => (number(&row["logical"]), 0.0),
+                    _ => parts(row, metric),
+                })
+            })
             .collect::<Vec<_>>();
         let peak = values
             .iter()
@@ -680,7 +697,10 @@ impl Usage {
             let day = format!("{} {date}", WEEKDAYS[weekday(*time)]);
             let detail = match row {
                 None => "nothing recorded".to_owned(),
-                Some(row) if surface == 1 => {
+                Some(row) if metric == 2 => {
+                    format!("{} requests", format_number(number(&row["logical"])))
+                }
+                Some(row) if metric == 1 => {
                     let cost = table_cost(row);
                     if cost.is_empty() {
                         wording::NO_RECORDED_COST.to_owned()
@@ -692,7 +712,7 @@ impl Usage {
                     "no token counts".to_owned()
                 }
                 Some(row) => {
-                    let (low, high) = parts(row, surface);
+                    let (low, high) = parts(row, metric);
                     format!(
                         "input {} · output {} · total {}",
                         format_number(low),
@@ -703,7 +723,18 @@ impl Usage {
             };
             blocks.push(Block::text(&[span(&format!("{day} · {detail}"), TEXT)]));
             blocks.push(Block::text(&[span("esc restores totals", SUBDUED)]));
-        } else if surface == 1 {
+        } else if metric == 2 {
+            blocks.push(Block::text(&[
+                span("█ ", SUCCESS),
+                span(
+                    &format!(
+                        "requests · total {}",
+                        format_number(number(&total["logical"]))
+                    ),
+                    TEXT,
+                ),
+            ]));
+        } else if metric == 1 {
             let cost = table_cost(total);
             let cost = if cost.is_empty() {
                 wording::NO_RECORDED_COST.to_owned()
@@ -857,7 +888,7 @@ mod tests {
 
     fn table(usage: &mut Usage, view: usize, row: Value) {
         screen(usage, (140, 42));
-        let request = usage.select_view(view).pop().unwrap();
+        let request = usage.select_view(view).remove(0);
         usage.apply(Response {
             request,
             result: Ok(
@@ -885,7 +916,7 @@ mod tests {
             assert_eq!(query["from"], 1_797_379_200_000_i64);
             assert_eq!(query["to"], 1_797_984_000_000_i64);
             assert!(query.get("timeZone").is_none());
-            let shown = screen(&usage, size);
+            let shown = screen(&usage, (size.0, 60));
             for text in [
                 "TOKENS · LAST 7 DAYS",
                 "p 4 weeks",
@@ -900,7 +931,7 @@ mod tests {
             let query = chart(&mut usage, request, vec![day("2026-12-22", 2000, 400, 3.0)]);
             assert_eq!(query["from"], 1_795_564_800_000_i64);
             assert_eq!(query["limit"], 28);
-            let shown = screen(&usage, size);
+            let shown = screen(&usage, (size.0, 60));
             assert!(shown.contains("TOKENS · LAST 4 WEEKS"), "{shown}");
             assert!(shown.contains("p 7 days"), "{shown}");
         }
@@ -916,19 +947,19 @@ mod tests {
                 .unwrap();
             chart(&mut usage, request, vec![day("2026-12-22", 2000, 400, 3.0)]);
             press(&mut usage, Key::Char('['));
-            let shown = screen(&usage, size);
+            let shown = screen(&usage, (size.0, 60));
             assert!(
                 shown.contains("Tue 2026-12-22 · input 2,000 · output 400 · total 2,400"),
                 "{shown}"
             );
             press(&mut usage, Key::Char('['));
-            let shown = screen(&usage, size);
+            let shown = screen(&usage, (size.0, 60));
             assert!(
                 shown.contains("Mon 2026-12-21 · nothing recorded"),
                 "{shown}"
             );
             press(&mut usage, Key::Escape);
-            let shown = screen(&usage, size);
+            let shown = screen(&usage, (size.0, 60));
             assert!(!shown.contains("esc restores totals"), "{shown}");
             assert!(usage.key(Key::Escape, &Keymap::default()).is_none());
         }
@@ -941,9 +972,15 @@ mod tests {
             screen(&usage, size);
             let request = press(&mut usage, Key::Right).pop().unwrap();
             chart(&mut usage, request, vec![day("2026-12-22", 10, 1, 3.5)]);
-            let shown = screen(&usage, size);
-            assert!(shown.contains("SPEND · LAST 4 WEEKS"), "{shown}");
-            assert!(shown.contains("$3.50"), "{shown}");
+            let mut seen = screen(&usage, size);
+            assert!(seen.contains("SPEND · LAST 4 WEEKS"), "{seen}");
+            for _ in 0..10 {
+                press(&mut usage, Key::PageDown);
+                seen.push_str(&screen(&usage, size));
+            }
+            for text in ["$3.50", "Quota checks"] {
+                assert!(seen.contains(text), "{size:?} {text}:\n{seen}");
+            }
             assert!(usage.details);
             let requests = press(&mut usage, Key::Char('j'));
             assert!(matches!(
@@ -1056,7 +1093,7 @@ mod tests {
         for size in SIZES {
             let (mut usage, _) = app();
             screen(&usage, size);
-            let request = usage.select_view(12).pop().unwrap();
+            let request = usage.select_view(12).remove(0);
             let row = json!({"providerID":"openai","modelID":"m","fallbacks":1,"escalated":1,"rejected":1,"last":NOW});
             let mut details = usage.apply(Response {
                 request,

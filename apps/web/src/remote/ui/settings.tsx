@@ -40,6 +40,7 @@ import {
   describeNotificationPermission,
   createNotificationPreferences,
   readNotificationPreferences,
+  type AlertPreference,
   NOTIFICATION_STORAGE_KEY,
   DEFAULT_NOTIFICATION_PREFERENCES,
   pushCategoriesFor,
@@ -1319,6 +1320,7 @@ export function AppearanceSettings(props: { readonly accentRow?: JSX.Element; re
           </For>
         </div>
         <Show when={props.accentRow}>{props.accentRow}</Show>
+        <SettingsMore summary="More">
         <div class="list__row preferences__scheme-row">
           <span class="list__label">Named theme</span>
           <span class="list__control">
@@ -1334,6 +1336,7 @@ export function AppearanceSettings(props: { readonly accentRow?: JSX.Element; re
             />
           </span>
         </div>
+        </SettingsMore>
         <Show when={props.showAnimations !== false}>
           <div class="list__row">
             <span class="list__label">Animations</span>
@@ -1381,8 +1384,9 @@ export function OfficeSettings(props: { readonly office: OfficeSettingsStore }):
         <ChoiceRow id="office-view" label="Workspace view" detail="Conversation stays the default. Office shows the same Session, requests, and composer, using the Office floor on phones and the detailed map on wider screens." options={presentationOptions} value={props.office.presentation()} onChange={props.office.present} />
         <OfficeSwitchRow id="office-labels" label="Character labels" detail="The office session list always stays labelled." checked={preferences().labels} onChange={(labels) => props.office.update({ labels })} />
         <OfficeSwitchRow id="office-follow" label="Follow selected character" detail="Panning pauses following until you select a character again." checked={preferences().followSelected} onChange={(followSelected) => props.office.update({ followSelected })} />
-        <ChoiceRow id="office-bubbles" label="Speech bubbles" detail="Status shows activity; Completed text shows short reply excerpts." options={bubbleOptions} value={preferences().bubbles} onChange={(bubbles) => props.office.update({ bubbles })} />
-        <ChoiceRow id="office-quality" label="Rendering quality" detail="Changing quality restarts only the office renderer, not the connection." options={qualityOptions} value={preferences().quality} onChange={(quality) => props.office.update({ quality })} />
+        <SelectRow id="office-bubbles" label="Speech bubbles" detail="Status shows activity; Completed text shows short reply excerpts." options={bubbleOptions} value={preferences().bubbles} onChange={(bubbles) => props.office.update({ bubbles })} />
+        <SelectRow id="office-quality" label="Rendering quality" detail="Changing quality restarts only the office renderer, not the connection." options={qualityOptions} value={preferences().quality} onChange={(quality) => props.office.update({ quality })} />
+        <SettingsMore summary="More">
         <ChoiceRow id="office-motion" label="Motion" detail="Your system's reduced-motion setting always applies." options={motionOptions} value={preferences().motion} onChange={(motion) => props.office.update({ motion })} />
         <div class="list__row">
           <span class="list__label">
@@ -1403,6 +1407,7 @@ export function OfficeSettings(props: { readonly office: OfficeSettingsStore }):
             </button>
           </span>
         </div>
+        </SettingsMore>
       </div>
       <Show when={reset()}>
         <p class="settings__hint" role="status">Office appearance reset.</p>
@@ -1445,6 +1450,36 @@ function OfficeSwitchRow(props: {
         >
           <span class="preferences__switch-track" aria-hidden="true" />
         </button>
+      </span>
+    </div>
+  )
+}
+
+function SelectRow<Value extends string>(props: {
+  readonly id: string
+  readonly label: string
+  readonly detail: string
+  readonly options: readonly { readonly id: Value; readonly label: string }[]
+  readonly value: Value
+  readonly onChange: (value: Value) => void
+}): JSX.Element {
+  return (
+    <div class="list__row">
+      <span class="list__label">
+        <span id={`${props.id}-label`}>{props.label}</span>
+        <span class="list__detail" id={`${props.id}-detail`}>{props.detail}</span>
+      </span>
+      <span class="list__control" id={props.id}>
+        <CustomSelect
+          label={props.label}
+          value={props.value}
+          placeholder={props.label}
+          options={props.options.map((option) => ({ value: option.id, label: option.label }))}
+          onChange={(value) => {
+            const selected = props.options.find((option) => option.id === value)
+            if (selected) props.onChange(selected.id)
+          }}
+        />
       </span>
     </div>
   )
@@ -1549,7 +1584,7 @@ export function NotificationSettings(props: {
     setPushError(result.message ?? "")
   }
 
-  const update = async (category: NotificationCategory, channel: NotificationChannel) => {
+  const update = async (category: AlertPreference, channel: NotificationChannel) => {
     notificationPreferences.toggle(category, channel)
     if (channel === "desktop") await saveCategories()
   }
@@ -1576,11 +1611,11 @@ export function NotificationSettings(props: {
 
   return <>
     <SettingsGroup id="notification-attention-heading" title="Attention">
-      {alertRow("approval-requested", "Needs your input", "Questions, decisions, blocked actions and failed runs.")}
+      {alertRow("approval-requested", "Needs your input", "Questions and decisions waiting for you.")}
       {alertRow("agent-completed", "Task complete", "A Session and everything it started has finished.")}
-      <SettingsRow label="Task failed" hint="Failed runs alert through Needs your input."><SettingsValue>With input</SettingsValue></SettingsRow>
-      {alertRow("machine-offline", "Machine offline", "A paired machine stops reporting.")}
-      {alertRow("quota-pace", "Quota pace", "A provider quota is almost out or on pace to run out.")}
+      <SettingsRow label="Task failed" hint="System alerts for a run that stopped with an error.">
+        <SwitchControl label="Task failed" checked={preferences()["task-failed"].desktop} onToggle={() => void update("task-failed", "desktop")} />
+      </SettingsRow>
     </SettingsGroup>
     <SettingsGroup id="notification-delivery-heading" title="Delivery">
       <SettingsRow label="Attention sound" hint="Alerts play no sound of their own in this browser."><SettingsValue>None</SettingsValue></SettingsRow>
@@ -1588,9 +1623,11 @@ export function NotificationSettings(props: {
         <SwitchControl label="System alerts" describedBy="system-alerts-status" checked={systemAlerts()} disabled={permission() === undefined || permission() === "denied"} onToggle={() => void toggleSystemAlerts()} />
       </SettingsRow>
       <SettingsRow label="Notification content" hint="Content visible on your lock screen."><SettingsValue>Session title and status</SettingsValue></SettingsRow>
-      <SettingsLink label="Voice & audio" hint="Preview or change Live Control sounds." onOpen={(source) => props.onOpenVoice?.(source)} />
+      <SettingsLink label="Voice & audio" hint="Preview or change alert sounds." onOpen={(source) => props.onOpenVoice?.(source)} />
     </SettingsGroup>
-    <SettingsMore summary="Alerts per event, push and external notifications">
+    <SettingsMore summary="More">
+    {alertRow("machine-offline", "Machine offline", "A paired machine stops reporting.")}
+    {alertRow("quota-pace", "Quota pace", "A provider quota is almost out or on pace to run out.")}
     <Section
       id="notification-settings"
       category="Notifications"

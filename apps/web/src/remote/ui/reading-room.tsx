@@ -18,6 +18,7 @@ import { createTimelineHistory } from "./timeline"
 import { historyKey, relativeStamp, swimlanes, type TimelineNode } from "./timeline-model"
 import { defaultWorkbench, migrateReadingPanels, panelOpen, readWorkbench, withOpen, workbenchKey, type PanelLayout, type SheetLayout, type WorkbenchPanel } from "./workbench-layout"
 import { createWorkarea, WorkbenchPanelFrame, WorkbenchSheetHeader } from "./workbench-panel"
+import { createChangesViews } from "./focus-changes-view"
 import "./reading-room.css"
 
 type Side = WorkbenchPanel
@@ -26,6 +27,7 @@ export function createReadingRoom(atelier: AtelierViewStore, active: () => boole
   const remote = useRemote()
   const state = () => remote.state()
   const [layout, setLayout] = createSignal(defaultWorkbench())
+  const changesView = createChangesViews()
   const [saveFailed, setSaveFailed] = createSignal(false)
   const [selected, select] = createSignal<string>()
   const timeline = () => atelier.view() === "timeline"
@@ -145,7 +147,7 @@ export function createReadingRoom(atelier: AtelierViewStore, active: () => boole
     atelier.set("focus")
     atelier.remember(id, { anchor: { top: 0, key: node.messageID ?? node.unitID }, origin: { view: "timeline", sheet: `event:${node.id}` } })
   }
-  return { enabled, phone, timeline, sessions, changes, label, opened, trigger, close, toggle, select, graph, events, recent, current, open, decisions, evidence, explore, history,
+  return { changesView, enabled, phone, timeline, sessions, changes, label, opened, trigger, close, toggle, select, graph, events, recent, current, open, decisions, evidence, explore, history,
     panel, sheet, update, updateSheet, tab, setTab, reset, saveFailed }
 }
 

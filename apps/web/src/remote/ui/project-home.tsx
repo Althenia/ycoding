@@ -52,11 +52,13 @@ function WorkerRecord(props: { readonly worker: CoordinationWorker; readonly tit
     <button type="button" class="project-home__worker" aria-label={`Open responsibility of ${props.titleFor(props.worker.sessionID)}`} onClick={props.onOpen}><Icon name="chevron-right" size={16} /><strong>{props.titleFor(props.worker.sessionID)}</strong></button>
     <p class="project-home__meta">{props.worker.state}<Show when={props.worker.pending}> · Pending</Show><Show when={props.worker.uncertain}> · Uncertain</Show><Show when={props.worker.stopped}> · Stopped</Show></p>
     <Show when={props.worker.note}>{(note) => <p>{note()}</p>}</Show>
+    <details class="project-home__trace"><summary><Icon name="chevron-right" size={14} />Work provenance</summary>
     <dl class="project-home__facts">
       <div><dt>Session</dt><dd>{props.worker.sessionID}</dd></div>
       <Show when={props.worker.ownerSessionID}>{(id) => <div><dt>Owner</dt><dd>{props.titleFor(id())}</dd></div>}</Show>
       <Show when={props.worker.taskID}>{(id) => <div><dt>Task</dt><dd>{id()}</dd></div>}</Show>
     </dl>
+    </details>
   </>
 }
 

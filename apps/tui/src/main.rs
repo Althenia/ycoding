@@ -101,6 +101,7 @@ mod terminal_text;
 mod testing;
 mod text_selection;
 mod theme;
+mod tool_page;
 mod transcript;
 mod ui;
 mod undo;

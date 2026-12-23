@@ -22,7 +22,7 @@ export type WorkspaceAppearance = Omit<WorkspaceDisplay, "keys" | "toolCalls" | 
 export const displayDefaults: WorkspaceDisplay = {
   side: "right", startup: true, accent: "Mint", density: "Comfortable", size: "Default",
   toolCalls: "grouped", collapsePastes: "10",
-  keys: { commands: "Mod+K", new: "Mod+N", settings: "Mod+,", focus: "Alt+2" },
+  keys: { commands: "Mod+K", new: "Mod+N", settings: "Mod+,", focus: "Mod+2" },
 }
 export const appearanceDefaults: WorkspaceAppearance = {
   side: displayDefaults.side,

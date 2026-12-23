@@ -504,6 +504,7 @@ fn switch_session_dialog_actions_call_the_runtime_and_settle() {
         matches!(app.edit(Key::Enter, size), Action::Manage(crate::switcher::Op::Archive(id)) if id == review())
     );
     app.list[1]["time"]["archived"] = json!(1);
+    app.edit(Key::Tab, size);
     let frame = view::frame(&app, size);
     assert!(frame.lines.iter().any(|line| {
         line.text
@@ -512,8 +513,6 @@ fn switch_session_dialog_actions_call_the_runtime_and_settle() {
             .join(" ")
             .contains("Review the rail layout Archived · 3 hr ago")
     }));
-    app.edit(Key::Down, size);
-    app.edit(Key::Down, size);
     assert!(
         matches!(app.edit(Key::Ctrl('a'), size), Action::Manage(crate::switcher::Op::Unarchive(id)) if id == review())
     );
@@ -674,7 +673,7 @@ fn landing_prompt_without_an_agent_opens_the_integration_dialog() {
         )))),
     );
     let frame = view::frame(&app, size);
-    assert_page_heading(&frame, size, "Connect a service");
+    assert_page_heading(&frame, size, "Provider registry");
     assert!(frame.lines.iter().any(|line| line.text.contains("OpenAI")));
     assert_eq!(app.draft.text(), "hello");
 }

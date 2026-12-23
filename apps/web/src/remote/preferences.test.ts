@@ -120,7 +120,7 @@ describe("normalizeNotificationPreferences", () => {
     })
     expect(normalized["agent-completed"]).toEqual({ "in-app": true, desktop: true })
     expect(normalized["machine-offline"]).toEqual({ "in-app": true, desktop: true })
-    expect(Object.keys(normalized)).toHaveLength(NOTIFICATION_CATEGORIES.length)
+    expect(Object.keys(normalized)).toHaveLength(NOTIFICATION_CATEGORIES.length + 1)
   })
 })
 
@@ -139,6 +139,7 @@ describe("notification preference persistence", () => {
       "approval-requested": { "in-app": false, desktop: false },
       "machine-offline": { "in-app": true, desktop: true },
       "quota-pace": { "in-app": true, desktop: true },
+      "task-failed": { "in-app": false, desktop: false },
     })
     expect(readNotificationPreferences(storage({ [NOTIFICATION_STORAGE_KEY]: "{not json" }))).toEqual(
       DEFAULT_NOTIFICATION_PREFERENCES,
@@ -244,4 +245,12 @@ describe("notification preferences store", () => {
     expect(createNotificationPreferences(backing).store.get()["approval-requested"]).toEqual({ "in-app": false, desktop: true })
     expect(createNotificationPreferences(null).store.get()).toEqual(DEFAULT_NOTIFICATION_PREFERENCES)
   })
+})
+
+test("a saved Needs your attention choice carries over to Task failed until Task failed is set on its own", () => {
+  const off = { "in-app": false, desktop: false }
+  expect(normalizeNotificationPreferences({ "approval-requested": off })["task-failed"]).toEqual(off)
+  const split = normalizeNotificationPreferences({ "approval-requested": off, "task-failed": { "in-app": true, desktop: true } })
+  expect(split["approval-requested"]).toEqual(off)
+  expect(split["task-failed"]).toEqual({ "in-app": true, desktop: true })
 })

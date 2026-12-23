@@ -127,20 +127,22 @@ function readEntry(event: Record<string, unknown>, data: Record<string, unknown>
   return harnessTypes.has(type) ? readHarness(base, type, data) : undefined
 }
 
-export function foldLifecycleEvent(state: LifecycleState, value: unknown): LifecycleState {
-  const event = record(value)
-  const data = record(event?.data)
-  if (!event || !data) return state
-  const entry = readEntry(event, data)
-  if (!entry) return state
-  const entries = [...state.entries.filter((item) => item.id !== entry.id), entry].toSorted(
-    (a, b) => a.created - b.created || a.id.localeCompare(b.id),
-  )
-  return { entries }
+export function foldLifecycleEvents(events: readonly unknown[], state: LifecycleState = emptyLifecycle): LifecycleState {
+  const added = events.flatMap((value) => {
+    const event = record(value)
+    const data = record(event?.data)
+    const entry = event && data ? readEntry(event, data) : undefined
+    return entry ? [entry] : []
+  })
+  if (added.length === 0) return state
+  const byID = new Map([...state.entries, ...added].map((entry) => [entry.id, entry]))
+  const entries = [...byID.values()].sort((a, b) => a.created - b.created || a.id.localeCompare(b.id))
+  return { entries: entries.slice(-lifecycleEntryLimit) }
 }
 
-export const foldLifecycleEvents = (events: readonly unknown[], state: LifecycleState = emptyLifecycle) =>
-  events.reduce<LifecycleState>(foldLifecycleEvent, state)
+export const foldLifecycleEvent = (state: LifecycleState, value: unknown) => foldLifecycleEvents([value], state)
+
+export const lifecycleEntryLimit = 20_000
 
 export const lifecycleVisible = (entry: LifecycleEntry) =>
   entry.kind !== "harness" && (entry.decision === "recover" || (entry.decision === "complete" && entry.basis !== "answered"))

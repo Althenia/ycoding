@@ -105,11 +105,6 @@ const SEARCH_ITEMS: &[SearchItem] = &[
     },
     SearchItem {
         page_id: 51,
-        label: "Native attention notifications",
-        detail: "show alerts outside ycoding",
-    },
-    SearchItem {
-        page_id: 51,
         label: "Needs your input",
         detail: "attention focus questions decisions waiting",
     },
@@ -1039,13 +1034,19 @@ pub(super) fn pref_link_row(
         hint,
         compact,
         palette,
-        pref_plain_link(
+        gpui_view::action_button_with_body(
             id,
+            chevron_right(16., palette.current_ink),
             action_label.to_owned(),
-            action_label.to_owned(),
-            palette,
+            None,
             activate,
-        ),
+        )
+        .px(px(11.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .bg(gpui::transparent_black())
+        .shadow(Vec::new())
+        .hover(move |style| style.bg(rgb(palette.hover))),
     )
 }
 
@@ -1072,6 +1073,220 @@ pub(super) fn pref_header_action(
         .text_color(rgb(palette.secondary_ink))
         .shadow(Vec::new())
         .hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.ink)))
+}
+
+type PrefChoice = (String, String, bool, Rc<dyn Fn()>);
+
+fn disclosure(id: String, label: String, open: gpui::Entity<bool>) -> gpui::Stateful<Div> {
+    let selector = id.clone();
+    let keyboard = open.clone();
+    let assistive = open.clone();
+    let toggle = |open: &gpui::Entity<bool>, cx: &mut App| {
+        open.update(cx, |open, cx| {
+            *open = !*open;
+            cx.notify();
+        });
+    };
+    div()
+        .id(gpui::SharedString::from(id))
+        .debug_selector(move || selector.clone())
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+            toggle(&assistive, cx);
+        })
+        .on_key_down(move |event, _, cx| {
+            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                toggle(&keyboard, cx);
+                cx.stop_propagation();
+            }
+        })
+        .on_click(move |event, _, cx| {
+            if !event.is_keyboard() {
+                toggle(&open, cx);
+            }
+            cx.stop_propagation();
+        })
+}
+
+#[derive(gpui::IntoElement)]
+pub(super) struct PrefMenu {
+    id: String,
+    name: &'static str,
+    current: String,
+    choices: Vec<PrefChoice>,
+    palette: ShellPalette,
+}
+
+impl PrefMenu {
+    pub(super) fn new(
+        id: impl Into<String>,
+        name: &'static str,
+        current: impl Into<String>,
+        choices: Vec<PrefChoice>,
+        palette: ShellPalette,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name,
+            current: current.into(),
+            choices,
+            palette,
+        }
+    }
+}
+
+impl gpui::RenderOnce for PrefMenu {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            name,
+            current,
+            choices,
+            palette,
+        } = self;
+        let open = window.use_keyed_state(gpui::SharedString::from(id.clone()), cx, |_, _| false);
+        let trigger = disclosure(id.clone(), format!("{name}: {current}"), open.clone())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(36.))
+            .px(px(12.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .bg(rgb(palette.sheet))
+            .text_size(px(14.))
+            .text_color(rgb(palette.ink))
+            .child(current)
+            .child("\u{25be}");
+        let list = (*open.read(cx)).then(|| {
+            let mut list = div()
+                .absolute()
+                .top(px(40.))
+                .right_0()
+                .flex()
+                .flex_col()
+                .min_w(px(180.))
+                .p(px(4.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(palette.divider))
+                .bg(rgb(palette.sheet))
+                .occlude();
+            for (choice_id, label, selected, activate) in choices {
+                let open = open.clone();
+                let keyboard = activate.clone();
+                let keyboard_open = open.clone();
+                let selector = choice_id.clone();
+                list = list.child(
+                    div()
+                        .id(gpui::SharedString::from(choice_id))
+                        .debug_selector(move || selector.clone())
+                        .role(gpui::Role::MenuItem)
+                        .aria_label(label.clone())
+                        .aria_selected(selected)
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(7.))
+                        .text_size(px(14.))
+                        .text_color(rgb(palette.ink))
+                        .when(selected, |item| item.bg(rgb(palette.current)))
+                        .hover(move |style| style.bg(rgb(palette.hover)))
+                        .on_key_down(move |event, _, cx| {
+                            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                                keyboard();
+                                keyboard_open.update(cx, |open, cx| {
+                                    *open = false;
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_click(move |event, _, cx| {
+                            if !event.is_keyboard() {
+                                activate();
+                                open.update(cx, |open, cx| {
+                                    *open = false;
+                                    cx.notify();
+                                });
+                            }
+                            cx.stop_propagation();
+                        })
+                        .child(label),
+                );
+            }
+            gpui::deferred(list).with_priority(1)
+        });
+        div().relative().child(trigger).children(list)
+    }
+}
+
+#[derive(gpui::IntoElement)]
+pub(super) struct PrefMore {
+    id: &'static str,
+    label: &'static str,
+    content: Vec<gpui::AnyElement>,
+    palette: ShellPalette,
+}
+
+impl PrefMore {
+    pub(super) fn new(
+        id: &'static str,
+        content: Vec<gpui::AnyElement>,
+        palette: ShellPalette,
+    ) -> Self {
+        Self {
+            id,
+            label: "More",
+            content,
+            palette,
+        }
+    }
+
+    pub(super) fn labelled(mut self, label: &'static str) -> Self {
+        self.label = label;
+        self
+    }
+}
+
+impl gpui::RenderOnce for PrefMore {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            label,
+            content,
+            palette,
+        } = self;
+        let open = window.use_keyed_state(id, cx, |_, _| false);
+        let shown = *open.read(cx);
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(
+                disclosure(id.to_owned(), label.to_owned(), open)
+                    .self_start()
+                    .my(px(10.))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(8.))
+                    .text_size(px(14.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(if shown {
+                        "\u{2318} Less".to_owned()
+                    } else {
+                        format!("\u{2318} {label}")
+                    }),
+            )
+            .when(shown, |more| more.children(content))
+    }
 }
 
 pub(super) fn pref_value_badge(
@@ -1889,8 +2104,9 @@ impl Desktop {
                     palette.canvas
                 }))
             }));
-        let density =
-            segmented().children([("Comfortable", false), ("Compact", true)].into_iter().map(
+        let density = segmented()
+            .min_w(px(metrics.seg_min_width.max(236.)))
+            .children([("Comfortable", false), ("Compact", true)].into_iter().map(
                 |(label, compact)| {
                     seg_button(
                         format!("density-{label}"),
@@ -1900,17 +2116,27 @@ impl Desktop {
                     )
                 },
             ));
-        let sizes = segmented().children(
+        let sizes = PrefMenu::new(
+            "text-size",
+            "Text size",
+            format!("{:?}", display.text_size),
             [TextSize::Small, TextSize::Default, TextSize::Large]
                 .into_iter()
                 .map(|size| {
-                    seg_button(
+                    let sender = self.sender.clone();
+                    let activate: Rc<dyn Fn()> = Rc::new(move || {
+                        let _ = sender
+                            .try_send(Action::Presentation(PresentationChange::TextSize(size)));
+                    });
+                    (
                         format!("text-size-{size:?}"),
                         format!("{size:?}"),
                         display.text_size == size,
-                        Action::Presentation(PresentationChange::TextSize(size)),
+                        activate,
                     )
-                }),
+                })
+                .collect(),
+            palette,
         );
         let sides = segmented().children([Edge::Left, Edge::Right].into_iter().map(|edge| {
             let selected =
@@ -2214,11 +2440,7 @@ mod tests {
             (50, "working directory", "Workspaces"),
             (50, "reasoning", "Thinking"),
             (51, "enable attention", "Enable attention"),
-            (
-                51,
-                "native attention notifications",
-                "Native attention notifications",
-            ),
+            (51, "system alerts", "System alerts"),
             (51, "sound volume", "Sound volume"),
             (51, "alert sounds", "Voice & audio"),
             (52, "record shortcut", "Record shortcut"),

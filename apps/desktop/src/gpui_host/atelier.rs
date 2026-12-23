@@ -745,6 +745,9 @@ impl Desktop {
                     ),
             );
             let mut decision = self.decision_dock(palette, window, cx);
+            let margin = (evidence_width - 896.) / 2.;
+            let index = (margin >= 180.)
+                .then(|| self.timeline_index(&line, (margin - 24.).min(240.), palette));
             let scroll = &self.atelier_timeline_scroll;
             if self.reading.follows_tail() && scroll.max_offset().y + scroll.offset().y <= px(24.) {
                 scroll.scroll_to_bottom();
@@ -799,7 +802,8 @@ impl Desktop {
                                         ))
                                         .children(decision),
                                 ),
-                        ),
+                        )
+                        .children(index),
                 ))
                 .child(footer(composer, spool, live))
                 .into_any_element(),

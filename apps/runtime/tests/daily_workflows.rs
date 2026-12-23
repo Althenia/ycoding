@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use ycoding_core::{
-    harness::{Component, Edit, FileVersions, Harness, Op, Origin, Version, Versions, rules},
+    harness::{Draft, Ledger},
     job::StartInput,
     resources::{catalog::models_dev, config},
     session::pending,
@@ -263,7 +263,6 @@ const SWITCH_ON: &str = r#","harness":{"mode":"parallel"}"#;
 const SWITCH_OFF: &str = r#","harness":{"mode":"disabled"}"#;
 const SWITCH_TASK: &str = "Fix the flaky shell test";
 const SWITCH_ITEM: &str = "Run the focused test first.";
-const PRIOR_TASK_ITEM: &str = "Inspect the earlier migration fixture.";
 
 #[test]
 fn switching_harness_mode_off_and_on_across_sessions_keeps_the_stored_data() {
@@ -317,7 +316,7 @@ fn harness_directory(root: &Path) -> PathBuf {
 fn retained(root: &Path) -> String {
     let mut files = Vec::new();
     let directory = harness_directory(root);
-    let mut pending = vec![directory.join("current"), directory.join("versions")];
+    let mut pending = vec![directory.join("lessons.json")];
     while let Some(path) = pending.pop() {
         if path.is_dir() {
             pending.extend(
@@ -338,40 +337,15 @@ fn retained(root: &Path) -> String {
     files.join("\n")
 }
 
-async fn seed_version(root: &Path) {
-    let edits = vec![
-        Edit {
-            component: Component::SystemPrompt,
-            key: "migration".into(),
-            op: Op::Set(PRIOR_TASK_ITEM.into()),
-            origin: Origin::General,
-            rationale: "the previous task involved a migration".into(),
-        },
-        Edit {
-            component: Component::Guardrails,
-            key: "verify".into(),
-            op: Op::Set(SWITCH_ITEM.into()),
-            origin: Origin::General,
-            rationale: "the earlier replies skipped verification".into(),
-        },
-    ];
-    let genesis = rules::genesis();
-    let harness = rules::apply(&Harness::default(), &edits);
-    let store = FileVersions::new(harness_directory(root));
-    store
-        .publish(
-            Version {
-                id: rules::identify(Some(&genesis.id), &harness),
-                parent: Some(genesis.id.clone()),
-                harness,
-                edits,
-                created_at: 1,
-                task: None,
-            },
-            &genesis.id,
-        )
-        .await
-        .unwrap();
+fn seed_lesson(root: &Path) {
+    let ledger = Ledger::new(harness_directory(root));
+    let draft = Draft {
+        cue: SWITCH_TASK.into(),
+        lesson: SWITCH_ITEM.into(),
+        ..Draft::default()
+    };
+    ledger.record("ses_earlier", &draft).unwrap();
+    ledger.record("ses_later", &draft).unwrap();
 }
 
 async fn switch_flow(host: &production_owner::Host, root: PathBuf, phase: String) {
@@ -393,7 +367,7 @@ async fn switch_flow(host: &production_owner::Host, root: PathBuf, phase: String
                 .unwrap()
                 .success()
         );
-        seed_version(&root).await;
+        seed_lesson(&root);
     }
     let sessions = SWITCH_SESSIONS.map(|id| (id, None));
     let (store, core) = boot(host, &root, &provider.endpoint, config, &sessions, !first).await;
@@ -415,43 +389,18 @@ async fn switch_flow(host: &production_owner::Host, root: PathBuf, phase: String
         .filter(|body| body.contains(r#""tools""#))
         .collect::<Vec<_>>();
     assert!(!main_requests.is_empty(), "{phase}: no main request");
+    assert_eq!(helper_requests(&bodies), 0, "{phase}: extra provider calls");
     assert!(
-        main_requests
-            .iter()
-            .all(|body| !body.contains(PRIOR_TASK_ITEM)),
-        "{phase}: guidance specific to a previous task leaked into the prompt"
+        bodies.iter().all(|body| !body.contains(SWITCH_ITEM)),
+        "{phase}: a stored lesson reached the prompt before any matching event"
     );
     match phase.as_str() {
-        "on-first" | "on-again" => {
-            assert!(
-                helper_requests(&bodies) >= 2,
-                "{phase}: no helper requests, {emitted:?}"
-            );
-            assert!(
-                emitted
-                    .iter()
-                    .any(|name| name == "session.harness.evaluated.1"),
-                "{phase}: {emitted:?}"
-            );
-            assert!(
-                emitted
-                    .iter()
-                    .any(|name| name == "session.harness.proposed.1"),
-                "{phase}: {emitted:?}"
-            );
-            assert!(
-                main_requests.iter().all(|body| body.contains(SWITCH_ITEM)),
-                "{phase}: the stored version did not reach the prompt"
-            );
-        }
-        _ => {
-            assert_eq!(helper_requests(&bodies), 0, "{phase}: extra provider calls");
-            assert!(emitted.is_empty(), "{phase}: {emitted:?}");
-            assert!(
-                bodies.iter().all(|body| !body.contains(SWITCH_ITEM)),
-                "{phase}: harness guidance reached the prompt"
-            );
-        }
+        "on-first" | "on-again" => assert_eq!(
+            emitted,
+            ["session.harness.before.1", "session.harness.after.1"],
+            "{phase}"
+        ),
+        _ => assert!(emitted.is_empty(), "{phase}: {emitted:?}"),
     }
     assert_eq!(
         std::fs::read_to_string(&digest).unwrap(),

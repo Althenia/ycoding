@@ -27,6 +27,7 @@ pub(crate) enum Icon {
     ThumbDown,
     Copy,
     Undo,
+    Eraser,
     Trash,
     File,
     Edit,
@@ -121,6 +122,18 @@ pub(crate) fn icon(icon: Icon, dimension: f32, color: u32) -> impl IntoElement {
                     path.line_to(p(8., 13.));
                     path.move_to(p(3., 8.));
                     path.line_to(p(13., 8.));
+                }
+                Icon::Eraser => {
+                    path.move_to(p(6., 13.));
+                    path.line_to(p(2.5, 9.5));
+                    path.line_to(p(9.5, 2.5));
+                    path.line_to(p(13.5, 6.5));
+                    path.line_to(p(7., 13.));
+                    path.line_to(p(6., 13.));
+                    path.move_to(p(5.5, 6.5));
+                    path.line_to(p(9.5, 10.5));
+                    path.move_to(p(7., 13.));
+                    path.line_to(p(14., 13.));
                 }
                 Icon::Close => {
                     path.move_to(p(3.5, 3.5));

@@ -96,6 +96,7 @@ fn status_line_names_platform_target_and_pause_at_both_widths() {
         "Live control",
         "macOS control paused · Build Settings",
         "Resume when ready",
+        "You have control",
         "r Resume",
         "x Stop control",
         "Esc close",
@@ -511,4 +512,72 @@ fn live_control_takeover_displays_stepped_back_and_resumes_with_generation() {
         payload,
         &json!({"params": {"sessionID": "ses_live"}, "payload": {"generation": FIRST}})
     );
+}
+
+fn assert_stop_is_sendable(app: &mut App) {
+    assert!(can_stop(app));
+    leader(app, 'h');
+    let stop = due(app).expect("stop");
+    assert_eq!(call(&stop).0, "session.interaction.stop");
+    assert_eq!(call(&stop).2["payload"]["generation"], FIRST);
+}
+
+#[test]
+fn stop_stays_sendable_after_resume_and_after_a_status_read_fails() {
+    let mut app = session("ses_live");
+    read_with(&mut app, paused());
+    app.modal = Modal::Interaction;
+    app.press(Key::Char(INTERACTION_RESUME), NARROW);
+    let resume = due(&mut app).expect("resume");
+    assert!(can_stop(&app));
+    settle(&mut app, resume, attended("active"));
+    assert!(can_stop(&app));
+    invalidate(&mut app, Some("ses_live"));
+    let read = due(&mut app).expect("read");
+    apply(
+        &mut app,
+        Outcome {
+            serial: read.serial,
+            result: Err("unreadable".into()),
+        },
+    );
+    app.modal = Modal::None;
+    assert_stop_is_sendable(&mut app);
+}
+
+#[test]
+fn stop_stays_sendable_after_pause_stop_action_and_a_correction() {
+    for action in [
+        INTERACTION_PAUSE,
+        INTERACTION_STOP_ACTION,
+        INTERACTION_CORRECT,
+    ] {
+        let mut app = session("ses_live");
+        read_with(&mut app, attended("active"));
+        app.modal = Modal::Interaction;
+        app.press(Key::Char(action), NARROW);
+        if action == INTERACTION_CORRECT {
+            app.press(Key::Char('x'), NARROW);
+            app.press(Key::Enter, NARROW);
+        }
+        let sent = due(&mut app).expect("control");
+        assert!(can_stop(&app));
+        apply(
+            &mut app,
+            Outcome {
+                serial: sent.serial,
+                result: Err("unconfirmed".into()),
+            },
+        );
+        app.modal = Modal::None;
+        assert!(can_stop(&app));
+    }
+}
+
+#[test]
+fn stop_stays_offered_when_the_connection_returns() {
+    let mut app = session("ses_live");
+    read_with(&mut app, paused());
+    disconnected(&mut app);
+    assert_stop_is_sendable(&mut app);
 }

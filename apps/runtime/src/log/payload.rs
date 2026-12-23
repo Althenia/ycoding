@@ -1013,6 +1013,7 @@ pub(super) const RECALL_ABSTENTION: &[(&str, i32)] = &[
     ("explicit_unavailable", 3),
     ("out_of_budget", 4),
     ("offline", 5),
+    ("denied", 6),
 ];
 const RECALL_KIND: &[(&str, i32)] = &[("memory", 1), ("skill", 2)];
 const RECALL_STAGE: &[(&str, i32)] = &[

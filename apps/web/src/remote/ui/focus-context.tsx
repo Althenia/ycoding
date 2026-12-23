@@ -121,7 +121,12 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
     : parentView()?.model ?? state().selectedSessionInfo?.model ?? state().sessions.find(item => item.id === state().activeSessionID)?.model
   const contextWindow = () => activeView()?.contextWindow
   const display = createMemo(() => contextWindowDisplay(activeView(), model()))
-  const stale = () => !!contextWindow() && !!model() && !display()
+  const unlimited = () => {
+    const current = model()
+    const last = activeView()?.contextHistory?.findLast(point => !point.compaction)
+    return !!current && !!last?.unlimited && last.model === `${current.providerID}/${current.id}`
+  }
+  const stale = () => !!contextWindow() && !!model() && !display() && !unlimited()
   const diagnostics = () => display() ? contextWindow()?.stepDiagnostics : undefined
   const breakdown = () => display() ? contextWindow()?.breakdown : undefined
   const total = createMemo(() => contextBreakdownCategories.reduce((sum, [key]) => sum + (breakdown()?.[key] ?? 0), 0))
@@ -325,6 +330,7 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
   }
 
   const ringEmptyLabel = () => {
+    if (unlimited()) return "This model has no known context limit, so its window is unknown. Set limit.context to measure it."
     if (stale()) return "The model changed after the last measurement. The next response measures the new model."
     if (state().live?.status === "loading") return "Reading the latest context measurement"
     return "No context measurements yet."
@@ -342,7 +348,7 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
   }
 
   return <div class="focus-context">
-    <Show when={tasks().length > 0}>
+    <Show when={parentView()}>
       <section class="focus-row" aria-label="Context source">
         <div class="focus-context__scope">
           <label class="visually-hidden" for="focus-context-source">Context source</label>

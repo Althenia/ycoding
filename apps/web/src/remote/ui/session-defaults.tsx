@@ -34,16 +34,16 @@ export function SessionDefaultSwitches() {
   }
   return <div class="session-defaults">
     <div class="session-defaults__row">
-      <span><strong>Autonomy</strong><small id={autonomyID}>{autonomyWord()}</small></span>
+      <span><strong>Autonomy</strong><Show when={defaults() !== undefined}><small>Continue working between steps.</small></Show><small id={autonomyID} classList={{ "visually-hidden": defaults() !== undefined }}>{autonomyWord()}</small></span>
       <SwitchControl label="Autonomy" describedBy={autonomyID} checked={defaults() !== undefined && autonomyDefaultOn(shown())} disabled={locked()}
         onToggle={() => change.mutate(autonomyDefaultsChange(!autonomyDefaultOn(shown())))} />
     </div>
     <div class="session-defaults__row">
-      <span><strong>Sandbox</strong><small id={sandboxID}>{sandboxWord()}</small></span>
+      <span><strong>Sandbox</strong><Show when={defaults()?.execution !== undefined}><small>Isolate commands from the host.</small></Show><small id={sandboxID} classList={{ "visually-hidden": defaults()?.execution !== undefined }}>{sandboxWord()}</small></span>
       <SwitchControl label="Sandbox" describedBy={sandboxID} checked={defaults() !== undefined && shown().execution === "sandboxed"} disabled={locked() || !defaults()?.execution}
         onToggle={() => change.mutate({ execution: shown().execution === "sandboxed" ? "full_access" : "sandboxed" })} />
     </div>
     <Show when={state().message}>{(message) => <p class="session-defaults__alert" role="alert">{message()} <button type="button" class="button button--secondary button--small" disabled={!reachable()} onClick={refresh}>Refresh</button></p>}</Show>
-    <p class="companion__note">New Sessions on this machine start with these. Open Sessions keep their own modes.</p>
+    <p class="visually-hidden">New Sessions on this machine start with these. Open Sessions keep their own modes.</p>
   </div>
 }

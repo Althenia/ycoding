@@ -21,6 +21,8 @@ const MACHINES: [&str; 2] = ["All machines", "This machine"];
 const PAGES: usize = 50;
 const TAIL_PAGES: usize = 64;
 
+mod aside;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Agent,
@@ -334,6 +336,7 @@ pub(crate) async fn respond(client: &Client, view: Option<String>, request: Requ
 
 pub(crate) async fn perform(client: &Client, acts: Vec<Act>) -> Vec<(Act, Result<(), String>)> {
     let mut results = Vec::with_capacity(acts.len());
+    let mut stopped = Vec::new();
     for act in acts {
         let result = match act.call() {
             Ok((operation, scope, request)) => compio::time::timeout(
@@ -345,9 +348,33 @@ pub(crate) async fn perform(client: &Client, acts: Vec<Act>) -> Vec<(Act, Result
             .and_then(|result| result.map(drop).map_err(crate::actions::failure)),
             Err(error) => Err(error),
         };
+        let result = ended_with_owner(&act, result, &stopped);
+        if let Act::Stop(row) = &act
+            && row.kind == Kind::Agent
+            && result.is_ok()
+        {
+            stopped.push(row.id.clone());
+        }
         results.push((act, result));
     }
     results
+}
+
+fn ended_with_owner(
+    act: &Act,
+    result: Result<(), String>,
+    stopped: &[String],
+) -> Result<(), String> {
+    match (act, result) {
+        (Act::Stop(row), Err(error))
+            if row.kind == Kind::Shell
+                && stopped.contains(&row.owner)
+                && error == "Shell is unavailable in this family" =>
+        {
+            Ok(())
+        }
+        (_, result) => result,
+    }
 }
 
 async fn tail(client: &Client, row: &Row) -> Result<String, String> {
@@ -705,6 +732,7 @@ pub(crate) enum Outcome {
     Close,
     Open(String),
     Send(Request),
+    Projects,
 }
 
 enum Item {
@@ -1204,6 +1232,7 @@ impl Page {
                 self.view = View::Tasks;
                 self.selected = None;
             }
+            Key::Char('h') => return Outcome::Projects,
             Key::Char('o') => {
                 if let Some(session) = data
                     .sessions
@@ -1373,6 +1402,20 @@ fn put(
     }
 }
 
+impl Page {
+    pub(crate) fn filtered(&mut self, kind: usize) {
+        self.kind = kind.min(KINDS.len() - 1);
+    }
+
+    pub(crate) fn heading(&self) -> &'static str {
+        match (self.view, self.kind) {
+            (View::Tasks, 1) => "Subagents",
+            (View::Tasks, 2) => "Shells",
+            _ => "Running",
+        }
+    }
+}
+
 pub(crate) fn render(page: &Page, memory: &Memory, size: (usize, usize), now: u64) -> Frame {
     let (width, height) = size;
     let mut canvas = Canvas::new(size);
@@ -1392,7 +1435,7 @@ pub(crate) fn render(page: &Page, memory: &Memory, size: (usize, usize), now: u6
     let title = match (&page.detail, page.view) {
         (Some((Kind::Agent, _)), _) => "Agent detail",
         (Some((Kind::Shell, _)), _) => "Shell detail",
-        (None, View::Tasks) => "Running",
+        (None, View::Tasks) => page.heading(),
         (None, View::Projects) => "Projects · team and processes",
     };
     put(&mut canvas, 2, 0, right, title, TEXT, true);
@@ -1464,7 +1507,19 @@ pub(crate) fn render(page: &Page, memory: &Memory, size: (usize, usize), now: u6
     }
     match page.view {
         View::Tasks => {
-            tasks(&mut canvas, page, memory, data, (right, bottom), now);
+            let selected = page
+                .current(memory)
+                .and_then(|key| page.row(&key))
+                .filter(|_| width >= aside::FROM);
+            let list = if selected.is_some() {
+                right.saturating_sub(aside::WIDTH)
+            } else {
+                right
+            };
+            tasks(&mut canvas, page, memory, data, (list, bottom), now);
+            if let Some(row) = selected {
+                aside::draw(&mut canvas, data, row, (list + 2, right, bottom), now);
+            }
             let more = if data.more { " · n more" } else { "" };
             let hint = format!(
                 "↑↓ · enter detail · x stop · r restart · d remove · u undo · tab projects{more} · esc"
@@ -1594,7 +1649,18 @@ fn tasks(
                         2,
                         y,
                         right,
-                        &format!("◇ {} · lead session", data.title(root)),
+                        &format!(
+                            "◇ {} · lead session · {} agents · {} shells",
+                            data.title(root),
+                            data.rows
+                                .iter()
+                                .filter(|row| row.root == *root && row.kind == Kind::Agent)
+                                .count(),
+                            data.rows
+                                .iter()
+                                .filter(|row| row.root == *root && row.kind == Kind::Shell)
+                                .count()
+                        ),
                         TEXT,
                         true,
                     );
@@ -1642,14 +1708,14 @@ fn tasks(
                     }
                     put(canvas, 2, y, right, rail, QUIET, false);
                     let mut meta = format!(
-                        "{} · This machine · {}",
+                        "{} / This machine / {}",
                         data.project(&row.project),
                         data.branch(&row.directory)
                     );
                     if row.kind == Kind::Agent {
-                        meta.push_str(&format!(" · {}", safe(&row.model)));
+                        meta.push_str(&format!(" / {}", safe(&row.model)));
                     } else {
-                        meta.push_str(&format!(" · owner {}", data.title(&row.owner)));
+                        meta.push_str(&format!(" / owner {}", data.title(&row.owner)));
                     }
                     put(canvas, indent + 2, y, right, &meta, QUIET, false);
                 }
@@ -1832,6 +1898,11 @@ fn projects(
                 false,
             ));
         }
+        card.push((
+            "enter Team   x Stop tasks   o Open   h Project Home".to_owned(),
+            INFO,
+            false,
+        ));
         cards.push(card);
     }
     let chosen = page.card.min(cards.len().saturating_sub(1));
@@ -1964,6 +2035,33 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_wide_terminal_shows_the_selected_task_beside_the_list() {
+        let (page, memory) = loaded(View::Tasks);
+        let wide = text(&page, &memory, (160, 40));
+        assert!(wide.contains("Owner") && wide.contains("Process"), "{wide}");
+        assert!(!text(&page, &memory, (100, 40)).contains("Process"));
+    }
+
+    #[test]
+    fn a_shell_that_ended_with_its_stopped_agent_counts_as_stopped() {
+        let (page, _) = loaded(View::Tasks);
+        let data = page.data.as_ref().expect("loaded rows");
+        let shell = data
+            .rows
+            .iter()
+            .find(|row| row.kind == Kind::Shell)
+            .expect("a shell row")
+            .clone();
+        let owner = [shell.owner.clone()];
+        let gone = || Err("Shell is unavailable in this family".to_owned());
+        let stop = Act::Stop(shell.clone());
+        assert!(ended_with_owner(&stop, gone(), &owner).is_ok());
+        assert!(ended_with_owner(&stop, gone(), &[]).is_err());
+        assert!(ended_with_owner(&stop, Err("may not have completed".into()), &owner).is_err());
+        assert!(ended_with_owner(&Act::Restart(shell), gone(), &owner).is_err());
     }
 
     #[test]

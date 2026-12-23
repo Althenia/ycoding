@@ -926,30 +926,6 @@ async fn coordination_attach_and_detach_preserve_member_contracts() {
             .has_pending_compaction(&before.id)
             .unwrap()
     );
-    let history = events(&id);
-    let busy = rejection(
-        "coordination.detach",
-        detach_request(&id, root),
-        "CoordinationRuntime.RefusedError",
-    )
-    .await;
-    assert_eq!(
-        busy.message,
-        text(&format!(
-            "Session {root} has active work or pending requests; wait for it to settle or interrupt it before removing it from the Project"
-        ))
-    );
-    assert_eq!(events(&id), history);
-    world()
-        .store
-        .submit(|tx| {
-            tx.delete::<session::PendingTable>(&tuple_key(&[KeyPart::String(
-                &"msg_coord_attach_pending".into(),
-            )]))
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
     assert_eq!(
         call("coordination.detach", detach_request(&id, root)).await,
         object([(
@@ -960,6 +936,13 @@ async fn coordination_attach_and_detach_preserve_member_contracts() {
     assert_eq!(
         world().core.sessions.get(&before.id).unwrap().unwrap(),
         before
+    );
+    assert!(
+        world()
+            .core
+            .sessions
+            .has_pending_compaction(&before.id)
+            .unwrap()
     );
     let missing = rejection(
         "coordination.detach",

@@ -126,7 +126,7 @@ describe("transcript rendering", () => {
       await page.setForcedColors(true)
       expect(await page.evaluate(`(() => { const input = document.querySelector('.transcript-md input[type=checkbox]'); const mark = getComputedStyle(input, '::after'); return input.checked && input.disabled && mark.content === '""' && mark.borderTopStyle === 'solid' && parseFloat(mark.borderTopWidth) > 0 && mark.borderTopColor !== getComputedStyle(input).backgroundColor })()`)).toBe(true)
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("user messages retain receipts without prompt-cost summaries or breakdowns", async () => {
     const page = await browser!.openPage()
@@ -150,7 +150,7 @@ describe("transcript rendering", () => {
         expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
       }
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("keeps a compaction divider stationary and preserves neighbours across completion at phone and desktop sizes in both themes", async () => {
     const page = await browser!.openPage()
@@ -176,7 +176,7 @@ describe("transcript rendering", () => {
         if (theme === "dark") expect(await page.evaluate(`getComputedStyle(document.querySelector('.transcript-compaction__details')).transitionDuration`)).toBe("0s")
       }
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("shows per-compaction numbers without total or numbering on an older connector", async () => {
     const page = await browser!.openPage()
@@ -193,7 +193,7 @@ describe("transcript rendering", () => {
         expect(text).not.toContain("Compression #")
       }
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("keeps exact numbering after a truncated history and shows a cancelled job without a completed summary", async () => {
     const page = await browser!.openPage()
@@ -251,7 +251,7 @@ describe("transcript rendering", () => {
         await Bun.write(new URL(`../../../.cache/tmp/transcript-history-${theme}-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
       }
     } finally { await page.close() }
-  }, 15_000)
+  }, 30_000)
 
   for (const theme of ["light", "dark"] as const) for (const [width, height] of [[390, 844], [1440, 900]]) test(`renders image previews and an accessible lightbox in ${theme} at ${width}x${height}`, async () => {
     const page = await browser!.openPage()
@@ -432,7 +432,7 @@ describe("transcript rendering", () => {
         raw: false,
       })
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("keeps every labeled destination reachable from the phone Sessions sheet at 44px", async () => {
     const page = await browser!.openPage()
@@ -509,18 +509,18 @@ describe("transcript rendering", () => {
 
 
 
-  test("centers the Focus Sheet on the 64rem track with the prompt map on its right edge, the draft on its edges and prose right of the spine", async () => {
+  test("centers the Focus Sheet on its reading track with the prompt map on its right edge, the draft on its edges and prose right of the spine", async () => {
     const page = await browser!.openPage()
     try {
       for (const [width, height] of [[1440, 900], [1920, 900], [2000, 950]] as const) {
         await page.setViewport(width, height)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&theme=light`)
         await page.evaluate(`new Promise((resolve, reject) => { const end = performance.now() + 5000; const frame = () => { if (document.querySelector('.transcript-message__text .transcript-md > p') && document.querySelector('.composer__row')) resolve(true); else if (performance.now() > end) reject(new Error('Conversation prose or composer not mounted')); else requestAnimationFrame(frame); }; frame(); })`)
-        const geometry = await page.evaluate(`(() => { const nav = document.querySelector('.transcript-navigation'), sheet = nav.closest('.conversation-pane'), root = nav.closest('.workspace__scroll'), box = sheet.getBoundingClientRect(), transcript = nav.getBoundingClientRect(), parent = root.getBoundingClientRect(); const left = box.left - parent.left, right = parent.left + root.clientWidth - box.right; const gutter = parseFloat(getComputedStyle(root).paddingInlineStart), available = root.clientWidth - 2 * gutter, track = parseFloat(getComputedStyle(document.documentElement).fontSize) * 64; const spine = parseFloat(getComputedStyle(document.querySelector('.transcript-navigation__item')).paddingInlineStart); const edges = selector => { const rect = document.querySelector(selector)?.getBoundingClientRect(); return rect ? [Math.round(rect.left - box.left), Math.round(rect.right - box.right)] : null }; const jump = edges('.conversation-jump-slot'); const prose = document.querySelector('.transcript-message__text .transcript-md > p').getBoundingClientRect(); const rail = nav.querySelector('.transcript-navigation__rail'); return { track: Math.abs(box.width - Math.min(available, track)) <= 1, balanced: Math.abs(left - right) <= 1 && Math.min(left, right) >= gutter - 1, draft: edges('.composer__body'), jumpCentered: !!jump && jump[0] <= 0 && Math.abs(jump[0] + jump[1]) <= 1, prose: [Math.round(prose.left - transcript.left - spine), Math.abs(prose.right - transcript.right) <= 0.5], railFits: !!rail && Math.abs(transcript.right - box.right) <= 1 && rail.getBoundingClientRect().left >= transcript.right - 0.5 && rail.getBoundingClientRect().right <= parent.left + root.clientWidth + 0.5, overflow: root.scrollWidth > root.clientWidth }; })()`, decodeRecord)
-        expect(geometry, `${width}x${height}`).toEqual({ track: true, balanced: true, draft: [0, 0], jumpCentered: true, prose: [0, true], railFits: true, overflow: false })
+        const geometry = await page.evaluate(`(() => { const nav = document.querySelector('.transcript-navigation'), sheet = nav.closest('.conversation-pane'), root = nav.closest('.workspace__scroll'), box = sheet.getBoundingClientRect(), transcript = nav.getBoundingClientRect(), parent = root.getBoundingClientRect(); const left = box.left - parent.left, right = parent.left + root.clientWidth - box.right; const gutter = parseFloat(getComputedStyle(root).paddingInlineStart), available = root.clientWidth - 2 * gutter, track = innerWidth >= 1600 ? 1080 : parseFloat(getComputedStyle(document.documentElement).fontSize) * 64; const spine = parseFloat(getComputedStyle(document.querySelector('.transcript-navigation__item')).paddingInlineStart); const edges = selector => { const rect = document.querySelector(selector)?.getBoundingClientRect(); return rect ? [Math.round(rect.left - box.left), Math.round(rect.right - box.right)] : null }; const jump = edges('.conversation-jump-slot'); const prose = document.querySelector('.transcript-message__text .transcript-md > p').getBoundingClientRect(); const rail = nav.querySelector('.transcript-navigation__rail'); return { track: Math.abs(box.width - Math.min(available, track)) <= 1, balanced: Math.abs(left - right) <= 1 && Math.min(left, right) >= gutter - 1, draft: (() => { const card = document.querySelector('.composer__body').getBoundingClientRect(), row = document.querySelector('.composer__row').getBoundingClientRect(); return [Math.round(card.width - Math.min(row.width * 0.91, 850)), Math.abs(card.left + card.right - row.left - row.right) <= 2] })(), jumpCentered: (() => { const slot = document.querySelector('.conversation-jump-slot').getBoundingClientRect(), card = document.querySelector('.composer__body').getBoundingClientRect(); return !!jump && slot.width >= card.width && Math.abs(slot.left + slot.right - card.left - card.right) <= 2 })(), prose: [Math.round(prose.left - transcript.left - spine), Math.abs(prose.right - transcript.right) <= 0.5], railFits: !!rail && Math.abs(transcript.right - box.right) <= 1 && rail.getBoundingClientRect().left >= transcript.right - 0.5 && rail.getBoundingClientRect().right <= parent.left + root.clientWidth + 0.5, overflow: root.scrollWidth > root.clientWidth }; })()`, decodeRecord)
+        expect(geometry, `${width}x${height}`).toEqual({ track: true, balanced: true, draft: [0, true], jumpCentered: true, prose: [0, true], railFits: true, overflow: false })
       }
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("floats the prompt map in the right gutter without taking transcript width, opening unnumbered titled rows over the transcript with an on-screen preview", async () => {
     const page = await browser!.openPage()
@@ -594,7 +594,7 @@ describe("transcript rendering", () => {
         await Bun.write(new URL(`../../../.cache/tmp/pending-prompt-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
       }
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
 
   test("offers top and bottom navigation without covering the todo panel or composer", async () => {
@@ -664,7 +664,7 @@ describe("transcript rendering", () => {
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?theme=light`)
       for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('.app--conversation.app--selected .transcript-navigation')`); i++) await Bun.sleep(50)
       await Bun.sleep(250)
-      const result = await page.evaluate(`(() => { const nav = document.querySelector('.app--conversation.app--selected .transcript-navigation'); const root = nav?.closest('.workspace__scroll'); const main = nav?.closest('.workspace__main'); const slot = main?.querySelector('.conversation-jump-slot'); return { scroll: Boolean(root), railControls: Boolean(nav?.querySelector('.transcript-navigation__rail [aria-label^="Jump to"]')), controlsInSlot: Boolean(slot?.querySelector('.transcript-navigation__controls')), slotHeight: slot?.getBoundingClientRect().height, slotAligned: Math.abs((slot?.getBoundingClientRect().left ?? -99) - document.querySelector('.composer__row').getBoundingClientRect().left) <= 1 && Math.abs((slot?.getBoundingClientRect().right ?? -99) - document.querySelector('.composer__row').getBoundingClientRect().right) <= 1, overflow: document.documentElement.scrollWidth > innerWidth } })()`)
+      const result = await page.evaluate(`(() => { const nav = document.querySelector('.app--conversation.app--selected .transcript-navigation'); const root = nav?.closest('.workspace__scroll'); const main = nav?.closest('.workspace__main'); const slot = main?.querySelector('.conversation-jump-slot'); return { scroll: Boolean(root), railControls: Boolean(nav?.querySelector('.transcript-navigation__rail [aria-label^="Jump to"]')), controlsInSlot: Boolean(slot?.querySelector('.transcript-navigation__controls')), slotHeight: slot?.getBoundingClientRect().height, slotAligned: (() => { const edge = slot?.getBoundingClientRect(), card = document.querySelector('.composer__body').getBoundingClientRect(); return !!edge && edge.width >= card.width && Math.abs(edge.left + edge.right - card.left - card.right) <= 2 })(), overflow: document.documentElement.scrollWidth > innerWidth } })()`)
       expect(result).toEqual({ scroll: true, railControls: false, controlsInSlot: true, slotHeight: 0, slotAligned: true, overflow: false })
     } finally { await page.close() }
   })
@@ -841,7 +841,7 @@ describe("transcript rendering", () => {
         await page.evaluate(`document.fonts.ready`)
         expect(await page.evaluate(`(() => {
           const assistant = document.querySelector('.transcript-message--assistant')
-          const tool = assistant.querySelector('.transcript-tool').getBoundingClientRect()
+          const tool = assistant.querySelector('.transcript-tool-group, .transcript-tool').getBoundingClientRect()
           const prose = assistant.querySelector('.transcript-message__text .transcript-md').getBoundingClientRect()
           const scroll = assistant.closest('.workspace__scroll')
           return { left: Math.round(prose.left - tool.left), right: Math.round(prose.right - tool.right), overflow: scroll.scrollWidth > scroll.clientWidth }

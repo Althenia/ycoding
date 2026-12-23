@@ -1,3 +1,5 @@
+pub(crate) mod pages;
+
 use crate::style::Color;
 use crate::wires;
 use crate::{
@@ -105,7 +107,7 @@ fn saved(app: &App, board: &Board) -> Vec<sheet::Saved> {
         .into_iter()
         .map(sheet::Saved::Scenario)
         .collect::<Vec<_>>();
-    if items.is_empty() {
+    if items.is_empty() && app.sheets.classic {
         return items;
     }
     let files = board
@@ -1820,6 +1822,9 @@ pub(crate) fn region(
         return (Vec::new(), Vec::new());
     }
     let board = model(app);
+    if !app.sheets.classic {
+        return pages::region(app, &board, width, height);
+    }
     let focus = focus(app, &board);
     let mut canvas = Canvas::filled((width, height), BACKGROUND);
     let mut spots = Vec::new();
@@ -2160,6 +2165,7 @@ mod tests {
                 }]
             }),
         ];
+        app.sheets.classic = true;
         app.sheets.view = View::Board;
         app.sheets.focus = Some(Key::Child("u1".into(), "ses_worker_42".into()));
         app.sheets.pinned = true;

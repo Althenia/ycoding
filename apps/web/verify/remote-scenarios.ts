@@ -516,7 +516,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
       account: "signedout",
       devices: [],
       sessions: [],
-      expectedText: ["Sign in to YCoding", "Continue with Google"],
+      expectedText: ["Sign in to YCoding", "Continue in browser"],
     }
   if (name === "devices-enrollment") return {
     ...common,

@@ -88,6 +88,32 @@ fn git_capped_batch_retains_complete_prefix_and_synthesizes_empty_trailing_patch
     assert!(diff[2].patch.as_str().unwrap().contains("+extra"));
 }
 
+#[test]
+fn git_untracked_files_are_read_in_one_pass_up_to_the_file_and_size_limits() {
+    let fixture = Fixture::new();
+    fixture.repository();
+    for index in 0..1001 {
+        fixture.write(&format!("build/{index:04}.o"), "x\n");
+    }
+    fixture.write("huge.txt", "y\n".repeat(2 * 1024 * 1024));
+    let git = Service::new(16 * 1024 * 1024);
+    let diff = vcs::diff(&git, &fixture.0, false, None);
+    assert_eq!(diff.len(), 1002);
+    for file in &diff[..1000] {
+        assert_eq!(file.additions.get(), 1);
+        assert!(file.patch.as_str().unwrap().contains("+x"));
+    }
+    for (file, name) in diff[1000..].iter().zip(["build/1000.o", "huge.txt"]) {
+        assert_eq!(file.file.as_str(), Some(name));
+        assert_eq!(file.additions.get(), 0);
+        assert!(!file.patch.as_str().unwrap().contains("@@"));
+    }
+    let status = vcs::status(&git, &fixture.0);
+    assert_eq!(status.len(), 1002);
+    assert!(status[..1000].iter().all(|file| file.additions == 1));
+    assert!(status[1000..].iter().all(|file| file.additions == 0));
+}
+
 fn hg(fixture: &Fixture, args: &[&str]) -> String {
     let output = Command::new("hg")
         .args(args)

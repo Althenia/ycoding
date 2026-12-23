@@ -19,6 +19,7 @@ fn fixture() -> App {
     app.online = true;
     app.fresh = true;
     app.system_light = true;
+    app.sheets.classic = true;
     app.transcript.info =
         json!({"id":"ses_sheet","title":"Atelier","location":{"directory":"/sample/atelier"}});
     app.transcript.messages = vec![
@@ -1465,19 +1466,19 @@ fn atelier_scenes_render_and_capture() {
         ("live", &["Working", "to interrupt", "└ Running"]),
         ("timeline", &["TIMELINE", "├──╮", "├──╯", "✕", "needs you"]),
         ("gates", &["APPROVAL GATE", "▸"]),
-        ("settings", &["YCoding   Settings"]),
-        ("system", &["YCoding   System"]),
-        ("mcp", &["YCoding   MCP"]),
-        ("team", &["YCoding   Team"]),
-        ("skills", &["YCoding   Skills"]),
-        ("memory", &["YCoding   Memory"]),
-        ("projects", &["YCoding   Projects"]),
-        ("workspaces", &["YCoding   Workspaces"]),
-        ("usage", &["YCoding   Usage"]),
+        ("settings", &["YCoding / Settings"]),
+        ("system", &["YCoding / System"]),
+        ("mcp", &["YCoding / MCP"]),
+        ("team", &["YCoding / Team"]),
+        ("skills", &["YCoding / Skills"]),
+        ("memory", &["YCoding / Memory"]),
+        ("projects", &["YCoding / Projects"]),
+        ("workspaces", &["YCoding / Workspaces"]),
+        ("usage", &["YCoding / Usage"]),
         ("models", &["Model"]),
         ("sessions", &["Session"]),
-        ("dots", &["YCoding   Dots"]),
-        ("providers", &["YCoding   Providers"]),
+        ("dots", &["YCoding / Dots"]),
+        ("providers", &["YCoding / Providers"]),
     ];
     let (mut pages, mut problems) = (Vec::new(), Vec::new());
     for size in [(200, 52), (160, 48)] {
@@ -1503,9 +1504,10 @@ fn atelier_scenes_render_and_capture() {
                 check(rows[0].trim().is_empty(), "blank chrome above the wordmark");
                 check(
                     rows[bar].contains("SANDBOXED")
-                        && rows[bar].starts_with(" YCoding   ")
-                        && rows[bar + 1].chars().all(|cell| matches!(cell, ' ' | '▔')),
-                    "one top bar row over the desk row that rules the active tab",
+                        && rows[bar].starts_with(" YCoding ")
+                        && (rows[bar + 1].contains("Projects")
+                            || rows[bar + 1].chars().all(|cell| matches!(cell, ' ' | '▔'))),
+                    "one top bar row over the page links or the desk row that rules the active tab",
                 );
                 check(
                     rows[size.1 - crate::atelier::bar_rows(size.1)]
@@ -2442,7 +2444,7 @@ fn search_panels_distinguish_heading_and_field_from_the_sheet() {
 }
 
 #[test]
-fn management_pages_name_the_page_in_the_top_bar_without_view_tabs() {
+fn management_pages_name_the_page_in_the_top_bar_over_the_page_links() {
     for size in [(200, 52), (160, 48), (110, 50), (80, 24)] {
         for (command, page) in [
             (Command::Settings, "Settings"),
@@ -2455,18 +2457,16 @@ fn management_pages_name_the_page_in_the_top_bar_without_view_tabs() {
             let _ = app.run(command);
             let rows = crate::testing::grid(&view::frame(&app, size)).rows();
             assert!(
-                rows[crate::atelier::bar_rows(size.1) - 2].starts_with(" YCoding   ")
+                rows[crate::atelier::bar_rows(size.1) - 2].starts_with(" YCoding / ")
                     && rows[crate::atelier::bar_rows(size.1) - 2].contains(page),
                 "{page} {size:?}: {}",
                 rows[crate::atelier::bar_rows(size.1) - 2]
             );
-            for tab in ["BOARD", "FOCUS", "TIMELINE"] {
-                assert!(
-                    !rows[crate::atelier::bar_rows(size.1) - 2].contains(tab),
-                    "{page} {size:?}: no {tab} tab: {}",
-                    rows[crate::atelier::bar_rows(size.1) - 2]
-                );
-            }
+            let links = &rows[crate::atelier::bar_rows(size.1) - 1];
+            assert!(
+                links.contains("Projects") && links.contains("Commands") && !links.contains('▔'),
+                "{page} {size:?}: the page links sit under the bar with no tab ruled: {links}"
+            );
         }
         let mut app = fixture();
         let _ = app.run(Command::Settings);
@@ -2488,12 +2488,12 @@ fn full_frame_pages_draw_their_body_between_the_desk_row_and_the_status_footer()
             let rows = crate::testing::grid(&view::frame(&scene(kind, false), size)).rows();
             let joined = rows.join("\n");
             assert!(
-                rows[crate::atelier::bar_rows(size.1) - 2].starts_with(" YCoding   "),
+                rows[crate::atelier::bar_rows(size.1) - 2].starts_with(" YCoding / "),
                 "{kind} {size:?}:\n{joined}"
             );
             assert!(
-                rows[crate::atelier::bar_rows(size.1) - 1].trim().is_empty(),
-                "the desk row stays clear under the bar: {kind} {size:?}:\n{joined}"
+                rows[crate::atelier::bar_rows(size.1) - 1].contains("Projects"),
+                "the page links take the desk row under the bar: {kind} {size:?}:\n{joined}"
             );
             assert!(
                 rows[size.1 - crate::atelier::bar_rows(size.1)]
@@ -2917,6 +2917,44 @@ mod pointer {
                 "{footer}"
             );
             assert!(find(&app, size, |intent| *intent == Intent::Run(Command::Models)).is_some());
+        }
+    }
+
+    #[test]
+    fn the_status_footer_names_the_model_the_next_message_uses() {
+        let size = (200, 52);
+        let mut app = studio();
+        app.sheets.view = View::Focus;
+        app.preferred_models.clear();
+        app.preferred_agents.clear();
+        app.agents = vec![
+            json!({"id":"build","name":"Build","mode":"primary","model":{"providerID":"test","id":"agent-model"}}),
+            json!({"id":"plain","name":"Plain","mode":"primary"}),
+        ];
+        app.models = ["own-model", "agent-model", "default-model"]
+            .into_iter()
+            .map(|id| json!({"providerID":"test","id":id,"name":id,"enabled":true}))
+            .collect();
+        app.catalog.default = Some(json!({"providerID":"test","id":"default-model"}));
+        for (agent, own, expected) in [
+            ("build", None, "agent-model"),
+            ("plain", None, "default-model"),
+            ("build", Some("own-model"), "own-model"),
+            ("plain", None, "default-model"),
+        ] {
+            app.transcript.info["agent"] = json!(agent);
+            app.transcript.info["model"] = own.map_or(
+                serde_json::Value::Null,
+                |id| json!({"providerID":"test","id":id}),
+            );
+            let line = view::session_frame(&app, size, "local", None, 0).lines
+                [size.1 - crate::atelier::bar_rows(size.1) + 1]
+                .clone();
+            assert!(
+                line.text.contains(expected),
+                "{agent} {own:?}: {}",
+                line.text
+            );
         }
     }
 
@@ -5028,6 +5066,7 @@ fn board_renders_running_subagents_after_compaction_when_launch_tools_were_trimm
     app.online = true;
     app.fresh = true;
     app.id = Some("ses_compacted".into());
+    app.sheets.classic = true;
     app.sheets.view = View::Board;
     app.sheets.chosen = true;
     app.transcript.info = json!({"id": "ses_compacted", "title": "Post-compaction board"});
@@ -5938,6 +5977,29 @@ fn board_of_a_child_session_names_the_parent_and_up_returns_to_it() {
     assert!(matches!(app.edit(Key::Up, size), Action::None));
 }
 
+#[test]
+fn up_from_the_first_card_of_a_child_session_returns_to_its_parent_on_the_three_column_board() {
+    let size = (140, 42);
+    let mut app = fixture();
+    app.sheets.classic = false;
+    app.sheets.view = View::Board;
+    app.sheets.unit = None;
+    let cards = crate::sheet_view::model(&app).units.len();
+    assert!(cards > 0);
+    for _ in 0..=cards {
+        assert!(matches!(app.edit(Key::Up, size), Action::None));
+    }
+    app.sheets.unit = None;
+    app.transcript.info["parentID"] = json!("ses_root");
+    for _ in 1..cards {
+        assert!(matches!(app.edit(Key::Up, size), Action::None));
+    }
+    assert!(matches!(
+        app.edit(Key::Up, size),
+        Action::Switch(id) if id == "ses_root"
+    ));
+}
+
 fn spot_for(app: &App, size: (usize, usize), command: Command) -> crate::atelier::Intent {
     view::hotspots(app, size)
         .into_iter()
@@ -5966,17 +6028,48 @@ fn a_running_turn_with_an_empty_draft_offers_stop_and_a_draft_offers_steer() {
 }
 
 #[test]
-fn the_composer_card_opens_model_sessions_and_voice_by_mouse() {
+fn the_composer_card_opens_model_sessions_and_the_meeting_and_voice_menus_by_mouse() {
+    use crate::tool_page::Kind;
     for size in [(80, 24), (200, 58)] {
         let mut app = fixture();
+        app.capabilities = crate::meeting::Capabilities::from_value(serde_json::json!({
+            "enabled": true,
+            "configured": true,
+            "voice_enabled": true,
+            "voice_configured": true
+        }));
         let shown = screen(&app, size);
         assert!(
-            shown.contains("model  sessions  voice"),
+            shown.contains("model  sessions  meeting  voice"),
             "{size:?}:\n{shown}"
         );
-        let voice = spot_for(&app, size, Command::Voice);
-        app.perform_intent(voice, size);
-        assert!(matches!(app.modal, Modal::Voice), "{size:?}");
+        for (kind, rows) in [
+            (
+                Kind::VoiceMenu,
+                [
+                    "Start voice conversation",
+                    "Start a meeting",
+                    "Voice & audio",
+                ],
+            ),
+            (
+                Kind::MeetingMenu,
+                ["Start a meeting", "Live Control", "Voice & audio"],
+            ),
+        ] {
+            let control = spot_for(&app, size, Command::Tool(kind));
+            app.perform_intent(control, size);
+            let menu = screen(&app, size);
+            let mut rest = menu.as_str();
+            for row in rows {
+                let at = rest
+                    .find(row)
+                    .unwrap_or_else(|| panic!("{size:?} {row}:\n{menu}"));
+                rest = &rest[at + row.len()..];
+            }
+            app.edit(Key::Escape, size);
+            assert!(matches!(app.modal, Modal::None), "{size:?}");
+        }
     }
 }
 
@@ -6186,11 +6279,185 @@ fn pending_decisions_head_the_open_sessions_requests_with_its_title() {
     let rows: Vec<&str> = shown.lines().collect();
     let heading = rows
         .iter()
-        .position(|row| row.contains("Pending decisions"))
+        .position(|row| row.contains("Notifications inbox"))
         .unwrap();
     assert!(
         rows[heading..].iter().any(|row| row.contains("Atelier")),
         "{shown}"
     );
     assert!(!shown.contains("ses_sheet"), "{shown}");
+}
+
+#[test]
+fn the_board_shows_three_columns_and_keeps_the_unit_cards_behind_more() {
+    let mut app = fixture();
+    app.sheets.classic = false;
+    app.sheets.view = View::Board;
+    let shown = |app: &App, size| {
+        crate::testing::grid(&view::frame(app, size))
+            .rows()
+            .join("\n")
+    };
+    let wide = shown(&app, (160, 48));
+    for needle in [
+        "CONVERSATION",
+        "WORKING RESULT",
+        "SAVED",
+        "Fix the overflow bug",
+        "More ›",
+    ] {
+        assert!(wide.contains(needle), "{needle}: {wide}");
+    }
+    let narrow = shown(&app, (80, 40));
+    assert!(
+        narrow.contains("Working result") && !narrow.contains("WORKING RESULT"),
+        "{narrow}"
+    );
+    app.sheets.view = View::Timeline;
+    let timeline = shown(&app, (160, 48));
+    assert!(
+        timeline.contains("Timeline") && timeline.contains("Open in Focus"),
+        "{timeline}"
+    );
+    app.sheets.classic = true;
+    assert!(!shown(&app, (160, 48)).contains("Open in Focus"));
+}
+
+#[test]
+fn the_board_saved_column_keeps_its_text_above_the_files_link() {
+    let mut app = fixture();
+    app.sheets.classic = false;
+    app.sheets.view = View::Board;
+    app.sheets.column = 2;
+    let rows_between = |app: &App, size, first: &str| {
+        let shown = screen(app, size);
+        let row = |needle: &str| {
+            shown
+                .lines()
+                .position(|line| line.rsplit('│').next().unwrap_or(line).contains(needle))
+                .unwrap_or_else(|| panic!("{needle} at {size:?}\n{shown}"))
+        };
+        row("Files and artifacts ›") - row(first)
+    };
+    for size in [(80, 24), (140, 42)] {
+        assert_eq!(rows_between(&app, size, "Nothing saved yet"), 2);
+    }
+    app.changes =
+        vec![json!({"placementMessageID":"a3","path":"src/parse.rs","additions":2,"deletions":1})];
+    for size in [(80, 24), (140, 42)] {
+        assert_eq!(rows_between(&app, size, "src/parse.rs"), 2);
+        assert!(!screen(&app, size).contains("Nothing saved yet"));
+    }
+    app.sheets.classic = true;
+    assert!(!screen(&app, (160, 48)).contains("05 SAVED"));
+    app.sheets.classic = false;
+    crate::answer::listed(
+        &mut app,
+        "ses_sheet",
+        Ok(json!({"blocks":[{
+            "messageID":"a3","part":2,"blockID":"rollout",
+            "entries":[{"id":"sc_1","label":"Canary","revision":1,"content":"{\"values\":{}}"}]
+        }]})),
+    );
+    for size in [(80, 24), (140, 42)] {
+        assert_eq!(rows_between(&app, size, "Canary · revision 1"), 2);
+        assert!(!screen(&app, size).contains("Nothing saved yet"));
+    }
+}
+
+#[test]
+fn the_board_saved_column_counts_what_does_not_fit_and_keeps_the_files_link() {
+    let mut app = fixture();
+    app.sheets.classic = false;
+    app.sheets.view = View::Board;
+    app.sheets.column = 2;
+    let changed = |count: usize| {
+        (0..count)
+            .map(|index| {
+                json!({"placementMessageID":"a3","path":format!("src/f{index:02}.rs"),
+                    "additions":1,"deletions":0})
+            })
+            .collect::<Vec<_>>()
+    };
+    for (count, size) in [
+        (40, (80, 24)),
+        (40, (140, 42)),
+        (2, (80, 24)),
+        (2, (140, 42)),
+    ] {
+        app.changes = changed(count);
+        let shown = screen(&app, size);
+        let column = shown
+            .lines()
+            .map(|line| line.rsplit('│').next().unwrap_or(line).trim())
+            .collect::<Vec<_>>();
+        let listed = column.iter().filter(|line| line.contains("src/f")).count();
+        let more = column
+            .iter()
+            .find_map(|line| line.strip_suffix(" more")?.parse::<usize>().ok());
+        assert!(
+            column
+                .iter()
+                .any(|line| line.contains("Files and artifacts ›")),
+            "{size:?}\n{shown}"
+        );
+        if count == 2 {
+            assert_eq!((listed, more), (2, None), "{size:?}\n{shown}");
+        } else {
+            assert!(listed > 0 && listed < count, "{size:?}\n{shown}");
+            assert_eq!(more, Some(count - listed), "{size:?}\n{shown}");
+            let width = size.0 - crate::rail::inset(&app, size.0);
+            let height = view::board_rows(&app, size).len();
+            let (lines, spots) = crate::sheet_view::region(&app, width, height, 0);
+            let label = format!("{} more", count - listed);
+            let (row, column) = lines
+                .iter()
+                .enumerate()
+                .find_map(|(row, line)| {
+                    let at = line.text.find(&label)?;
+                    Some((row, line.text[..at].chars().count()))
+                })
+                .unwrap();
+            let spot = spots
+                .iter()
+                .find(|spot| spot.row == row && spot.cols.contains(&column))
+                .unwrap();
+            assert!(
+                matches!(spot.intent, crate::atelier::Intent::Run(Command::Diff)),
+                "{size:?}"
+            );
+        }
+    }
+    app.changes = changed(40);
+    let shortest = screen(&app, (80, 14));
+    assert!(shortest.contains("Files and artifacts ›"), "{shortest}");
+    assert!(
+        !shortest
+            .lines()
+            .any(|line| line.trim_end().ends_with(" more")),
+        "{shortest}"
+    );
+    let shorter = screen(&app, (80, 13));
+    assert!(!shorter.contains("Files and artifacts ›"), "{shorter}");
+    assert!(shorter.contains("Working result"), "{shorter}");
+}
+
+#[test]
+fn a_model_without_a_known_limit_keeps_its_measured_context_in_the_rail() {
+    let mut app = fixture();
+    let shown = |app: &App| {
+        crate::rail::render(app, 50, 50.0, 50)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let model = json!({"providerID":"llama","id":"qwen3-8b"});
+    app.diagnostics = Some(json!({"model":model,"context":{"total":1203}}));
+    let unknown = shown(&app);
+    assert!(unknown.contains("1,203 / unknown"), "{unknown}");
+    app.diagnostics = Some(json!({"model":model,"context":{"total":1203,"limit":100000}}));
+    let known = shown(&app);
+    assert!(known.contains("1,203 / 100,000"), "{known}");
 }

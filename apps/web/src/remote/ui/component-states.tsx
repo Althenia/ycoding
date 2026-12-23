@@ -107,12 +107,36 @@ export function createDensityPreferenceActions(adapter: {
   }
 }
 
+const exampleRecoveryStates = ["Loading", "Empty", "Offline", "Stale", "Error", "Ready"] as const
+const exampleRecoveryText: Readonly<Record<(typeof exampleRecoveryStates)[number], string>> = {
+  Loading: "Reading the latest snapshot.",
+  Empty: "Nothing to show yet.",
+  Offline: "The machine is offline. Last loaded values stay visible.",
+  Stale: "Showing older values until the machine answers.",
+  Error: "The read failed. Retry to ask again.",
+  Ready: "Up to date.",
+}
+const exampleComposerStates = ["Empty", "Attached", "Steer", "Failed", "Sent"] as const
+const exampleComposerText: Readonly<Record<(typeof exampleComposerStates)[number], string>> = {
+  Empty: "Ready to send",
+  Attached: "One file attached: notes.md",
+  Steer: "Steering active work",
+  Failed: "Delivery failed. The draft is kept.",
+  Sent: "Sent",
+}
+
 export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Element {
   const [jumpValue, setJumpValue] = createSignal(String(props.screen))
   const [navQuery, setNavQuery] = createSignal("")
   const [overlay, setOverlay] = createSignal<{ readonly kind: "dialog" | "sheet"; readonly id: number }>()
   const [densityFeedback, setDensityFeedback] = createSignal<DensityFeedback>()
   let overlaySeq = 0
+  const [exampleProgress, setExampleProgress] = createSignal<number>()
+  const [exampleRecovery, setExampleRecovery] = createSignal<(typeof exampleRecoveryStates)[number]>("Loading")
+  const [exampleComposer, setExampleComposer] = createSignal<(typeof exampleComposerStates)[number]>("Empty")
+  const [notice, setNotice] = createSignal<string>()
+  const [autoSave, setAutoSave] = createSignal(true)
+  const [volume, setVolume] = createSignal(50)
   const densityActions = createDensityPreferenceActions({
     read: () => workspaceDisplay().density,
     update: (density) => updateWorkspaceDisplay({ density }),
@@ -162,6 +186,7 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
 
   createEffect(on(() => props.screen, (next) => {
     setJumpValue(String(next))
+    setNotice(undefined)
     if (next !== 130) setDensityFeedback(undefined)
     if (next !== 133) setOverlay(undefined)
   }))
@@ -278,6 +303,20 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
         <Show when={props.screen === 135} fallback={<div class="component-state__surface">
       <Switch>
         <Match when={props.screen === 130}>
+          <h2 class="component-state__subhead">Actions</h2>
+          <div class="component-state__row">
+            <button type="button" class="button button--primary" onClick={() => setNotice("Continued.")}>Continue</button>
+            <button type="button" class="button button--secondary" onClick={() => setNotice("Cancelled.")}>Cancel</button>
+            <button type="button" class="button button--danger" onClick={() => setNotice("Nothing was deleted.")}>Delete</button>
+            <button type="button" class="button button--secondary" disabled>Disabled</button>
+          </div>
+          <div class="component-state__row">
+            <button type="button" class="button button--secondary" onClick={(event) => openOverlay("dialog", event.currentTarget)}>Open dialog</button>
+            <button type="button" class="button button--secondary" onClick={props.onOpenVoiceSettings}><Icon name="audio-lines" size={16} />Play cue</button>
+            <button type="button" class="button button--secondary" onClick={() => { setNotice("Work started."); props.onFocusComposer() }}>Start work</button>
+          </div>
+          <p class="component-state__status" role="status">{notice() ?? "Select an action to see feedback."}</p>
+          <details class="component-state__more"><summary>More</summary>
           <div class="component-state__row">
             <button type="button" class="button button--primary" onClick={props.onOpenScreenIndex}>
               Screen index
@@ -294,9 +333,6 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
             </button>
           </div>
           <div class="component-state__row">
-            <button type="button" class="button button--secondary" disabled>
-              Disabled action
-            </button>
             <button
               type="button"
               class="button button--secondary"
@@ -357,14 +393,48 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
           <p class="component-state__status" role="status">
             Session: {props.running ? "running" : "idle"} · Connection: {props.recovery.connectionKind} · Review storage: {props.reviewSaveError ? "save failed" : "ok"}
           </p>
+          </details>
         </Match>
 
         <Match when={props.screen === 131}>
           <div class="component-state__grid">
             <label class="component-state__field">
-              <span>Machine (managed)</span>
-              <input class="input" type="text" disabled value={props.machineName} />
+              <span>Workspace</span>
+              <input class="input" type="text" placeholder="Project name" />
             </label>
+            <label class="component-state__field">
+              <span>Contact</span>
+              <input class="input" type="email" placeholder="person@example.com" />
+            </label>
+            <label class="component-state__field">
+              <span>Machine</span>
+              <input class="input" type="text" disabled value={props.machineName} placeholder="Managed by this workspace" />
+            </label>
+            <div class="component-state__switch-row">
+              <span>Save changes automatically</span>
+              <button type="button" class="button button--secondary" role="switch" aria-checked={autoSave()} onClick={() => setAutoSave(!autoSave())}>{autoSave() ? "On" : "Off"}</button>
+            </div>
+          </div>
+          <div class="component-state__seg" role="group" aria-label="Workspace view tabs">
+            <For each={["board", "focus", "timeline"] as const}>
+              {(view) => (
+                <button
+                  type="button"
+                  class="component-state__seg-btn"
+                  aria-pressed={props.atelierView === view}
+                  onClick={() => props.onSetAtelierView(view)}
+                >
+                  {view.charAt(0).toUpperCase() + view.slice(1)}
+                </button>
+              )}
+            </For>
+          </div>
+          <div class="component-state__field">
+            <label for="component-state-volume">Volume · {volume()}%</label>
+            <input id="component-state-volume" class="component-state__range" type="range" min="0" max="100" step="1" value={volume()} onInput={(event) => setVolume(Number(event.currentTarget.value))} />
+          </div>
+          <details class="component-state__more"><summary>More</summary>
+          <div class="component-state__grid">
             <form class="component-state__field" onSubmit={submitJump}>
               <label for="component-state-jump">Jump to screen (1–135)</label>
               <div class="component-state__row">
@@ -442,20 +512,7 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
               />
             </div>
           </div>
-          <div class="component-state__seg" role="group" aria-label="Workspace view tabs">
-            <For each={["board", "focus", "timeline"] as const}>
-              {(view) => (
-                <button
-                  type="button"
-                  class="component-state__seg-btn"
-                  aria-pressed={props.atelierView === view}
-                  onClick={() => props.onSetAtelierView(view)}
-                >
-                  {view.charAt(0).toUpperCase() + view.slice(1)}
-                </button>
-              )}
-            </For>
-          </div>
+          </details>
         </Match>
 
         <Match when={props.screen === 132}>
@@ -495,31 +552,32 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
               Open Usage
             </button>
           </div>
+          <section class="component-state__examples" aria-label="Example recovery state">
+            <h2 class="component-state__subhead">Examples</h2>
+            <p class="component-state__status">Sample states. They do not describe this connection.</p>
+            <div class="component-state__row" role="group" aria-label="Example recovery state tabs">
+              <For each={exampleRecoveryStates}>{(name) => (
+                <button type="button" class="button button--secondary button--small" aria-pressed={exampleRecovery() === name} onClick={() => setExampleRecovery(name)}>{name}</button>
+              )}</For>
+            </div>
+            <Show when={exampleRecovery() === "Loading"} fallback={<p class="component-state__status"><strong>{exampleRecovery()}:</strong> {exampleRecoveryText[exampleRecovery()]}</p>}>
+              <LoadingPlaceholder kind="session" label="Example loading state" />
+            </Show>
+            <button type="button" class="button button--primary button--small" onClick={() => setExampleRecovery("Loading")}>Retry</button>
+          </section>
         </Match>
 
         <Match when={props.screen === 133}>
+          <h2 class="component-state__subhead">Overlay controls</h2>
           <div class="component-state__row">
-            <button
-              type="button"
-              class="button button--primary"
-              onClick={(event) => openOverlay("dialog", event.currentTarget)}
-            >
-              Open dialog
-            </button>
-            <button
-              type="button"
-              class="button button--secondary"
-              onClick={(event) => openOverlay("sheet", event.currentTarget)}
-            >
-              Open sheet
-            </button>
-            <button
-              type="button"
-              class="button button--secondary"
-              onClick={(event) => props.onOpenCommandPalette(event.currentTarget)}
-            >
-              Open menu
-            </button>
+            <button type="button" class="button button--secondary" onClick={(event) => openOverlay("dialog", event.currentTarget)}>Open dialog</button>
+            <button type="button" class="button button--secondary" onClick={(event) => openOverlay("sheet", event.currentTarget)}>Bottom sheet</button>
+            <button type="button" class="button button--secondary" onClick={(event) => props.onOpenCommandPalette(event.currentTarget)}><Icon name="more" size={16} />Menu</button>
+            <button type="button" class="button button--secondary" onClick={() => setNotice("Press Escape or Close on any overlay to return focus to the control that opened it.")}>Show notice</button>
+          </div>
+          <Show when={notice()}><p class="component-state__status" role="status">{notice()}</p></Show>
+          <details class="component-state__more"><summary>More</summary>
+          <div class="component-state__row">
             <button
               type="button"
               class="button button--secondary"
@@ -535,9 +593,7 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
               Notifications
             </button>
           </div>
-          <p class="component-state__status" role="status">
-            Press Escape or Close on any overlay to return focus to the control that opened it.
-          </p>
+          </details>
         </Match>
 
         <Match when={props.screen === 134}>
@@ -612,6 +668,18 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
               </div>
             )}
           </Show>
+          <button type="button" class="button button--secondary" onClick={props.onClose}>Open workspace</button>
+          <section class="component-state__examples" aria-label="Example composer state">
+            <h2 class="component-state__subhead">Examples</h2>
+            <p class="component-state__status">Sample states. Nothing here is sent.</p>
+            <div class="component-state__row" role="group" aria-label="Example composer state tabs">
+              <For each={exampleComposerStates}>{(name) => (
+                <button type="button" class="button button--secondary button--small" aria-pressed={exampleComposer() === name} onClick={() => setExampleComposer(name)}>{name}</button>
+              )}</For>
+            </div>
+            <textarea class="textarea" aria-label="Example message" readOnly placeholder="Message YCoding…" value={exampleComposer() === "Empty" || exampleComposer() === "Sent" ? "" : "Check the release build"} />
+            <p class="component-state__status">{exampleComposerText[exampleComposer()]}</p>
+          </section>
         </Match>
 
         <Match when={props.screen === 135}>{null}</Match>
@@ -633,6 +701,9 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
               <div class="component-state__specimen-sans">Geist · Heading</div>
               <p class="component-state__status">Text stays clear as the workspace updates.</p>
               <div class="component-state__meter">
+                <div class="component-state__row" role="group" aria-label="Example progress">
+                  <For each={[31, 85]}>{(value) => <button type="button" class="button button--secondary button--small" aria-pressed={exampleProgress() === value} onClick={() => setExampleProgress(exampleProgress() === value ? undefined : value)}>{value}%</button>}</For>
+                </div>
                 <div
                   class="component-state__wave"
                   role="img"
@@ -647,8 +718,8 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
                     )}
                   </For>
                 </div>
-                <div class="component-state__progress" role="progressbar" aria-label="Live context usage" aria-valuemin={0} aria-valuemax={100} aria-valuenow={motion().progressPercent}>
-                  <span class="component-state__progress-fill" style={{ "inline-size": `${motion().progressPercent ?? 0}%` }} />
+                <div class="component-state__progress" role="progressbar" aria-label={exampleProgress() === undefined ? "Live context usage" : "Example progress"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={exampleProgress() ?? motion().progressPercent}>
+                  <span class="component-state__progress-fill" style={{ "inline-size": `${exampleProgress() ?? motion().progressPercent ?? 0}%` }} />
                 </div>
                 <div class="component-state__meter-meta">
                   <span class="component-state__specimen-mono">Context: {motion().progressLabel}</span>
@@ -658,11 +729,13 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
             </div>
             <div class="component-state__row">
               <button type="button" class="button button--secondary" onClick={props.onOpenAppearance}>
-                Motion &amp; appearance
+                Motion preferences
               </button>
+              <details class="component-state__more"><summary>More</summary>
               <button type="button" class="button button--ghost" onClick={props.onOpenVoiceSettings}>
                 Voice &amp; audio
               </button>
+              </details>
             </div>
           </div>
         </Show>

@@ -229,7 +229,8 @@ pub(crate) async fn resolve(
     let resolver = invocation.core()?.integrations.as_ref().ok_or_else(|| {
         Failure::Unavailable("Location integration resolver is not composed".into())
     })?;
-    let services = resolver(&location.info)
+    let services = crate::services::off_core(resolver, &location.info)
+        .await
         .map_err(|_| Failure::Unavailable("Location integration registry unavailable".into()))?;
     services
         .registry

@@ -302,6 +302,7 @@ describe("recovery review and control priority parity", () => {
     expect(composerSource).toContain("props.onInterrupt")
     expect(composerSource).toMatch(/event\.key === "Escape"[\s\S]*props\.running[\s\S]*props\.onInterrupt/)
     expect(shellSource).toContain("remote.store.interrupt(")
-    expect(shellSource).toMatch(/function SessionDelete\(/)
+    expect(shellSource).toContain("<SessionManageActions")
+    expect(await Bun.file(new URL("./ui/session-actions.tsx", import.meta.url)).text()).toContain("remote.store.deleteSession(")
   })
 })

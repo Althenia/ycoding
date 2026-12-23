@@ -329,3 +329,11 @@ test("Context dock orders measured ring, history, breakdown children, cache and 
   const css = await Bun.file(`${import.meta.dir}/focus-context.css`).text()
   expect(css).toContain(".focus-context__usage-alert")
 })
+
+test("A model without a context limit reads as unknown, never as an empty or full window", () => {
+  const history = [{ at: Date.UTC(2026, 11, 23, 9, 0), model: "openai/gpt-synthetic", unlimited: true as const }]
+  const visible = text(render({ view: { ...createSessionView("ses_a"), model, contextHistory: history } }))
+  expect(visible).toContain("This model has no known context limit, so its window is unknown. Set limit.context to measure it.")
+  expect(visible).toContain("— used")
+  expect(visible).not.toMatch(/NaN|Infinity|\b0% used|100% used|The model changed/)
+})

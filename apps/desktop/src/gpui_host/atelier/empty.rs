@@ -307,30 +307,24 @@ fn running_owners(state: &State, now: u64) -> Vec<RunningOwnerRow> {
             if !crate::team::is_child_active(&child.status) {
                 continue;
             }
-            let name = if !child.title.trim().is_empty() {
-                view::safe_text(&child.title)
-            } else if let Some(agent) = child.agent.as_deref().filter(|a| !a.trim().is_empty()) {
-                view::safe_text(agent)
-            } else {
-                "Subagent".into()
+            let agent = child
+                .agent
+                .as_deref()
+                .filter(|agent| !agent.trim().is_empty())
+                .map(view::safe_text);
+            let title = (!child.title.trim().is_empty()).then(|| view::safe_text(&child.title));
+            let (name, task) = match (agent, title) {
+                (Some(agent), title) => (agent, title),
+                (None, Some(title)) => (title, None),
+                (None, None) => ("Subagent".into(), None),
             };
-            let task = child
+            let owner = child
                 .progress
                 .as_deref()
                 .or(child.question.as_deref())
                 .or(child.model.as_deref())
                 .filter(|text| !text.trim().is_empty())
                 .map(view::safe_text);
-            let owner = child
-                .agent
-                .as_deref()
-                .filter(|a| !a.trim().is_empty())
-                .map(view::safe_text)
-                .or_else(|| {
-                    master_title
-                        .filter(|title| !title.trim().is_empty())
-                        .map(view::safe_text)
-                });
             let elapsed = child
                 .created
                 .or(child.updated)
@@ -784,7 +778,7 @@ pub(crate) fn paint_mountains(window: &mut Window, bounds: Bounds<Pixels>, palet
     }
 }
 
-fn scenery_banner(
+pub(in crate::gpui_host) fn scenery_banner(
     summary: &EmptySummary,
     palette: ShellPalette,
     banner_width: f32,
@@ -1701,7 +1695,13 @@ impl Desktop {
             .take(visible_count)
             .enumerate()
             .map(|(index, row)| {
-                let meta = [row.owner.as_deref(), row.task.as_deref()]
+                let inline_task = (row.kind == RunningOwnerKind::Subagent)
+                    .then(|| row.task.clone())
+                    .flatten();
+                let meta_task = (row.kind == RunningOwnerKind::Shell)
+                    .then_some(row.task.as_deref())
+                    .flatten();
+                let meta = [row.owner.as_deref(), meta_task]
                     .into_iter()
                     .flatten()
                     .filter(|part| !part.is_empty())
@@ -1773,7 +1773,10 @@ impl Desktop {
                                         .text_size(px(if compact { 14. } else { 15. }))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.ink))
-                                        .child(row.name.clone()),
+                                        .child(match inline_task {
+                                            Some(task) => format!("{}  {task}", row.name),
+                                            None => row.name.clone(),
+                                        }),
                                 )
                                 .when(!meta.is_empty(), |col| {
                                     col.child(
@@ -2639,6 +2642,8 @@ mod tests {
         assert_eq!(owners.len(), 2);
         assert_eq!(owners[0].kind, RunningOwnerKind::Subagent);
         assert_eq!(owners[0].elapsed.as_deref(), Some("01:40"));
+        assert_eq!(owners[0].name, "Atlas");
+        assert_eq!(owners[0].task.as_deref(), Some("Verify release build"));
         assert!(owner_row_aria_label(&owners[0]).contains("elapsed 01:40"));
         assert_eq!(owners[1].kind, RunningOwnerKind::Shell);
         assert_eq!(owners[1].elapsed.as_deref(), Some("1:01:05"));

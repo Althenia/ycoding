@@ -1132,6 +1132,63 @@ test("the model cursor survives catalog reorder and never applies a replacement 
   } finally { await page.close() }
 }, 20_000)
 
+async function openCustomModel(page: Page) {
+  await page.navigate(`${origin}/verify/composer-fixture.html`)
+  await wait(page, `!!document.querySelector('.composer__actions .model-control__trigger:not(:disabled)')`)
+  await page.evaluate(`window.composerSetDraft('ses_fixture', 'keep me'); document.querySelector('.composer__actions .model-control__trigger').click()`)
+  await wait(page, `!!document.querySelector('.model-control__custom')`)
+  await page.evaluate(`document.querySelector('.model-control__custom').click()`)
+  await wait(page, `document.activeElement?.matches('.model-control__custom-form input[name="provider"]')`)
+}
+
+const typeCustomModel = (provider: string, model: string) => `(() => { const form = document.querySelector('.model-control__custom-form'); form.elements.namedItem('provider').value = ${JSON.stringify(provider)}; form.elements.namedItem('model').value = ${JSON.stringify(model)}; form.querySelector('button[type="submit"]').click() })()`
+const sentModels = `JSON.stringify(window.composerModelSwitches())`
+
+test("a custom provider and model name are sent exactly as typed", async () => {
+  const page = await browser!.openPage()
+  try {
+    await openCustomModel(page)
+    await page.evaluate(typeCustomModel("Local-Lab ", "My.Model:70B "))
+    await wait(page, `!document.querySelector('.model-control__custom-form')`)
+    expect(await page.evaluate(sentModels, decodeString)).toBe(JSON.stringify([{ providerID: "Local-Lab ", id: "My.Model:70B " }]))
+  } finally { await page.close() }
+}, 20_000)
+
+test("a refused custom model shows the runtime message and keeps the entry and the draft", async () => {
+  const page = await browser!.openPage()
+  try {
+    await openCustomModel(page)
+    await page.evaluate(`window.composerModelReply(false, 'Model local/nope is not available')`)
+    await page.evaluate(typeCustomModel("local", "nope"))
+    await wait(page, `document.querySelector('.model-control__custom-form [role="alert"]')?.textContent === 'Model local/nope is not available'`)
+    expect(await page.evaluate(`(() => { const form = document.querySelector('.model-control__custom-form'); return [form.elements.namedItem('provider').value, form.elements.namedItem('model').value, document.querySelector('.composer__input').value].join('|') })()`, decodeString)).toBe("local|nope|keep me")
+  } finally { await page.close() }
+}, 20_000)
+
+test("an empty or blank custom model field sends nothing", async () => {
+  const page = await browser!.openPage()
+  try {
+    await openCustomModel(page)
+    for (const [provider, model] of [["", "nope"], ["local", ""], ["   ", "nope"], ["local", "   "]] as const) await page.evaluate(typeCustomModel(provider, model))
+    expect(await page.evaluate(sentModels, decodeString)).toBe("[]")
+    expect(await page.evaluate(`!!document.querySelector('.model-control__custom-form')`, decodeBoolean)).toBe(true)
+  } finally { await page.close() }
+}, 20_000)
+
+test("a second press while a custom model is being sent sends nothing", async () => {
+  const page = await browser!.openPage()
+  try {
+    await openCustomModel(page)
+    await page.evaluate(`window.composerModelReply(true)`)
+    await page.evaluate(typeCustomModel("local", "slow"))
+    await wait(page, `document.querySelector('.model-control__custom-form button[type="submit"]')?.disabled === true`)
+    await page.evaluate(`(() => { const form = document.querySelector('.model-control__custom-form'); form.querySelector('button[type="submit"]').click(); form.requestSubmit() })()`)
+    expect(await page.evaluate(sentModels, decodeString)).toBe(JSON.stringify([{ providerID: "local", id: "slow" }]))
+    await page.evaluate(`window.composerReleaseModel()`)
+    await wait(page, `!document.querySelector('.model-control__custom-form')`)
+  } finally { await page.close() }
+}, 20_000)
+
 test("manage retains rename text and does not retarget a missing move destination", async () => {
   const page = await browser!.openPage()
   try {
@@ -1221,7 +1278,7 @@ test("pending tray copies text without withdrawing or sending the queued origina
     await wait(page, `typeof window.remoteSetPendingInputs === 'function' && !!document.querySelector('.composer-resident .composer__input')`)
     await page.evaluate(`window.remoteSetPendingInputs([{ id: 'msg_q', sessionID: 'ses_fixture', admittedSeq: 2, timeCreated: 2, type: 'user', delivery: 'queue', data: { text: 'queued' } }]).then(() => true)`)
     await wait(page, `!!document.querySelector('.pending-tray__toggle')`)
-    await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 75 }))`)
+    await page.evaluate(`document.querySelector('.pending-tray__toggle').click()`)
     expect(await page.evaluate(`!!document.querySelector('.pending-tray [aria-label="Copy to composer"]')`, decodeBoolean)).toBe(true)
     await page.evaluate(`document.querySelector('.pending-tray [aria-label="Copy to composer"]').click()`)
     expect(await page.evaluate(`window.remotePendingOperations`)).toEqual([])

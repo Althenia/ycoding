@@ -29,25 +29,21 @@ test("interval presets, formatting and validation match the runtime contract", (
   expect(parseQuotaIntervalSeconds("")).toBeUndefined()
 })
 
-test("QuotaInterval renders v3 presets, reports unavailable write honestly without onSave, and never fakes saved state", () => {
+test("the provider limits screen shows v3's two facts around the providers and never invents an interval", () => {
   const html = renderToString(() => (
-    <QuotaInterval
-      variant="limits"
-      providerCount={2}
-      lastCheckedLabel="Last checked 2 minutes ago"
-      onRefresh={() => {}}
-      onOpenSettings={() => {}}
-    />
+    <QuotaInterval variant="limits" providerCount={2} lastCheckedLabel="Last checked 2 minutes ago" onRefresh={() => {}} onOpenSettings={() => {}}>
+      <p>provider rows</p>
+    </QuotaInterval>
   ))
-  expect(html).toContain("Quota checks")
-  expect(html).toContain("5 minutes")
-  expect(html).toContain("Providers")
+  expect(html.indexOf("Quota checks")).toBeLessThan(html.indexOf("provider rows"))
+  expect(html.indexOf("provider rows")).toBeLessThan(html.indexOf("Refresh quotas"))
+  expect(html).toContain("Interval not reported")
+  expect(html).not.toContain("5 minutes")
   expect(html).toContain(">2<")
-  expect(html).toContain("Last checked 2 minutes ago")
-  expect(html).toContain("provider_usage.refresh_interval_seconds")
-  expect(html).toContain("Refresh quotas")
   expect(html).toContain("Refresh interval")
-  expect(html).toContain("disabled")
+  expect(html).toContain("Last checked 2 minutes ago")
+  expect(html).not.toContain("quota-interval__preset")
+  expect(html).not.toContain("disabled")
 })
 
 test("QuotaInterval renders settings variant with active reported interval, writable presets and error recovery", () => {

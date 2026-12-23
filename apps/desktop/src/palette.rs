@@ -119,6 +119,7 @@ pub enum Run {
     ToggleCompanion,
     CompanionWindow,
     OpenScreenIndex,
+    Mention,
     Workbench(crate::workbench::Command),
     CheckForUpdates,
 }
@@ -667,6 +668,15 @@ pub fn actions(context: &Context<'_>) -> Vec<Action> {
         ),
         "Machine & Backend",
     ));
+    if context.page == Page::Chat {
+        list.push(action(
+            "composer-mention",
+            Group::Session,
+            "Mention a file or agent",
+            "mention file agent reference attach",
+            Run::Mention,
+        ));
+    }
     list.push(detailed(
         action(
             "open-screen-index",
@@ -914,6 +924,7 @@ pub enum Effect {
     ToggleCompanion,
     ToggleLiveControl,
     CompanionWindow,
+    Mention,
     OpenScreenIndex,
     Workbench(crate::workbench::Command),
     ToggleThinking,
@@ -990,6 +1001,7 @@ pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
         Run::ToggleCompanion => Some(Effect::ToggleCompanion),
         Run::CompanionWindow => Some(Effect::CompanionWindow),
         Run::OpenScreenIndex => Some(Effect::OpenScreenIndex),
+        Run::Mention => Some(Effect::Mention),
         Run::Workbench(command) => Some(Effect::Workbench(*command)),
         Run::CheckForUpdates => Some(Effect::Intent(Box::new(Intent::CheckForUpdates))),
         Run::Gate { key, answer } if scope.revision == Some(key.revision) => Some(Effect::Gate {

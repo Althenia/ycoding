@@ -108,6 +108,7 @@ pub(crate) fn ranked_implicit(
     use crate::resources::recall::{
         candidate::Query,
         document::{Activation, Document, Fields, Kind, Lifecycle, Scope, Source},
+        evidence::{Evidence, common, words},
         hybrid::{Calibration, Retriever},
         index::Entry,
     };
@@ -248,9 +249,16 @@ pub(crate) fn ranked_implicit(
         crate::observability::retrieval::Route::Skills,
         &ranked,
     );
+    let evidence = Evidence::new(&documents);
+    let words = words(query);
     ranked
         .candidates
         .iter()
+        .filter(|c| {
+            matches!(c.method, Method::Semantic | Method::Rrf)
+                || c.reason == Reason::ExactTag && !words.iter().all(|word| common(word))
+                || evidence.strong(&c.id, &words)
+        })
         .filter_map(|c| {
             let index = ids.get(c.id.as_str()).copied()?;
             if c.reason == Reason::ExactTag {

@@ -430,3 +430,37 @@
   .mac-setup__row,
   .mac-setup__status { border-color: CanvasText; }
 }
+
+.interaction-idle {
+  position: fixed;
+  z-index: var(--yc-z-overlay);
+  inset-block-start: var(--yc-space-4);
+  inset-inline-start: 50%;
+  inline-size: min(444px, calc(100vw - 32px));
+  padding: var(--yc-space-2);
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-sheet);
+  box-shadow: var(--yc-elevation-float);
+  transform: translateX(-50%);
+}
+
+.interaction-idle__access {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--yc-space-2);
+  padding-block-end: var(--yc-space-2);
+  font-size: var(--yc-size-sm);
+}
+
+.interaction-idle__note {
+  display: block;
+  color: var(--yc-ink-secondary);
+  font-size: var(--yc-size-2xs);
+}
+
+.interaction-idle__note:empty {
+  display: none;
+}
+.mac-setup__band.focus-scenery { align-items: flex-start; }

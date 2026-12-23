@@ -2,14 +2,14 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 
 const [name, directory] = Bun.argv.slice(2)
-const local = {
-  "mcp-protocol-http": path.join(import.meta.dir, "../../../tests/mcp_protocol_http.ts"),
-  "mcp-timeout": path.join(import.meta.dir, "../../../tests/mcp_timeout.mjs"),
+const fixtures = {
+  "mcp-output-schema": "mcp_output_schema.ts",
+  "mcp-protocol": "mcp_protocol.ts",
+  "mcp-protocol-http": "mcp_protocol_http.ts",
+  "mcp-spawn-marker": "mcp_spawn_marker.ts",
+  "mcp-timeout": "mcp_timeout.mjs",
 }
-if (
-  !["mcp-output-schema", "mcp-spawn-marker", "mcp-protocol", ...Object.keys(local)].includes(name) ||
-  !directory
-) {
+if (!Object.hasOwn(fixtures, name) || !directory) {
   throw new Error("Expected a supported MCP fixture and an output directory")
 }
 const server =
@@ -17,15 +17,11 @@ const server =
   path.join(import.meta.dir, "../../../../../node_modules/@modelcontextprotocol/server")
 const manifest = await Bun.file(path.join(server, "package.json")).json()
 if (manifest.version !== "2.3.1") throw new Error("MCP fixtures require @modelcontextprotocol/server 2.3.1")
-const sourceRef = process.env.YCODING_MCP_FIXTURE_REF ?? "main"
-const source = local[name]
-  ? await Bun.file(local[name]).text()
-  : Bun.spawnSync(["git", "show", `${sourceRef}:packages/core/test/fixture/${name}.ts`])
-if (typeof source !== "string" && source.exitCode !== 0) throw new Error("Could not read committed MCP fixture")
+const source = await Bun.file(path.join(import.meta.dir, "../../../tests", fixtures[name])).text()
 const output = path.join(directory, `${name}.ts`)
 await Bun.write(
   output,
-  (typeof source === "string" ? source : source.stdout.toString()).replace(
+  source.replace(
     /(["'])@modelcontextprotocol\/server(\/[^"']+)?\1/g,
     (_, quote, subpath) => {
       const target = manifest.exports[`.${subpath ?? ""}`]?.import?.default

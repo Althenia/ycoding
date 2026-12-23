@@ -488,7 +488,7 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
         {hiddenRecovery()}
       </div>
       <Show when={selected()}>{part => <div class="scene-view__detail-actions">
-        <button type="button" class="button button--ghost button--small" aria-pressed={viewState().isolated} onClick={() => patch({ isolated: !viewState().isolated }, true)}>Isolate</button>
+        <details class="scene-view__more"><summary>More</summary><button type="button" class="button button--ghost button--small" aria-pressed={viewState().isolated} onClick={() => patch({ isolated: !viewState().isolated }, true)}>Isolate</button></details>
         <Show when={props.ask}>{ask => <button type="button" class="button button--secondary button--small" data-ask="part" aria-label={`Ask about ${part().label}`} onClick={() => ask()(part().id)}>Ask about this</button>}</Show>
       </div>}</Show>
     </div>
@@ -523,7 +523,7 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
         <Show when={selected()} fallback={<p>{props.scene.illustrative ? "Illustrative reconstruction from the answer's description, not measured geometry. " : ""}Select a part to see what it does.</p>}>{part => <>
           <div class="scene-view__detail-head">
             <h4>{part().label}</h4>
-            <button type="button" class="button button--ghost button--small" aria-pressed={viewState().isolated} onClick={() => patch({ isolated: !viewState().isolated }, true)}>Isolate</button>
+            <details class="scene-view__more"><summary>More</summary><button type="button" class="button button--ghost button--small" aria-pressed={viewState().isolated} onClick={() => patch({ isolated: !viewState().isolated }, true)}>Isolate</button></details>
             <button type="button" class="button button--ghost button--small" aria-pressed={viewState().hidden.includes(part().id)} onClick={() => toggleHidden(part().id)}>{viewState().hidden.includes(part().id) ? "Show" : "Hide"}</button>
             <Show when={props.ask}>{ask => <button type="button" class="button button--ghost button--small" data-ask="part" onClick={() => ask()(part().id)}>Ask about {part().label}</button>}</Show>
           </div>

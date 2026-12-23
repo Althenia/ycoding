@@ -68,10 +68,9 @@ describe("v3 settings pages", () => {
     })
   })
 
-  test("takeover reads Always on and offers no switch", () => {
+  test("takeover shows an on switch that cannot be turned off", () => {
     const body = text(renderPage("control"))
-    expect(body).toContain(">Always on<")
-    expect(body).not.toContain('aria-label="Pause when I take over"')
+    expect(body).toMatch(/aria-label="Pause when I take over"[^>]*aria-checked="true"[^>]*disabled/)
   })
 
   test("a switch the Web cannot change is shown disabled with the reason", () => {
@@ -83,7 +82,7 @@ describe("v3 settings pages", () => {
     const machine = text(renderPage("machine", true))
     expect(machine).toMatch(/<button[^>]*disabled[^>]*>(<!--[^>]*-->)*Shared/)
     expect(machine).toMatch(/aria-label="Remote access"[^>]*aria-checked="true"[^>]*disabled/)
-    expect(machine).toContain("this page is connected through it")
+    expect(machine).toContain("Manage access from your other devices.")
   })
 
   test("remote access reads as not connected, never off, while the machine is out of reach", () => {

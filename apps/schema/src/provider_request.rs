@@ -164,6 +164,8 @@ pub struct Summary {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReportRow {
     pub concurrency: Option<f64>,
+    pub duration: Option<TaskDuration>,
+    pub owner: Option<TaskOwner>,
     pub model: Option<model::Ref>,
     pub dimensions: Option<ReportDimensions>,
     pub key: LosslessString,
@@ -613,11 +615,60 @@ impl DomainEncode for Summary {
             .finish()
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TaskDuration {
+    pub milliseconds: NonNegativeInt,
+    pub running: bool,
+    pub resumed: bool,
+}
+impl DomainDecode for TaskDuration {
+    fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
+        let o = ObjectDecoder::new(v, p)?;
+        Ok(Self {
+            milliseconds: o.field("milliseconds")?,
+            running: o.field("running")?,
+            resumed: o.field("resumed")?,
+        })
+    }
+}
+impl DomainEncode for TaskDuration {
+    fn encode(&self) -> JsonValue {
+        ObjectEncoder::new()
+            .field("milliseconds", &self.milliseconds)
+            .field("running", &self.running)
+            .field("resumed", &self.resumed)
+            .finish()
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskOwner {
+    pub session_id: SessionId,
+    pub title: Option<LosslessString>,
+}
+impl DomainDecode for TaskOwner {
+    fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
+        let o = ObjectDecoder::new(v, p)?;
+        Ok(Self {
+            session_id: o.field("sessionID")?,
+            title: o.optional("title")?,
+        })
+    }
+}
+impl DomainEncode for TaskOwner {
+    fn encode(&self) -> JsonValue {
+        ObjectEncoder::new()
+            .field("sessionID", &self.session_id)
+            .optional("title", &self.title)
+            .finish()
+    }
+}
 impl DomainDecode for ReportRow {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
         let o = ObjectDecoder::new(v, p)?;
         Ok(Self {
             concurrency: nonnegative_rate(&o, p, "concurrency")?,
+            duration: o.optional("duration")?,
+            owner: o.optional("owner")?,
             model: o.optional("model")?,
             dimensions: o.optional("dimensions")?,
             key: o.field("key")?,
@@ -651,6 +702,8 @@ impl DomainEncode for ReportRow {
             .optional("outcomes", &self.metrics.outcomes)
             .optional("speed", &self.speed)
             .optional("concurrency", &self.concurrency)
+            .optional("duration", &self.duration)
+            .optional("owner", &self.owner)
             .finish()
     }
 }

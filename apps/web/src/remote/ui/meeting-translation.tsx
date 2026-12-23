@@ -1,4 +1,5 @@
 import { For, Show, createSignal } from "solid-js"
+import { FocusScenery } from "./workspace-overview"
 import { Icon } from "../../ui/icon"
 import {
   describeSegmentSource,
@@ -82,12 +83,6 @@ export function MeetingTranslationView(props: MeetingTranslationViewProps) {
       <div class="meeting-translation__head">
         <span class="meeting-meta">AUDIO & ACCESS</span>
         <h1>Meeting translation</h1>
-        <p class="meeting-meta" role="status">
-          {paired() ? "Showing recorded speech channels. Missing originals and translations are marked."
-            : liveTranslateActive()
-              ? `Active live model: google / gemini-4-live-translate (single-stream output to ${activeTarget()}).`
-              : "Original speech is shown verbatim. Translation appears only when supplied by the runtime; google / gemini-4-live-translate can also return one translated stream."}
-        </p>
       </div>
 
       <Show when={props.error}>
@@ -183,13 +178,22 @@ export function MeetingTranslationView(props: MeetingTranslationViewProps) {
               Open transcript
             </button>
           </Show>
+        </div>
+      </Show>
+      <details class="meeting-translation__more">
+        <summary>More</summary>
+        <p class="meeting-meta" role="status">
+          {paired() ? "Showing recorded speech channels. Missing originals and translations are marked."
+            : liveTranslateActive()
+              ? `Active live model: google / gemini-4-live-translate (single-stream output to ${activeTarget()}).`
+              : "Original speech is shown verbatim. Translation appears only when supplied by the runtime; google / gemini-4-live-translate can also return one translated stream."}
+        </p>
           <Show when={props.onBack}>
             <button type="button" class="button button--ghost button--small" onClick={() => props.onBack?.()}>
               Back to meetings
             </button>
           </Show>
-        </div>
-      </Show>
+      </details>
     </section>
   )
 }
@@ -217,7 +221,8 @@ export function MeetingEmptyState(props: MeetingEmptyStateProps) {
 
   return (
     <section class="meeting-empty-view" aria-label="Meeting without speech">
-      <div class="meeting-empty-band">
+      <div class="meeting-empty-band focus-scenery">
+        <FocusScenery />
         <span class="meeting-meta meeting-empty-band__eyebrow">{props.interrupted ? "FINALIZATION INTERRUPTED" : isEnded() ? "MEETING ENDED" : "MEETING IN PROGRESS"} · {formatElapsedClock(props.elapsedMs)}</span>
         <h1>{props.interrupted ? "Finalization interrupted" : speech() ? "Speech captured" : isEnded() ? "No speech detected" : "No speech captured yet"}</h1>
       </div>

@@ -74,6 +74,7 @@ describe("populated SessionBoard v3 lanes (02.png)", () => {
         expect(html).toContain("1 pending request")
         expect(html).toContain("Load older history")
         expect(html).toContain("Workflow")
+        expect(html).toContain('data-action="board-sessions"')
         expect(html).not.toContain("Bicycle assembly")
         expect(html).not.toContain("Design lab")
       } finally {

@@ -36,7 +36,7 @@ async fn loaded_usage_location(
             Some(v5::scope::Target::Machine(_))
         )
     {
-        let (directory, workspace) = invocation.location_key(requested)?;
+        let (directory, workspace) = invocation.local_location_key(requested)?;
         return lookup(&directory, workspace.as_ref());
     }
     if invocation.remote

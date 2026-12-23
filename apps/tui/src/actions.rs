@@ -770,6 +770,23 @@ pub(crate) fn request(id: &str, op: &Op, version: GoalVersion) -> Call {
     }
 }
 
+fn report_revert(app: &mut App, undone: bool, revert: &Value) {
+    let skipped = revert["skipped"]
+        .as_array()
+        .is_some_and(|files| !files.is_empty());
+    toast(
+        app,
+        if skipped {
+            Variant::Warning
+        } else {
+            Variant::Success
+        },
+        None,
+        ycoding_client::wording::revert_report(undone, revert),
+        if skipped { 12_000 } else { 5000 },
+    );
+}
+
 pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, String>) -> bool {
     let current = app.id.as_deref() == Some(id);
     if result.is_err()
@@ -795,16 +812,22 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
                 5000,
             );
         }
-        (Op::Undo(_, text, _), Ok(_)) => {
+        (Op::Undo(_, text, _), Ok(result)) => {
             if current {
                 app.draft.clear();
                 app.draft.insert(&text);
+                report_revert(app, true, &result["data"]);
             }
         }
         (Op::Compact | Op::Undo(..) | Op::Redo(_), Err(error)) => {
             toast(app, Variant::Error, None, error, 5000);
         }
-        (Op::Compact | Op::Redo(_), Ok(_)) => {}
+        (Op::Redo(_), Ok(result)) => {
+            if current && result["report"].is_object() {
+                report_revert(app, false, &result["report"]);
+            }
+        }
+        (Op::Compact, Ok(_)) => {}
         (Op::Mode(_), Ok(mut state)) => {
             if current {
                 app.apply_autonomy(state["data"].take());
@@ -1248,6 +1271,7 @@ mod tests {
             app.press(Key::Char(ch), size);
         }
         assert!(app.press(Key::Enter, size).is_none());
+        assert!(app.press(Key::Enter, size).is_none());
         assert!(engaged(&app));
         assert!(
             view::frame(&app, size)
@@ -1411,6 +1435,7 @@ mod tests {
         let mut app = self::app(manual(false));
         assert_eq!(typed(&mut app, "/goal", size), None);
         assert!(app.draft.text().is_empty());
+        assert_eq!(app.press(Key::Enter, size), None);
         assert!(render(&app, size).contains("Describe the outcome YCoding should achieve"));
         for ch in "ship it".chars() {
             app.press(Key::Char(ch), size);
@@ -1470,6 +1495,7 @@ mod tests {
             "permissions auto (inherited) · goal mode activated"
         );
         assert_eq!(typed(&mut app, "/goal", size), None);
+        assert_eq!(app.press(Key::Enter, size), None);
         assert_eq!(app.actions.prompt.as_ref().unwrap().input.text(), "ship");
         assert_eq!(app.press(Key::Escape, size), None);
         app.draft.clear();

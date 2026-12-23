@@ -497,6 +497,7 @@ pub struct TranscriptUi {
     scroll: ScrollHandle,
     model: Rc<RefCell<Model>>,
     bottom_inset: std::cell::Cell<f32>,
+    drawer_inline: std::cell::Cell<bool>,
     revealed: Rc<RefCell<std::collections::HashSet<SharedString>>>,
 }
 
@@ -522,6 +523,7 @@ impl TranscriptUi {
             scroll,
             model: Rc::default(),
             bottom_inset: std::cell::Cell::new(0.),
+            drawer_inline: std::cell::Cell::new(false),
             revealed: Rc::default(),
         }
     }
@@ -555,6 +557,14 @@ impl TranscriptUi {
         model.has_artifact = has_artifact;
         model.submit = submit;
         model.selection = selection;
+    }
+
+    pub(crate) fn show_drawer_inline(&self, inline: bool) {
+        self.drawer_inline.set(inline);
+    }
+
+    pub(crate) fn drawer_floats(&self) -> bool {
+        !self.drawer_inline.get()
     }
 
     pub(crate) fn inset_next_bottom(&self, inset: f32) {

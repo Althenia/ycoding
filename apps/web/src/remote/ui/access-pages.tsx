@@ -4,6 +4,7 @@ import { useRemote } from "../context"
 import { connectionStatusView } from "../ui/shell-model"
 import { summarizeConnection } from "../view-model"
 import { FocusScenery } from "./workspace-overview"
+import { runtimeName, useAgentSettings, type AgentSettings } from "./agent-settings"
 import "./access-pages.css"
 
 export type StartMachine = { readonly id: string; readonly name: string; readonly online: boolean }
@@ -14,7 +15,7 @@ export function StartYCodingView(props: {
   readonly loading: boolean
   readonly error?: string
   readonly connected: boolean
-  readonly runtime: string
+  readonly runtimeKind?: AgentSettings["runtime"]
   readonly onOpen: () => void
   readonly onSignIn: () => void
   readonly onSelect: (id: string) => void
@@ -55,7 +56,7 @@ export function StartYCodingView(props: {
         </Show>
       </Show>
     </Show>
-    <div class="access-row"><Icon name="settings" size={18} /><span class="access-row__copy"><strong>Runtime</strong></span><span class="chip">{props.runtime}</span></div>
+    <div class="access-row"><Icon name="settings" size={18} /><span class="access-row__copy"><strong>Runtime</strong></span><select class="input" aria-label="Runtime" disabled><option>{runtimeName(props.runtimeKind)}</option></select></div>
     <div class="project-actions">
       <button type="button" class="button button--primary" disabled={!props.connected} onClick={props.onOpen}><Icon name="arrow-right" size={16} />Open workspace</button>
       <button type="button" class="button button--secondary" onClick={props.onSignIn}>Sign in</button>
@@ -66,13 +67,14 @@ export function StartYCodingView(props: {
 export function StartPage(props: { readonly onOpen: () => void; readonly onSignIn: () => void; readonly onPair: () => void; readonly onMachine: () => void }) {
   const remote = useRemote()
   const state = () => remote.state()
+  const agentSettings = useAgentSettings()
   return <StartYCodingView
+    runtimeKind={agentSettings.status()?.runtime}
     machines={state().devices.filter((device) => device.status === "active").map((device) => ({ id: device.id, name: remote.deviceName(device), online: device.online }))}
     activeID={state().activeDeviceID}
     loading={state().connection.kind === "loading"}
     error={state().connection.kind === "error" ? summarizeConnection(state().connection).detail : undefined}
     connected={state().connection.kind === "connected"}
-    runtime={summarizeConnection(state().connection).label}
     onOpen={props.onOpen}
     onSignIn={props.onSignIn}
     onPair={props.onPair}

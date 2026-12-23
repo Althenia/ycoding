@@ -1,5 +1,8 @@
 include!("tool_fixture.rs");
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use ycoding_core::extension::{
     Configuration, Error, Extension, FamilyGrant, Host, Options, ToolGrant, v6, wire,
 };
@@ -82,7 +85,7 @@ async fn start_with(
     Extension::start(
         configuration(fixture, mode),
         Options {
-            startup: Duration::from_secs(1),
+            startup: Options::default().startup,
             execution,
             cleanup: Duration::from_millis(100),
             shutdown: Duration::from_millis(100),
@@ -95,14 +98,20 @@ async fn start_with(
     )
     .await
 }
-async fn connect(auth: &Auth, time: i64) -> Result<integration::Attempt, CredentialError> {
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+async fn connect(auth: &Auth) -> Result<integration::Attempt, CredentialError> {
     auth.registry
         .connect(
             "acme".into(),
             "acme-login".into(),
             integration::Inputs(JsonObject::new()),
             None,
-            time,
+            now(),
         )
         .await
 }
@@ -124,19 +133,24 @@ async fn code_method_authorizes_exchanges_labels_and_persists_through_the_regist
         &info.methods[0],
         integration::Method::OAuth(method) if method.id.as_lossless() == &"acme-login".into()
     ));
-    let rejected = connect(&auth, 0).await.unwrap();
+    let rejected = connect(&auth).await.unwrap();
     assert_eq!(rejected.mode, "code".into());
     assert_eq!(
         auth.registry
-            .complete(&"acme".into(), &rejected.attempt_id, Some("wrong"), 1)
+            .complete(&"acme".into(), &rejected.attempt_id, Some("wrong"), now())
             .await
             .unwrap_err(),
         CredentialError::Rejected
     );
     assert!(auth.service.list(&"acme".into()).unwrap().is_empty());
-    let attempt = connect(&auth, 2).await.unwrap();
+    let attempt = connect(&auth).await.unwrap();
     auth.registry
-        .complete(&"acme".into(), &attempt.attempt_id, Some("good-code"), 3)
+        .complete(
+            &"acme".into(),
+            &attempt.attempt_id,
+            Some("good-code"),
+            now(),
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -160,12 +174,12 @@ async fn automatic_method_completes_from_the_child_callback_and_accepts_a_manual
         let auth = Auth::new();
         let extension = start(&fixture, mode, auth.host()).await.unwrap();
         let mut events = auth.registry.subscribe();
-        let attempt = connect(&auth, 0).await.unwrap();
+        let attempt = connect(&auth).await.unwrap();
         assert_eq!(attempt.mode, "auto".into(), "{mode}");
         assert_eq!(attempt.manual_code, manual.then_some(true), "{mode}");
         if manual {
             auth.registry
-                .complete(&"acme".into(), &attempt.attempt_id, Some("manual"), 1)
+                .complete(&"acme".into(), &attempt.attempt_id, Some("manual"), now())
                 .await
                 .unwrap();
         }
@@ -246,7 +260,7 @@ async fn mismatched_or_unsolicited_replies_close_and_revoke_the_generation() {
         let extension = start(&fixture, mode, auth.host()).await.unwrap();
         if mode == "auth_wrong_kind" {
             assert_eq!(
-                connect(&auth, 0).await.unwrap_err(),
+                connect(&auth).await.unwrap_err(),
                 CredentialError::UnknownOutcome,
                 "the pending request fails visibly"
             );
@@ -264,7 +278,7 @@ async fn mismatched_or_unsolicited_replies_close_and_revoke_the_generation() {
             "{mode}"
         );
         assert_eq!(
-            connect(&auth, 1).await.unwrap_err(),
+            connect(&auth).await.unwrap_err(),
             CredentialError::Rejected,
             "{mode}"
         );
@@ -287,7 +301,7 @@ async fn silent_children_close_the_generation_at_the_execution_deadline() {
     .await
     .unwrap();
     assert_eq!(
-        connect(&auth, 0).await.unwrap_err(),
+        connect(&auth).await.unwrap_err(),
         CredentialError::UnknownOutcome
     );
     ycoding_core::exec::timeout(Duration::from_secs(3), extension.closed())

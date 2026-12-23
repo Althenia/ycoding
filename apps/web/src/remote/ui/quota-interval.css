@@ -137,3 +137,26 @@
   color: var(--yc-ink);
   font-size: var(--yc-size-xs);
 }
+
+.quota-interval--limits {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.quota-interval--limits .quota-interval__metrics {
+  grid-template-columns: 1fr;
+}
+
+@media (min-width: 768px) {
+  .quota-interval--limits .quota-interval__metrics {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.quota-interval__more > summary {
+  min-block-size: var(--yc-hit-min);
+  align-content: center;
+  color: var(--yc-ink-secondary);
+  font-size: var(--yc-size-xs);
+}

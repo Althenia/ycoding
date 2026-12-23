@@ -135,7 +135,7 @@ pub(in crate::gpui_host) struct State {
 }
 
 impl State {
-    pub(super) fn select_scope(&mut self, scope: Scope) {
+    pub(in crate::gpui_host) fn select_scope(&mut self, scope: Scope) {
         self.scope = Some(scope);
         self.inspected = None;
         self.hover.borrow_mut().take();

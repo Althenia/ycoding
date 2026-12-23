@@ -23,6 +23,7 @@ export type InteractionView = {
   readonly readingFrame?: boolean
   readonly busy?: "stop" | "request" | "resume" | InteractionControlAction
   readonly notice?: string
+  readonly held?: string
 }
 
 const idle: InteractionView = { status: "checking", revealed: false }
@@ -214,11 +215,13 @@ function readyFrame(value: unknown, generation: string): Frame | undefined {
 const active = (status: InteractionView["status"]) => typeof status !== "string" && status.state === "active" ? status : undefined
 export const stoppableGeneration = (status: InteractionView["status"]) =>
   typeof status !== "string" && (status.state === "pending" || status.state === "active" || status.state === "paused") ? status.generation : undefined
+export const stopNotSent = "Stop was not sent: this browser is disconnected. Control may still be running."
+export const heldStopGeneration = (view: InteractionView) => stoppableGeneration(view.status) ?? view.held
 export const resumableGeneration = (status: InteractionView["status"]) =>
   typeof status !== "string" && status.state === "paused" ? status.generation : undefined
 export function interactionControlVisible(view: InteractionView | undefined) {
   if (!view) return false
-  if (view.busy === "request" || view.notice) return true
+  if (view.busy === "request" || view.notice || view.held) return true
   if (typeof view.status === "string") return false
   return view.status.state !== "unavailable"
 }
@@ -270,10 +273,9 @@ export function macCapabilityRows(capabilities: Readonly<Record<string, unknown>
   })
 }
 
-export function macAccessRecovery(status: InteractionView["status"], missing: readonly string[] | undefined) {
+export function macAccessBlock(missing: readonly string[] | undefined) {
   const unique = [...new Set((missing ?? []).map((key) => key.trim()).filter((key) => key.length > 0 && key !== "microphone" && key !== "extensionAttended"))]
   if (unique.length === 0) return undefined
-  if (typeof status === "string" || (status.state !== "stopped" && status.state !== "paused" && status.state !== "active") || status.platform !== "macos") return undefined
   const entries = unique.map((key) => capabilityMeta[key] ?? { label: key, settingsUrl: "x-apple.systempreferences:com.apple.preference.security" })
   const labels = entries.map((entry) => entry.label)
   return {
@@ -283,6 +285,11 @@ export function macAccessRecovery(status: InteractionView["status"], missing: re
     label: `Mac access is off: ${labels.join(", ")}`,
     settingsUrl: entries[0]!.settingsUrl,
   }
+}
+
+export function macAccessRecovery(status: InteractionView["status"], missing: readonly string[] | undefined) {
+  if (typeof status === "string" || (status.state !== "stopped" && status.state !== "paused" && status.state !== "active") || status.platform !== "macos") return undefined
+  return macAccessBlock(missing)
 }
 
 export function interactionViewLabel(status: InteractionView["status"]) {
@@ -332,9 +339,15 @@ export function createInteractionControl(publish: (view: InteractionView | undef
   let steerFlight: { readonly generation: string; readonly key: string; readonly abort: AbortController; readonly result: Promise<boolean> } | undefined
   let steerPending: { readonly generation: string; readonly key: string; readonly requestID: string } | undefined
   let lastStoppable: string | undefined
+  const retired = new Set<string>()
+  const point = (next: string | undefined) => {
+    if (lastStoppable !== undefined && lastStoppable !== next) retired.add(lastStoppable)
+    lastStoppable = next
+  }
 
   const update = (patch: Partial<InteractionView>) => {
-    view = { ...view, ...patch }
+    const next = { ...view, ...patch }
+    view = { ...next, held: next.status === "checking" || next.status === "error" ? lastStoppable : undefined }
     publish(view)
   }
 
@@ -386,9 +399,8 @@ export function createInteractionControl(publish: (view: InteractionView | undef
       return
     }
     const next = active(status)
-    const stoppable = stoppableGeneration(status)
-    if (stoppable !== undefined) lastStoppable = stoppable
-    else lastStoppable = undefined
+    if (typeof status !== "string" && status.state === "stopped") retired.add(status.generation)
+    if (status !== "error") point(stoppableGeneration(status))
     if (!next || next.generation !== active(view.status)?.generation) clearPreview()
     if (steerPending && typeof status !== "string" && !((status.state === "active" || status.state === "paused") && status.generation === steerPending.generation)) steerPending = undefined
     update({ status, revealed: !!next && view.revealed })
@@ -409,6 +421,7 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     if (!options?.preserve) steerPending = undefined
     if (options?.preserve) {
       if (view.readingFrame || view.busy !== undefined || view.revealed || view.frame) update({ readingFrame: false, busy: undefined, revealed: false, frame: undefined })
+      if (owner && view.notice === stopNotSent) update({ notice: undefined })
       if (owner) void refresh()
       return
     }
@@ -419,9 +432,14 @@ export function createInteractionControl(publish: (view: InteractionView | undef
 
   const change = (generation: string) => {
     if (!owner) return
+    if (retired.has(generation)) {
+      void refresh()
+      return
+    }
+    point(generation)
     clearPreview()
     const status = view.status
-    if (typeof status !== "string" && "generation" in status && status.generation !== generation) update({ status: "checking" })
+    if (typeof status !== "string" && (!("generation" in status) || status.generation !== generation)) update({ status: "checking" })
     void refresh()
   }
 
@@ -455,7 +473,7 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     const current = () => owner === scope && revision === mutationRevision
     clearPreview()
     const remembered = stoppableGeneration(view.status)
-    if (remembered !== undefined) lastStoppable = remembered
+    if (remembered !== undefined) point(remembered)
     update({ busy: kind, revealed: false, notice: supersedes ? interrupted : undefined })
     const confirmed = await send().then(() => true, () => false)
     if (!confirmed && current()) update({ notice: unconfirmed[kind] })
@@ -475,8 +493,9 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     setSource, change, reveal, refresh,
     stop: (generation: string) => {
       const scope = owner
-      const allowed = stoppableGeneration(view.status) === generation || (view.status === "checking" && lastStoppable === generation)
-      if (scope && allowed) void mutate("stop", () => scope.source.stop(generation))
+      if (heldStopGeneration(view) !== generation) return
+      if (!scope) return update({ notice: stopNotSent })
+      void mutate("stop", () => scope.source.stop(generation))
     },
     steer: (generation: string, text: string) => {
       const control = owner?.source.control

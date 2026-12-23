@@ -1,55 +1,47 @@
 # Harness guide
 
-The Harness² engine: it prepares one immutable guidance revision per run, publishes adopted edits, and records experiences. It must never become a path that grants tool access, edits permissions or configuration, or activates a script or plugin.
+The Harness² engine: it keeps lessons from failures the runtime saw, offers them to Cue & Recall, and measures whether that helped. It must never become a path that grants tool access, edits permissions or configuration, or activates a script or plugin.
 
 ## Owns
 
-- The task-level loop (baseline, propose, probe, compose, adopt) and the reflection step, in `engine.rs`.
-- The content-addressed revision store and its authorization ceiling.
+- Contrast detection over a run's records (`signal.rs`).
+- The lesson store: states, the withheld draw, returned failures, capacity, archive, import and status (`ledger.rs`).
+- The reflection step and the `Lessons` implementation that Cue & Recall calls (`engine.rs`).
 - Operator approval records and, on Linux, canonical-resource transactions.
-- Experience storage on top of the OKF memory service.
+- Retention of comparison reports written by earlier versions.
 
-Not here: the Session hooks that call the engine (`apps/core/src/session/runner/harness_hooks.rs`), its configuration decoder (`apps/core/src/session/harness_config.rs`), the helper-model proposer and probe (`apps/core/src/session/harness_proposer.rs`, `harness_probe.rs`), the durable event mapping (`apps/core/src/session/harness_events.rs`), and the operator commands (`apps/runtime/src/launch.rs`, `apps/runtime/src/bin/ycoding-runtime.rs`).
+Not here: the Session hook that starts learning (`apps/core/src/session/runner/harness_hooks.rs`), the helper-model reflector (`apps/core/src/session/harness_reflector.rs`), its configuration decoder (`apps/core/src/session/harness_config.rs`), the durable event mapping (`apps/core/src/session/harness_events.rs`), event and matching types (`apps/core/src/resources/recall/event.rs`, owned by Cue & Recall), and the operator commands (`apps/runtime/src/launch.rs`, `apps/runtime/src/bin/ycoding-runtime.rs`).
 
 ## Layout
 
 | Path | Responsibility |
 | --- | --- |
-| `engine.rs` | `Engine`: `prepare`, `reflect`, `rollback`, screening, judging, budgets |
-| `service.rs` | The `Controller`, `Proposer`, `Prober`, `Versions`, `Experiences`, `Events` traits and `Error` |
-| `component.rs`, `version.rs` | The eight `Component`s, `Mode`, `Stage`; `Harness`, `Edit`, `Ceiling`, `Version` |
-| `rules.rs` | Canonical form, version identity, `authorize` and `admit` |
-| `store.rs` | `FileVersions`: one JSON file per version, the `current` pointer, the publish lock |
-| `memory.rs`, `experience.rs` | `MemoryExperiences` over the memory service; the `Experience` shape |
-| `evidence.rs` | Observation references built from settled tool calls and Goal status |
-| `probe.rs`, `comparison.rs` | Evaluation types; repository-local paired measurements, read expiry and managed retention |
+| `signal.rs` | `detect`: the first contrast in a run's messages, with bounded and redacted excerpts |
+| `ledger.rs` | `Ledger`: `record`, `offer`, `delivered`, `import`, `restore`, `status` |
+| `engine.rs` | `Engine`: `learn`, the `Lessons` implementation, the `Reflector` and `Events` traits and `Error` |
 | `approvals.rs` | Reader for `<state>/harness/approvals.json` |
 | `resources.rs` | Linux-only canonical-resource transactions (`#[cfg(target_os = "linux")]`) |
-| `settings.rs`, `event.rs` | `Settings` defaults; `Event` and `Detail` |
+| `comparison.rs` | Read validation and managed retention of earlier comparison reports |
 
 ## Rules
 
-- A revision is guidance text. `harness_hooks::apply` only appends system parts. Never read a harness item to decide permission, guardrail, tool exposure or configuration, and never execute a `scripts` or `plugins` item.
-- Version identity is `hv_` plus 32 hex characters over the parent id and the canonical harness (`rules::identify`). Changing the canonical form or the hash input changes every id; the store rejects a stored version that does not reproduce its id.
-- Publishing is a compare-and-swap against the head read at the start of the run (`FileVersions::advance`). A conflict leaves the run on its starting harness; never overwrite `current` directly.
-- `rules::authorize` is the only edit gate. A guardrail item can be added but never replaced or removed, every edit needs a rationale, and sized limits come from the `Ceiling`. Keep `screen` and `judge` in `engine.rs` calling it.
-- Evidence comes from the runtime, not the model. `settled_citations` requires a matching settled fact; observation, Session or Step identity alone leaves an experience `Basis::Assumed` with confidence capped at 0.5.
-- The approvals file is read-only here. Nothing in this folder writes it. `resources.rs` and `approvals.rs` must keep the ownership and mode checks (`operator_owned`).
-- A native probe stays a dry run: the helper agent has every permission denied, no tool executes, and an advisory verdict never publishes a revision. Fixture publication uses an independently checked matched outcome in an isolated store.
-- Comparison retention covers only owned native receipts under the managed repository tree. It must not require Session identifiers to purge old analytics or treat operator reports, repository knowledge or guidance revisions as disposable.
-- Dependencies: `crate::resources` (memory service, config roots) and `crate::platform`. No dependency on `crate::session`; the session layer implements the traits in `service.rs`.
-- Experiences are OKF concepts written through `resources::memory`; they follow its write rules ([memory guide](../resources/memory/AGENTS.md)).
+- No model request before or during a run. A run without a contrast makes no request and no event.
+- A lesson is text that Cue & Recall may show after a tool result. Never read one to decide permission, guardrail, tool exposure or configuration.
+- Error keys come only from `NormalizedError::of` and `Event::from_tool`.
+- Every store change goes through `Ledger::update`, which holds the file lock, rereads and replaces the file atomically. Capacity never refuses a save: it archives the lowest ranked lesson.
+- Nothing deletes a lesson or an earlier lesson file.
+- The approvals file is read-only here. `resources.rs` and `approvals.rs` must keep the ownership and mode checks (`operator_owned`).
+- Dependencies: `crate::resources`, `crate::process::guardrails` (redaction) and `crate::platform`. No dependency on `crate::session`; the session layer implements the traits in `engine.rs`.
 
 ## Changing it
 
-1. Put engine and rule changes in the file that owns them (table above). Add a trait method in `service.rs` only when a session-side implementation needs it, and update `apps/core/src/session/harness_*.rs` in the same change.
-2. Write the regression test first in `apps/core/tests/harness_engine.rs` (engine, rules, ceiling, experiences), `harness_store.rs` (versions and publishing), `harness_lifecycle.rs` or `harness_loop.rs` (runner integration). Hook and configuration behavior belongs in `session_harness_hooks.rs`, `session_harness_config.rs` and `session_harness_probe.rs`.
-3. A new durable event or field is a public-contract change: update `apps/schema`, `specs/session.md`, and the checked-in TypeScript bindings in the same change.
-4. Update [`docs/harness.md`](../../../../docs/harness.md) (flow, [authorization](../../../../docs/harness.md#authorization), [configuration](../../../../docs/harness.md#configuration), [events](../../../../docs/harness.md#events)) and, for operator commands, [`docs/configuration.md`](../../../../docs/configuration.md).
+1. Write the regression test first in `apps/core/tests/harness_lessons.rs` (store, detection through a run, reflection) or `harness_lifecycle.rs` (lifecycle events). Configuration behavior belongs in `session_harness_config.rs`, operator commands in `apps/runtime/tests/harness_operator.rs`.
+2. A new durable event or field is a public-contract change: update `apps/schema`, `specs/session.md`, and the checked-in TypeScript bindings in the same change.
+3. Update [`docs/harness.md`](../../../../docs/harness.md) and, for operator commands, [`docs/configuration.md`](../../../../docs/configuration.md).
 
 ## Checks
 
-- `cargo test --locked -p ycoding-core --test harness_engine --test harness_store --test harness_lifecycle --test harness_loop --test session_harness_hooks --test session_harness_config --test session_harness_probe`
-- `cargo test --locked -p ycoding-core --lib harness::` for the unit tests in `approvals.rs` and `resources.rs`.
+- `cargo test --locked -p ycoding-core --test harness_lessons --test harness_lifecycle --test session_harness_config`
+- `cargo test --locked -p ycoding-core --lib harness::` for the unit tests in `approvals.rs`, `resources.rs` and `comparison.rs`.
+- `cargo test --locked -p ycoding-runtime --test harness_operator --test daily_workflows`
 - `cargo fmt --all -- --check` and `cargo clippy --locked -p ycoding-core --all-targets -- -D warnings`.
-- A new file under `apps/core/tests/` is picked up automatically (`ycoding-core` has no `autotests = false`); keep support code in a subdirectory such as `harness_loop_support/`. Run `python3 script/rust-workspace-check.py` when dependencies or test layout change.

@@ -128,13 +128,15 @@ impl Tool for Project {
                         .map_err(failure)?
                         .encode(),
                 )?,
-                Input::Remove(input) => flatten(
+                Input::Remove(input, stop) => flatten(
                     "remove",
-                    runtime
-                        .remove(caller, input, None)
-                        .await
-                        .map_err(failure)?
-                        .encode(),
+                    if stop {
+                        runtime.stop_and_remove(caller, input, None).await
+                    } else {
+                        runtime.remove(caller, input, None).await
+                    }
+                    .map_err(failure)?
+                    .encode(),
                 )?,
                 Input::Attach(input) => {
                     let creator = runtime
@@ -270,7 +272,7 @@ enum Input {
     Interrupt(runtime::InterruptInput),
     Assign(runtime::AssignInput),
     Release(runtime::ReleaseInput),
-    Remove(runtime::MemberInput),
+    Remove(runtime::MemberInput, bool),
     Attach(runtime::AttachInput),
     Member(runtime::MemberInput),
     Model(runtime::ModelInput),
@@ -353,7 +355,7 @@ fn input(value: &JsonValue) -> Result<Input, Failure> {
         "interrupt" | "status" => &["action", "sessionID"],
         "assign" => &["action", "sessionID", "ownerSessionID"],
         "release" => &["action", "sessionID", "reason"],
-        "remove" => &["action", "sessionID"],
+        "remove" => &["action", "sessionID", "stop"],
         "attach" => &["action", "sessionID", "ownerSessionID"],
         "model" => &["action", "sessionID", "expectedModel", "model"],
         "create" => &[
@@ -447,9 +449,12 @@ fn input(value: &JsonValue) -> Result<Input, Failure> {
             session_id: target()?,
             reason: object.field("reason").map_err(invalid)?,
         })),
-        "remove" => Ok(Input::Remove(runtime::MemberInput {
-            session_id: target()?,
-        })),
+        "remove" => Ok(Input::Remove(
+            runtime::MemberInput {
+                session_id: target()?,
+            },
+            object.optional("stop").map_err(invalid)?.unwrap_or(false),
+        )),
         "attach" => Ok(Input::Attach(runtime::AttachInput {
             session_id: target()?,
             owner_session_id: object.optional("ownerSessionID").map_err(invalid)?,

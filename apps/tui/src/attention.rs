@@ -1625,6 +1625,50 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_leaves_work_unfinished_announces_nothing() {
+        let settings = json!({"enabled":true,"notifications":true,"sound":true,"volume":0.4});
+        let snapshot = json!({
+            "session": {"id": "ses_bg"},
+            "initial": {"goal": {"status": "inactive"}},
+            "final": {"goal": {"status": "inactive"}},
+            "subagents": {"summary": {"active": 2}},
+            "shells": []
+        });
+        let mut sessions = Sessions::default();
+        let mut effects = Vec::new();
+        for kind in ["session.execution.started", "session.execution.succeeded"] {
+            sessions.event(
+                &settings,
+                &json!({"type":kind,"data":{"sessionID":"ses_bg"}}),
+                false,
+                |effect| {
+                    effects.push(effect);
+                    true
+                },
+            );
+        }
+        let state = sessions.states.get_mut("ses_bg").unwrap();
+        let (generation, completed) = state.settlement().expect("settlement queued");
+        state.finish(
+            generation,
+            completed,
+            &snapshot,
+            &settings,
+            false,
+            |effect| {
+                effects.push(effect);
+                true
+            },
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Notify(_) | Effect::Sound(..))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
     fn index_task_completed_flag_and_work_completed_drive_completion_without_tool_events() {
         let settings = json!({"enabled":true,"notifications":true,"sound":true,"volume":0.4});
         let snapshot = json!({

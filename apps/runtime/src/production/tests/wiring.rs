@@ -363,6 +363,262 @@ async fn production_reference_acquisition_is_cached_and_only_explicit_refresh_fe
     locations.close().unwrap();
 }
 
+#[compio::test]
+async fn a_flood_of_queued_rebuilds_for_one_location_builds_it_once() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let first = f.services(&locations);
+    let before = first.production.as_ref().unwrap().generation;
+    let gate = locations.rebuild_gate(&first.info);
+    let held = gate.lock().unwrap();
+    let asked = locations.rebuild_requests();
+    let flood = (0..8)
+        .map(|_| {
+            let locations = locations.clone();
+            ycoding_core::exec::spawn_blocking(move || locations.reload_current())
+        })
+        .collect::<Vec<_>>();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while locations.rebuild_requests() < asked + 8 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rebuilds never queued"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    drop(held);
+    for reload in flood {
+        reload.await.unwrap().unwrap();
+    }
+    let rebuilt = f.services(&locations);
+    assert_eq!(
+        rebuilt.production.as_ref().unwrap().generation,
+        before + 1,
+        "eight queued rebuilds must merge into one"
+    );
+    locations.close().unwrap();
+}
+
+struct HeldRebuild {
+    reached: async_channel::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+fn hold_next_rebuild(f: &Fixture) -> HeldRebuild {
+    let (reach, reached) = async_channel::bounded(1);
+    let (release, released) = std::sync::mpsc::channel();
+    *f.factory.globals.after_read.lock().unwrap() = Some(Box::new(move || {
+        reach.try_send(()).unwrap();
+        released.recv().unwrap();
+    }));
+    HeldRebuild { reached, release }
+}
+
+fn generation_of(services: &LocationServices) -> u64 {
+    services.production.as_ref().unwrap().generation
+}
+
+fn username(services: &LocationServices) -> Option<JsonValue> {
+    services
+        .production
+        .as_ref()
+        .unwrap()
+        .configuration
+        .latest("username")
+        .cloned()
+}
+
+async fn account_settings() -> (
+    String,
+    oneshot::Sender<()>,
+    ycoding_core::exec::TaskHandle<()>,
+) {
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let manifest = format!(
+        r#"{{"auth":{{"command":["fixture-login"],"env":"TOKEN"}},"config":{{}},"remote_config":{{"url":"{endpoint}/configuration","headers":{{"authorization":"Bearer {{env:TOKEN}}"}}}}}}"#
+    );
+    let router = axum::Router::new()
+        .route(
+            "/.well-known/ycoding",
+            axum::routing::get(move || {
+                let manifest = manifest.clone();
+                async move { manifest }
+            }),
+        )
+        .route(
+            "/configuration",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let account = headers
+                    .get("authorization")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                format!(r#"{{"username":"{account}"}}"#)
+            }),
+        );
+    let (stop, stopped) = oneshot::channel();
+    let server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    (endpoint, stop, server)
+}
+
+async fn save_key(f: &Fixture, endpoint: &str, key: &str, time: i64) {
+    let value = Secret::new(
+        ycoding_core::ycoding_schema::credential::Value::Key(
+            ycoding_core::ycoding_schema::credential::Key {
+                key: key.into(),
+                metadata: None,
+            },
+        )
+        .encode(),
+    )
+    .unwrap();
+    f.factory
+        .credentials
+        .create(
+            format!("wk_{key}").into(),
+            endpoint.into(),
+            Some(key.into()),
+            value,
+            time,
+        )
+        .await
+        .unwrap();
+}
+
+#[compio::test]
+async fn an_account_added_while_a_location_rebuilds_is_in_force_afterwards() {
+    let (endpoint, stop, server) = account_settings().await;
+    let f = fixture("{}", "{}");
+    f.factory.globals.wellknown.add(&endpoint, 1).await.unwrap();
+    let locations = f.locations();
+    let first = f.services(&locations);
+    save_key(&f, &endpoint, "first", 2).await;
+    let held = hold_next_rebuild(&f);
+    let running = {
+        let locations = locations.clone();
+        let info = first.info.clone();
+        let generation = generation_of(&first);
+        ycoding_core::exec::spawn_blocking(move || locations.reload_generation(&info, generation))
+    };
+    held.reached.recv().await.unwrap();
+    save_key(&f, &endpoint, "second", 3).await;
+    let asked = locations.rebuild_requests();
+    let changed = {
+        let locations = locations.clone();
+        ycoding_core::exec::spawn_local(async move { locations.credentials_changed().await })
+    };
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(60), async {
+        while locations.rebuild_requests() <= asked {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    held.release.send(()).unwrap();
+    assert!(running.await.unwrap().unwrap());
+    changed.await.unwrap().unwrap();
+    assert_eq!(
+        username(&f.services(&locations)),
+        Some(JsonValue::String("Bearer second".into()))
+    );
+    locations.close().unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[compio::test]
+async fn a_connection_change_announced_while_a_location_rebuilds_is_in_force_afterwards() {
+    let (endpoint, stop, server) = account_settings().await;
+    let f = fixture("{}", "{}");
+    f.factory.globals.wellknown.add(&endpoint, 1).await.unwrap();
+    let locations = f.locations();
+    let first = f.services(&locations);
+    save_key(&f, &endpoint, "first", 2).await;
+    let held = hold_next_rebuild(&f);
+    let running = {
+        let locations = locations.clone();
+        let info = first.info.clone();
+        let generation = generation_of(&first);
+        ycoding_core::exec::spawn_blocking(move || locations.reload_generation(&info, generation))
+    };
+    held.reached.recv().await.unwrap();
+    save_key(&f, &endpoint, "second", 3).await;
+    f.feed
+        .emit(
+            ycoding_core::event_feed::Data::IntegrationConnectionUpdated(Box::new(
+                ycoding_core::ycoding_schema::integration::ConnectionUpdatedData {
+                    integration_id: ycoding_core::ycoding_schema::integration::Id::new(
+                        endpoint.clone(),
+                    )
+                    .unwrap(),
+                },
+            )),
+            None,
+        )
+        .unwrap();
+    held.release.send(()).unwrap();
+    assert!(running.await.unwrap().unwrap());
+    let added = Some(JsonValue::String("Bearer second".into()));
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(60), async {
+        while username(&f.services(&locations)) != added {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    locations.close().unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[compio::test]
+async fn settings_edits_made_while_a_location_rebuilds_are_in_force_after_one_more_rebuild() {
+    let f = fixture("{}", r#"{"username":"before"}"#);
+    let locations = f.locations();
+    let first = f.services(&locations);
+    let held = hold_next_rebuild(&f);
+    let running = {
+        let locations = locations.clone();
+        let info = first.info.clone();
+        let generation = generation_of(&first);
+        ycoding_core::exec::spawn_blocking(move || locations.reload_generation(&info, generation))
+    };
+    held.reached.recv().await.unwrap();
+    for name in ["first", "second", "last"] {
+        std::fs::write(
+            f.directory().join("ycoding.json"),
+            format!(r#"{{"username":"{name}"}}"#),
+        )
+        .unwrap();
+    }
+    ycoding_core::exec::sleep(std::time::Duration::from_secs(2)).await;
+    held.release.send(()).unwrap();
+    assert!(running.await.unwrap().unwrap());
+    let edited = Some(JsonValue::String("last".into()));
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(60), async {
+        while username(&f.services(&locations)) != edited {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    ycoding_core::exec::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        generation_of(&f.services(&locations)),
+        generation_of(&first) + 2
+    );
+    locations.close().unwrap();
+}
+
 async fn reload(
     locations: &crate::Locations,
     info: &ycoding_core::ycoding_schema::location::Info,

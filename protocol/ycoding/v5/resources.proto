@@ -4,7 +4,13 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 2000 last: 2111 };
+option (ycoding.v5.operation_range) = { first: 2000 last: 2113 };
+
+enum Agent_Settings_runtime {
+  AGENT_SETTINGS_RUNTIME_SHARED = 1 [(ycoding.v5.domain_label) = "shared"];
+  AGENT_SETTINGS_RUNTIME_PRIVATE = 2 [(ycoding.v5.domain_label) = "private"];
+  AGENT_SETTINGS_RUNTIME_STANDALONE = 3 [(ycoding.v5.domain_label) = "standalone"];
+}
 
 enum Agent_Info_mode {
   AGENT_INFO_MODE_SUBAGENT = 1 [(ycoding.v5.domain_label) = "subagent"];
@@ -4382,4 +4388,70 @@ message integration_switches_set_Request {
 
 message integration_switches_set_Result {
   required Integration_Switches data = 1;
+}
+
+message Agent_Settings {
+  required LosslessString defaultAgent = 1;
+  required bool skills = 2;
+  required bool memory = 3;
+  required Agent_Settings_runtime runtime = 4;
+}
+
+message agent_settings_get_Request {
+
+}
+
+message agent_settings_get_Result {
+  required Agent_Settings data = 1;
+}
+
+message agent_settings_set_Request_payload {
+  optional LosslessString defaultAgent = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional bool skills = 2;
+  optional bool memory = 3;
+}
+
+message agent_settings_set_Request {
+  required agent_settings_set_Request_payload payload = 1;
+}
+
+message agent_settings_set_Result {
+  required Agent_Settings data = 1;
+}
+
+service server_agentSettings {
+  rpc agent_settings_get(agent_settings_get_Request) returns (agent_settings_get_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 2112
+      diagnostic_name: "agent.settings.get"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: GLOBAL
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc agent_settings_set(agent_settings_set_Request) returns (agent_settings_set_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 2113
+      diagnostic_name: "agent.settings.set"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: GLOBAL
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
 }

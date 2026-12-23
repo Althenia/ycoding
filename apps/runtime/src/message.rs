@@ -684,6 +684,7 @@ fn assistant(json: J) -> R<v5::SessionMessageAssistant> {
                 Ok(v5::SessionMessageAssistantSnapshot {
                     start: opt_text(snapshot, "start")?,
                     end: opt_text(snapshot, "end")?,
+                    unavailable: opt_text(snapshot, "unavailable")?,
                     files: snapshot
                         .opt("files")
                         .map(|files| {

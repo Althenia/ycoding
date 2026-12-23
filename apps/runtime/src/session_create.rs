@@ -170,7 +170,12 @@ pub async fn create(
         .as_ref()
         .map(model_domain)
         .transpose()?
-        .or_else(|| parent.as_ref().and_then(|parent| parent.model.clone()));
+        .or_else(|| {
+            parent
+                .as_ref()
+                .and_then(|parent| parent.model.clone())
+                .map(ycoding_core::session::persistent::automatic)
+        });
     let now = ids::now_millis();
     let title = match &payload.title {
         Some(title) => session_title(convert::domain(title)?)?,
@@ -212,7 +217,7 @@ pub async fn create(
                 location.workspace_id.as_ref().map(|id| id.as_lossless()),
             )
             .await?;
-        let (_, services) = core.session_services(&services)?;
+        let (_, services) = core.session_services(&services).await?;
         let inherited_binding =
             if let Some(parent) = parent.as_ref().filter(|_| payload.model.is_none()) {
                 let sessions = core.sessions.clone();

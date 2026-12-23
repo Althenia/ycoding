@@ -85,6 +85,10 @@
   }
 }
 
+:where(.overlay__body) {
+  padding: var(--yc-space-4);
+}
+
 .overlay__body {
   overflow-y: auto;
   min-block-size: 0;

@@ -121,6 +121,13 @@ pub(crate) struct Prepared {
     models_updated: watch::Receiver<u64>,
     wellknown_updated: watch::Receiver<u64>,
     pending_catalog_discovery: bool,
+    watched: Option<Watched>,
+}
+
+struct Watched {
+    subscriptions: Vec<ycoding_core::platform::filesystem::watcher::Subscription>,
+    connections: ycoding_core::event_feed::Subscriber,
+    notify: Arc<maitake_sync::WaitQueue>,
 }
 
 pub(crate) struct Factory {
@@ -1017,13 +1024,10 @@ impl Core {
         let tasks_fut = async {
             let tasks_started = Instant::now();
             if recover {
-                orchestration
-                    .recover_restart_with_snapshot(process_snapshot.as_ref())
-                    .await
-                    .map_err(|error| {
-                        tracing::error!(?error, "managed task recovery failed");
-                        unavailable("managed task recovery")
-                    })?;
+                orchestration.recover_restart().await.map_err(|error| {
+                    tracing::error!(?error, "managed task recovery failed");
+                    unavailable("managed task recovery")
+                })?;
             } else {
                 orchestration
                     .reconcile_stale_with_snapshot(process_snapshot.as_ref())
@@ -1072,6 +1076,12 @@ impl Core {
         maintenance
             .attach_goal(&goal, &events, autonomy.clone(), restart_steer)
             .await?;
+        if recover {
+            *maintenance
+                .previous_owner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(orchestration.clone());
+        }
         let start = {
             let maintenance = maintenance.clone();
             let factory = factory.clone();
@@ -1166,6 +1176,7 @@ impl Core {
             ),
             keep_awake,
             switches: factory.switches.clone(),
+            launch_mode: crate::launch::Mode::Default,
             provider_usage: Some(provider_usage),
             refresh_quota_schedule: Some(Arc::new(move |global| {
                 if schedule.reload_configuration(global) {
@@ -1272,7 +1283,12 @@ impl Core {
             dashboard,
             execution,
             jobs,
-            self.locations.close(),
+            {
+                let locations = self.locations.clone();
+                ycoding_core::exec::spawn_blocking(move || locations.close())
+                    .await
+                    .unwrap_or_else(|_| Err(unavailable("Location shutdown")))
+            },
             close_parent(self.shutdown.parent.as_deref()).await,
             events,
         ])
@@ -1483,11 +1499,6 @@ impl Factory {
         &self,
         directory: &LosslessString,
     ) -> Result<Arc<config::Configuration>, Failure> {
-        let mut options = self.options.clone();
-        options.directory = directory
-            .to_utf8()
-            .map_err(|_| unavailable("Location directory"))?
-            .into();
         let sources = self.globals.composition.run(async {
             self.globals
                 .wellknown
@@ -1496,10 +1507,98 @@ impl Factory {
                 .map_err(|_| unavailable("WellKnown configuration"))
         })?;
         Ok(Arc::new(
-            config::Configuration::load_with_sources(options, sources)
-                .map_err(|_| unavailable("Location configuration"))?
+            self.load_configuration(directory, sources)?
                 .with_mutation_policy(config::MutationPolicy(Arc::new(|_| true))),
         ))
+    }
+
+    fn load_configuration(
+        &self,
+        directory: &LosslessString,
+        sources: Vec<config::Source>,
+    ) -> Result<config::Configuration, Failure> {
+        let mut options = self.options.clone();
+        options.directory = directory
+            .to_utf8()
+            .map_err(|_| unavailable("Location directory"))?
+            .into();
+        config::Configuration::load_with_sources(options, sources)
+            .map_err(|_| unavailable("Location configuration"))
+    }
+
+    fn watch_sources(&self, directory: &LosslessString) -> Result<Watched, Failure> {
+        use ycoding_core::platform::filesystem::watcher::{Input, Kind};
+        let notify = Arc::new(maitake_sync::WaitQueue::new());
+        let notified = notify.clone();
+        let connections = self
+            .events
+            .subscribe_consumer(&["integration.connection.updated"], move || notified.wake())
+            .map_err(|_| unavailable("connection source subscription"))?;
+        let disk = self.load_configuration(directory, Vec::new())?;
+        let roots = &self.options.roots;
+        let service = &self.globals.watcher;
+        let directories = disk
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                config::Entry::Directory(path)
+                | config::Entry::AgentsDirectory(path)
+                | config::Entry::ClaudeDirectory(path) => Some(path.clone()),
+                _ => None,
+            })
+            .filter(|path| !roots.contains_runtime_data(path).unwrap_or(false))
+            .collect::<Vec<_>>();
+        let files = disk
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                config::Entry::File(path)
+                | config::Entry::Document {
+                    path: Some(path), ..
+                } => Some(path.clone()),
+                _ => None,
+            })
+            .filter(|file| {
+                !directories
+                    .iter()
+                    .any(|directory| file.starts_with(directory))
+            })
+            .collect::<Vec<_>>();
+        let legacy = disk
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                config::Entry::Directory(path) => Some(path),
+                _ => None,
+            })
+            .flat_map(|directory| [directory.join("plugin"), directory.join("plugins")])
+            .collect::<Vec<_>>();
+        let subscriptions = directories
+            .into_iter()
+            .map(|path| (path, Kind::Directory))
+            .chain(files.into_iter().map(|path| (path, Kind::File)))
+            .filter_map(|(path, kind)| {
+                service
+                    .subscribe(Input {
+                        ignore: legacy
+                            .iter()
+                            .filter(|directory| directory.starts_with(&path))
+                            .map(|directory| directory.to_string_lossy().into_owned())
+                            .collect(),
+                        path,
+                        kind,
+                    })
+                    .map_err(|error| {
+                        tracing::warn!(error_kind = ?error.kind(), "configuration source cannot be watched")
+                    })
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        Ok(Watched {
+            subscriptions,
+            connections,
+            notify,
+        })
     }
 
     pub(crate) fn prepare(&self, directory: &LosslessString) -> Result<Prepared, Failure> {
@@ -1526,7 +1625,18 @@ impl Factory {
     ) -> Result<Prepared, Failure> {
         let models_updated = self.globals.catalog.refreshed();
         let wellknown_updated = self.globals.wellknown.updated();
+        let watched = self.watch_sources(directory)?;
         let disk = self.read_configuration(directory)?;
+        #[cfg(test)]
+        if let Some(hold) = self
+            .globals
+            .after_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            hold();
+        }
         let mut catalog = self.globals.composition.run(async {
             if local {
                 let snapshots = self
@@ -1640,6 +1750,7 @@ impl Factory {
             models_updated,
             wellknown_updated,
             pending_catalog_discovery,
+            watched: Some(watched),
         })
     }
 
@@ -1724,10 +1835,14 @@ impl Factory {
     async fn compose_started(
         &self,
         services: &crate::locations::ServiceSet,
-        prepared: Prepared,
+        mut prepared: Prepared,
         boot: bool,
         previous: Option<&Composed>,
     ) -> Result<Composed, Failure> {
+        let watched = prepared
+            .watched
+            .take()
+            .ok_or_else(|| unavailable("configuration watcher sources"))?;
         let generation = self
             .generations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1773,7 +1888,7 @@ impl Factory {
             limits: memory::Limits::from_configuration(&prepared.disk),
         };
         let memory = Arc::new(
-            memory::Service::new(memory_options.clone())
+            memory::Service::new(memory_options)
                 .map_err(|_| unavailable("workspace memory"))?
                 .with_semantic(semantic.clone()),
         );
@@ -2098,6 +2213,7 @@ impl Factory {
                 .then(|| Arc::new(maitake_sync::WaitQueue::new()));
             let watcher = self.watch(
                 &prepared,
+                watched,
                 generation,
                 services.info.clone(),
                 stopped,
@@ -2484,8 +2600,8 @@ impl Factory {
                 Some(refresh) => runner.with_refresh(refresh),
                 None => runner,
             };
-            if let Some(harness) = harness
-                && let Some((harness_directory, versions)) = harness_versions(roots, repository.as_ref())?
+            if harness.is_some()
+                && let Some(directory) = harness_directory(roots, repository.as_ref())?
             {
                 let store = Service::new(self.client.clone());
                 let dependencies = ycoding_core::session::helper_generation::Dependencies {
@@ -2497,66 +2613,22 @@ impl Factory {
                     feed: self.events.clone(),
                     location: reference.clone(),
                 };
-                let experience_path = harness_directory.join("experience");
-                let experience_limits = memory::Limits {
-                    path: Some(experience_path
-                        .to_str()
-                        .ok_or_else(|| unavailable("harness experience path"))?
-                        .to_owned()),
-                    ..memory_options.limits.clone()
-                };
-                let experience_memory = Arc::new(
-                    memory::Service::new(memory::Options {
-                        limits: experience_limits,
-                        ..memory_options
-                    })
-                    .map_err(|_| unavailable("harness experience store"))?
-                    .with_semantic(semantic.clone()),
-                );
                 let engine = ycoding_core::harness::Engine::new(
-                    harness.settings,
-                    ycoding_core::harness::Parts {
-                        proposer: Arc::new(ycoding_core::session::harness_proposer::Service::new(
-                            dependencies.clone(),
-                        )),
-                        prober: Arc::new(ycoding_core::session::harness_probe::Service::new(
-                            dependencies,
-                            self.globals.clock.clone(),
-                        )),
-                        versions: Arc::new(versions),
-                        experiences: Arc::new(
-                            ycoding_core::harness::MemoryExperiences::new(
-                                experience_memory,
-                                memory::Scope::Repository,
-                            )
-                            .with_previous_service(memory.clone()),
-                        ),
-                        events: Arc::new(ycoding_core::session::harness_events::Emitter::spawn(
-                            store,
-                            self.globals.clock.clone(),
-                        )),
-                    },
-                ).with_composition_verification()
-                    .with_operator_approvals(roots.state.clone())
-                    .with_comparison_directory(harness_directory.join("comparisons"));
-                #[cfg(target_os = "linux")]
-                let engine = if prepared.disk.capabilities.allows_instruction(
-                    &roots.config.join("AGENTS.md").to_string_lossy().as_ref().into(),
-                    ycoding_core::resources::config::capabilities::InstructionSource::Global,
-                ) {
-                    let key = harness_directory.parent().and_then(|path| path.file_name())
-                        .and_then(|name| name.to_str())
-                        .ok_or_else(|| unavailable("harness repository identity"))?;
-                    engine.with_canonical_agents(roots.clone(), key.to_owned())
-                } else {
-                    engine
-                };
-                runner.install_harness(
-                    ycoding_core::session::runner::harness_hooks::Hooks {
-                        controller: Arc::new(engine),
-                        ceiling: harness.ceiling,
-                    },
+                    Arc::new(ycoding_core::harness::Ledger::new(directory)),
+                    Arc::new(ycoding_core::session::harness_reflector::Service::new(
+                        dependencies,
+                    )),
+                    Arc::new(ycoding_core::session::harness_events::Emitter::spawn(
+                        store,
+                        self.globals.clock.clone(),
+                    )),
                 );
+                if let Err(error) = engine.import().await {
+                    tracing::warn!(%error, "earlier harness lessons were not imported");
+                }
+                runner.install_harness(ycoding_core::session::runner::harness_hooks::Hooks::new(
+                    engine,
+                ));
             }
             let generate = Arc::new(generate::Service {
                 models: prepared.models.clone(),
@@ -2894,23 +2966,19 @@ fn needs_remote_catalog_discovery(
     }))
 }
 
-fn harness_versions(
+fn harness_directory(
     roots: &config::Roots,
     repository: Option<&git::Repository>,
-) -> Result<Option<(std::path::PathBuf, ycoding_core::harness::FileVersions)>, Failure> {
+) -> Result<Option<std::path::PathBuf>, Failure> {
     repository
         .map(|repository| {
-            let key = ycoding_core::platform::worktree::repository_key(
+            ycoding_core::platform::worktree::repository_key(
                 repository,
                 "harness",
                 &repository.worktree,
             )
-            .map_err(|_| unavailable("harness repository key"))?;
-            let directory = roots.data.join("repositories").join(&key).join("harness");
-            let versions = ycoding_core::harness::FileVersions::new(directory.clone())
-                .with_previous_directory(roots.state.join("harness").join(&key))
-                .with_previous_directory(roots.data.join("harness").join(key));
-            Ok((directory, versions))
+            .map(|key| roots.data.join("repositories").join(key).join("harness"))
+            .map_err(|_| unavailable("harness repository key"))
         })
         .transpose()
 }
@@ -3028,89 +3096,20 @@ impl Factory {
     async fn watch(
         &self,
         prepared: &Prepared,
+        watched: Watched,
         generation: u64,
         info: location::Info,
         stopped: watch::Receiver<bool>,
         catalog_start: Option<Arc<maitake_sync::WaitQueue>>,
     ) -> Result<crate::dispatch::Boxed<()>, Failure> {
-        use ycoding_core::platform::filesystem::watcher::{Input, Kind};
-        let disk = prepared.disk.clone();
-        let roots = self.options.roots.clone();
-        let service = self.globals.watcher.clone();
-        let subscriptions = ycoding_core::exec::spawn_blocking(move || {
-            let directories = disk
-                .entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    config::Entry::Directory(path)
-                    | config::Entry::AgentsDirectory(path)
-                    | config::Entry::ClaudeDirectory(path) => Some(path.clone()),
-                    _ => None,
-                })
-                .filter(|path| {
-                    !roots
-                        .contains_runtime_data(path)
-                        .unwrap_or(false)
-                })
-                .collect::<Vec<_>>();
-            let files = disk
-                .entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    config::Entry::File(path)
-                    | config::Entry::Document {
-                        path: Some(path), ..
-                    } => Some(path.clone()),
-                    _ => None,
-                })
-                .filter(|file| {
-                    !directories
-                        .iter()
-                        .any(|directory| file.starts_with(directory))
-                })
-                .collect::<Vec<_>>();
-            let legacy = disk
-                .entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    config::Entry::Directory(path) => Some(path),
-                    _ => None,
-                })
-                .flat_map(|directory| [directory.join("plugin"), directory.join("plugins")])
-                .collect::<Vec<_>>();
-            directories
-                .into_iter()
-                .map(|path| (path, Kind::Directory))
-                .chain(files.into_iter().map(|path| (path, Kind::File)))
-                .filter_map(|(path, kind)| {
-                    service
-                        .subscribe(Input {
-                            ignore: legacy
-                                .iter()
-                                .filter(|directory| directory.starts_with(&path))
-                                .map(|directory| directory.to_string_lossy().into_owned())
-                                .collect(),
-                            path,
-                            kind,
-                        })
-                        .map_err(|error| {
-                            tracing::warn!(error_kind = ?error.kind(), "configuration source cannot be watched")
-                        })
-                        .ok()
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|_| unavailable("configuration watcher startup worker"))?;
+        let Watched {
+            subscriptions,
+            connections,
+            notify,
+        } = watched;
         let locations = self.locations.get().cloned();
         let models = prepared.models_updated.clone();
         let wellknown = prepared.wellknown_updated.clone();
-        let notify = Arc::new(maitake_sync::WaitQueue::new());
-        let notified = notify.clone();
-        let connections = self
-            .events
-            .subscribe_consumer(&["integration.connection.updated"], move || notified.wake())
-            .map_err(|_| unavailable("connection source subscription"))?;
         let events = self.events.clone();
         Ok(Box::pin(async move {
             let Some(locations) = locations else { return };
@@ -3157,11 +3156,14 @@ impl Factory {
                             return true;
                         };
                         match ycoding_core::exec::spawn_outside_composition(move || {
-                            locations.reload_generation(&info, generation)
+                            if crate::locations::directory_removed(&info) {
+                                return Ok(false);
+                            }
+                            locations.reload_generation(&info, generation).map(|_| true)
                         })
                         .await
                         {
-                            Ok(Ok(_)) => true,
+                            Ok(Ok(watch_ends)) => watch_ends,
                             Ok(Err(_)) => {
                                 tracing::error!(
                                     "configuration reload failed; the current Location generation stays active"
@@ -3673,6 +3675,7 @@ pub(crate) struct Maintenance {
     stop: watch::Sender<bool>,
     shell_recovery: Mutex<Option<ledger::Reconciliation>>,
     startup: Mutex<Option<TaskHandle<Result<(), Failure>>>>,
+    previous_owner: Mutex<Option<ycoding_core::session::orchestration::Service>>,
     task: Mutex<Option<TaskHandle<()>>>,
     telemetry: Mutex<Option<TaskHandle<()>>>,
     credentials: credential::Service,
@@ -3691,6 +3694,7 @@ impl Maintenance {
         Arc::new(Self {
             stop: watch::channel(false).0,
             shell_recovery: Mutex::new(None),
+            previous_owner: Mutex::new(None),
             startup: Mutex::new(None),
             task: Mutex::new(None),
             telemetry: Mutex::new(None),
@@ -3920,6 +3924,12 @@ impl Maintenance {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let shells = ledger::Ledger::new(factory.client.clone());
+        let previous_owner = self
+            .previous_owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let mut previous_stopped = self.stop.subscribe();
         let (deadlines, mut due) = watch::channel(Deadlines::default());
         let deadlines = Arc::new(deadlines);
         let updates = Arc::downgrade(&deadlines);
@@ -4288,6 +4298,26 @@ impl Maintenance {
                     }
                 }
             };
+            let handover = async move {
+                let Some(orchestration) = previous_owner else {
+                    return;
+                };
+                let recovered = futures_util::select_biased! {
+                    _ = previous_stopped.wait_for(|stop| *stop).fuse() => return,
+                    recovered = orchestration.recover_after_previous_owner().fuse() => recovered,
+                };
+                match recovered {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        if let Err(error) = orchestration.dispatch_notifications().await {
+                            tracing::error!(?error, "notification outbox dispatch failed");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(?error, "recovery after the previous owner exited failed");
+                    }
+                }
+            };
             let retry_shells = async move {
                 use ycoding_core::ycoding_store::Error;
                 let Some(mut report) = shell_recovery else {
@@ -4322,7 +4352,7 @@ impl Maintenance {
                     delay = (delay * 2).min(Duration::from_secs(60));
                 }
             };
-            futures_util::join!(retention, eviction, memory, settled, retry_shells);
+            futures_util::join!(retention, eviction, memory, settled, retry_shells, handover);
             drop(event_observation);
         });
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
@@ -4604,11 +4634,20 @@ async fn reconcile_autonomy(consumers: &AutonomyConsumers, id: &session::Id) {
         }
     };
     for services in sets {
-        if let Err(error) = services.permissions.reconcile_autonomy(id) {
-            tracing::warn!(?error, "Unable to reconcile permission autonomy");
-        }
-        if let Err(error) = services.guardrails.reconcile_autonomy(id) {
-            tracing::warn!(?error, "Unable to reconcile guardrail autonomy");
+        let permissions = services.permissions.clone();
+        let guardrails = services.guardrails.clone();
+        let session = id.clone();
+        if let Err(error) = ycoding_core::exec::spawn_blocking(move || {
+            if let Err(error) = permissions.reconcile_autonomy(&session) {
+                tracing::warn!(?error, "Unable to reconcile permission autonomy");
+            }
+            if let Err(error) = guardrails.reconcile_autonomy(&session) {
+                tracing::warn!(?error, "Unable to reconcile guardrail autonomy");
+            }
+        })
+        .await
+        {
+            tracing::warn!(?error, "Unable to reconcile autonomy");
         }
         if let Err(error) = services.questions.reconcile_autonomy(id).await {
             tracing::warn!(?error, "Unable to reconcile question autonomy");

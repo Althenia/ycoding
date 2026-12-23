@@ -137,7 +137,7 @@ pub(super) fn render(state: &State, draft_locked: bool, buttons: &ToolControls) 
                 if item.delivery == PendingDelivery::Queue {
                     actions = actions.child(buttons.primary_action_id(
                         format!("pending-steer-{}", item.id),
-                        "Send now (steer)",
+                        "Send now",
                         can_promote(item, busy, actionable),
                         Event::PendingAction {
                             message_id: item.id.clone(),

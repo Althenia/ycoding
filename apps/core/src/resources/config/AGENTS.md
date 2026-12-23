@@ -7,7 +7,7 @@ Runtime configuration for a Location: global roots, layered JSONC documents, var
 - `Roots` (global config, data, cache, state, tmp, bin, log, repos) and first-run seeding of the config directory.
 - `Configuration`: ordered `Entry` documents, `values(key)` and `latest(key)` access, reload, and typed accessors for a few scalar settings.
 - Validation and recovery in `validation.rs`, `{env:}` and `{file:}` substitution in `variable.rs`.
-- Writers for provider, MCP, autonomy, Dots, coordination and live-control settings (`operations.rs`, `autonomy.rs`, `native_dots.rs`, `coordination.rs`, `account_connectors.rs`, `live_control.rs`).
+- Writers for provider, MCP, autonomy, Dots, coordination, live-control and agent settings (`agent_settings.rs`, `operations.rs`, `autonomy.rs`, `native_dots.rs`, `coordination.rs`, `account_connectors.rs`, `live_control.rs`).
 - Standalone-Session capability decoding (`standalone.rs`) and the capability toggles (`capabilities.rs`).
 
 Not here: JSONC parsing itself (`ycoding-jsonc`, `apps/jsonc`), per-domain interpretation of a section (each domain reads its own key, for example `../../session/harness_config.rs`), and the TUI's `cli.json`.
@@ -23,6 +23,7 @@ Not here: JSONC parsing itself (`ycoding-jsonc`, `apps/jsonc`), per-domain inter
 | `operations.rs` | `Target`, `Scope`, `MutationPolicy`, `write_provider`, `write_mcp` |
 | `capabilities.rs` | `ConfigCapabilities`: instructions, skills, tools, MCP, plugins, home roots |
 | `autonomy.rs`, `native_dots.rs`, `coordination.rs`, `account_connectors.rs` | Single-section decoders and writers |
+| `agent_settings.rs` | Global-only read and write of `default_agent`, `capabilities.skills.enabled` and `memory.enabled`; refuses a key that `ycoding.jsonc` overrides |
 | `live_control.rs` | Global-only read, write and reset of `live_control`; the decoder is `platform::interaction::planner::Settings` |
 | `standalone.rs` | Configuration for standalone Sessions |
 | `JSONC-LICENSE.txt` | License text for the JSONC scanner; listed in the root `NOTICE` |

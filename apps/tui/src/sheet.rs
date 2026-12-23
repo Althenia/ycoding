@@ -65,6 +65,8 @@ pub(crate) struct State {
     pub top: Option<(String, usize)>,
     pub chosen: bool,
     pub collapsed: [bool; LANES],
+    pub classic: bool,
+    pub column: usize,
 }
 
 impl State {

@@ -14,7 +14,6 @@ use crate::{
 use gpui::{Entity, FontWeight, px};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
 struct Selection {
@@ -276,6 +275,31 @@ impl RenderOnce for Page {
                 )
                 .flex_none(),
             );
+        let back = self.submit.clone();
+        let heading = heading.child(desk::pill(
+            "team-back-focus".into(),
+            "\u{2190} Focus",
+            Tone::Quiet,
+            32.,
+            palette,
+            Rc::new(move || back(Intent::Show(ui::Page::Chat))),
+        ));
+        let more = window.use_keyed_state("team-options-open", cx, |_, _| false);
+        let more_open = *more.read(cx);
+        let more_toggle = desk::pill_with_context(
+            "team-options".into(),
+            "\u{2318} More",
+            Tone::Quiet,
+            32.,
+            palette,
+            Rc::new(move |cx| {
+                more.update(cx, |open, cx| {
+                    *open = !*open;
+                    cx.notify();
+                });
+            }),
+        )
+        .aria_expanded(more_open);
         let summary = div()
             .text_size(px(crate::presentation::tokens::LABEL.size))
             .line_height(px(16.))
@@ -351,7 +375,8 @@ impl RenderOnce for Page {
                     .justify_between()
                     .when(!wide, |line| line.w_full())
                     .child(summary)
-                    .child(controls.flex_none()),
+                    .children(more_open.then(|| controls.flex_none()))
+                    .child(more_toggle),
             ),
         );
         let (Some(_), Some(selection), Some(data)) = (display_source, selection, data) else {
@@ -402,6 +427,10 @@ impl RenderOnce for Page {
         let data = Arc::new(data);
         let mut ops_snapshot = selection.read(cx).ops.clone();
         let active_machine_label = rows::machine(&self.state);
+        let project_menu_open = window.use_keyed_state("team-project-menu-open", cx, |_, _| false);
+        let projects_open = *project_menu_open.read(cx);
+        let state_menu_open = window.use_keyed_state("team-state-menu-open", cx, |_, _| false);
+        let states_open = *state_menu_open.read(cx);
         let projects: Vec<(String, String, BTreeSet<String>)> =
             crate::view::visible(&self.state.projects, actionable_revision)
                 .map(|groups| {
@@ -572,7 +601,7 @@ impl RenderOnce for Page {
             let select = selection.clone();
             desk::pill_with_context(
                 "team-machine-filter-toggle".into(),
-                &format!("Machine: {active_machine_label}"),
+                "All machines \u{25be}",
                 if ops_snapshot.machine_menu_open {
                     Tone::Primary
                 } else {
@@ -608,17 +637,45 @@ impl RenderOnce for Page {
             .debug_selector(|| "team-filters-clear".into())
         });
 
-        let state_chips = (ops_snapshot.view != team::OpsView::Running).then(|| {
+        let state_toggle = (ops_snapshot.view != team::OpsView::Running).then(|| {
+            let open = state_menu_open.clone();
+            desk::pill_with_context(
+                "team-filter-state-toggle".into(),
+                &format!("{} \u{25be}", ops_snapshot.filters.state.label()),
+                if states_open {
+                    Tone::Primary
+                } else {
+                    Tone::Quiet
+                },
+                30.,
+                palette,
+                Rc::new(move |cx| {
+                    open.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                }),
+            )
+            .aria_expanded(states_open)
+        });
+
+        let state_menu = (states_open && ops_snapshot.view != team::OpsView::Running).then(|| {
             div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
+                .flex_col()
+                .items_start()
+                .gap_1()
+                .p_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(palette.divider))
+                .bg(rgb(palette.chrome))
                 .id("team-state-filter")
                 .role(Role::Group)
                 .aria_label("State filter")
                 .children(team::StateFilter::ALL.into_iter().map(|filter| {
                     let select = selection.clone();
+                    let close = state_menu_open.clone();
                     let active = ops_snapshot.filters.state == filter;
                     desk::pill_with_context(
                         format!("team-filter-state-{}", filter.key()),
@@ -627,6 +684,7 @@ impl RenderOnce for Page {
                         28.,
                         palette,
                         Rc::new(move |cx| {
+                            close.update(cx, |open, _| *open = false);
                             select.update(cx, |state, cx| {
                                 state.ops.detail = None;
                                 state.ops.filters.state = filter;
@@ -709,14 +767,46 @@ impl RenderOnce for Page {
         });
         let empty_notice = empty_notice.flatten();
 
-        let project_chips = (!choices.is_empty()).then(|| {
+        let project_toggle = (!choices.is_empty()).then(|| {
+            let current = choices
+                .iter()
+                .find(|(id, _)| ops_snapshot.filters.project_id.as_deref() == Some(id.as_str()))
+                .map_or("All projects", |(_, name)| name.as_str());
+            let open = project_menu_open.clone();
+            desk::pill_with_context(
+                "team-filter-project-toggle".into(),
+                &format!("{current} \u{25be}"),
+                if projects_open {
+                    Tone::Primary
+                } else {
+                    Tone::Quiet
+                },
+                30.,
+                palette,
+                Rc::new(move |cx| {
+                    open.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                }),
+            )
+            .aria_expanded(projects_open)
+        });
+
+        let project_menu = projects_open.then(|| {
             let all_select = selection.clone();
+            let all_close = project_menu_open.clone();
             let all_active = ops_snapshot.filters.project_id.is_none();
             div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
+                .flex_col()
+                .items_start()
+                .gap_1()
+                .p_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(palette.divider))
+                .bg(rgb(palette.chrome))
                 .id("team-project-filter")
                 .role(Role::Group)
                 .aria_label("Project filter")
@@ -731,6 +821,7 @@ impl RenderOnce for Page {
                     28.,
                     palette,
                     Rc::new(move |cx| {
+                        all_close.update(cx, |open, _| *open = false);
                         all_select.update(cx, |state, cx| {
                             state.ops.detail = None;
                             state.ops.machine_menu_open = false;
@@ -741,6 +832,7 @@ impl RenderOnce for Page {
                 ))
                 .children(choices.iter().map(|(id, name)| {
                     let select = selection.clone();
+                    let close = project_menu_open.clone();
                     let pid = id.clone();
                     let active = ops_snapshot.filters.project_id.as_deref() == Some(id.as_str());
                     desk::pill_with_context(
@@ -750,6 +842,7 @@ impl RenderOnce for Page {
                         28.,
                         palette,
                         Rc::new(move |cx| {
+                            close.update(cx, |open, _| *open = false);
                             select.update(cx, |state, cx| {
                                 state.ops.detail = None;
                                 state.ops.machine_menu_open = false;
@@ -762,6 +855,13 @@ impl RenderOnce for Page {
         });
 
         let machine_menu = ops_snapshot.machine_menu_open.then(|| {
+            let close = selection.clone();
+            let all = Rc::new(move |cx: &mut App| {
+                close.update(cx, |state, cx| {
+                    state.ops.machine_menu_open = false;
+                    cx.notify();
+                });
+            });
             div()
                 .id("team-machine-menu")
                 .debug_selector(|| "team-machine-single-source".into())
@@ -771,11 +871,15 @@ impl RenderOnce for Page {
                 .border_1()
                 .border_color(rgb(palette.divider))
                 .bg(rgb(palette.chrome))
-                .child(line(
-                    "Team shows one runtime. A machine list is unavailable.",
-                    false,
+                .child(desk::pill_with_context(
+                    "team-machine-all".into(),
+                    "All machines \u{2713}",
+                    Tone::Quiet,
+                    28.,
                     palette,
+                    all,
                 ))
+                .child(line(&active_machine_label, false, palette))
         });
 
         let undo_bar = actionable_revision.and_then(|revision| {
@@ -850,13 +954,16 @@ impl RenderOnce for Page {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(machine_toggle)
+                            .children(
+                                project_toggle.map(|toggle| filter_dropdown(toggle, project_menu)),
+                            )
+                            .child(filter_dropdown(machine_toggle, machine_menu))
+                            .children(
+                                state_toggle.map(|toggle| filter_dropdown(toggle, state_menu)),
+                            )
                             .children(clear_filters),
                     ),
             )
-            .children(machine_menu)
-            .children(state_chips)
-            .children(project_chips)
             .children(empty_notice)
             .children(undo_bar)
             .children(
@@ -897,9 +1004,7 @@ impl RenderOnce for Page {
                     }),
             );
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let now = crate::gpui_host::shell::now_ms();
         let master_title = self
             .state
             .chat
@@ -2231,6 +2336,21 @@ fn render_shell_detail(
             }),
         ))
     });
+    let session_title = data
+        .children
+        .iter()
+        .find(|child| child.session_id == shell.owner_session_id)
+        .map(|child| safe_text(&child.title))
+        .or_else(|| {
+            (shell.owner_session_id == data.session_id)
+                .then(|| master_title.map(safe_text))
+                .flatten()
+        })
+        .unwrap_or_else(|| "Runtime sent no value".to_owned());
+    let location = match state.connection.mode {
+        Some(ui::Mode::Own) => "Local · macOS",
+        _ => "On the backend machine",
+    };
     let record = rows::record(state, shell);
     let pid_text = shell
         .pid
@@ -2293,22 +2413,29 @@ fn render_shell_detail(
         .when(!owner_is_child, |card| {
             card.child(fact("Owner", &owner, palette))
         })
+        .child(
+            fact("Session", &session_title, palette).debug_selector(|| "team-shell-session".into()),
+        )
         .child(fact("Machine", &rows::machine(state), palette))
-        .child(fact("Directory", &shell.directory, palette))
+        .child(fact("Location", location, palette))
+        .child(fact(
+            "Directory",
+            record
+                .and_then(|record| record.cwd.as_deref())
+                .unwrap_or(&shell.directory),
+            palette,
+        ))
+        .child(fact("Branch", "Runtime sends no branch", palette))
+        .child(
+            fact("Command", &command_text, palette).debug_selector(|| "team-shell-command".into()),
+        )
         .when_some(shell_bin, |card, bin| {
             card.child(fact("Shell", &bin, palette))
         })
         .child(fact("Process", &pid_text, palette))
         .child(fact("Shell ID", &shell.id, palette))
         .when_some(
-            record.and_then(|r| {
-                rows::elapsed(
-                    r,
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |time| time.as_millis() as u64),
-                )
-            }),
+            record.and_then(|r| rows::elapsed(r, crate::gpui_host::shell::now_ms())),
             |card, time| card.child(fact("Elapsed", &time, palette)),
         )
         .when_some(exit_text, |card, text| {
@@ -2529,6 +2656,17 @@ fn button(
     .font_weight(FontWeight::SEMIBOLD)
     .text_color(rgb(palette.current_ink))
     .hover(move |style| crate::gpui_host::shell::raise(style, palette))
+}
+
+fn filter_dropdown(toggle: impl IntoElement, menu: Option<gpui::Stateful<gpui::Div>>) -> gpui::Div {
+    div().relative().child(toggle).children(menu.map(|menu| {
+        div()
+            .absolute()
+            .top(px(34.))
+            .right_0()
+            .w(px(260.))
+            .child(gpui::deferred(menu.occlude()))
+    }))
 }
 
 #[cfg(test)]

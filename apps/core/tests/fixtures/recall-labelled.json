@@ -1,0 +1,415 @@
+{
+ "skills": [
+  {
+   "id": "code-reviewer",
+   "description": "Review a pull request or branch diff for defects, regressions and missing test coverage."
+  },
+  {
+   "id": "writing-test",
+   "description": "Write traceable test cases and unit tests from acceptance criteria and data rules."
+  },
+  {
+   "id": "test-data-builder",
+   "description": "Build edge-case datasets from field rules, boundary values and duplicates."
+  },
+  {
+   "id": "rust-developer",
+   "description": "Fix borrow-checker and lifetime errors, Cargo workspace features and Clippy warnings."
+  },
+  {
+   "id": "go-developer",
+   "description": "Fix goroutine leaks, data races and wrapped sentinel errors in Go services."
+  },
+  {
+   "id": "docker-containerization",
+   "description": "Write a Dockerfile, shrink images and fix Compose healthchecks."
+  },
+  {
+   "id": "release-engineering",
+   "description": "Repair GitHub Actions workflows, dependency caches and tag-driven releases."
+  },
+  {
+   "id": "cloudflare-operations",
+   "description": "Roll out Cloudflare Workers with Wrangler and trace stale edge caching."
+  },
+  {
+   "id": "sql-best-practices",
+   "description": "Tune slow queries with EXPLAIN ANALYZE, indexes, deadlocks and keyset pagination."
+  },
+  {
+   "id": "mermaid-diagram",
+   "description": "Write and repair Mermaid sequence diagrams, flowcharts and Gantt schedules."
+  },
+  {
+   "id": "secret-redaction",
+   "description": "Redact credentials, tokens and private URLs from diagnostic logs before sharing."
+  },
+  {
+   "id": "readme-writer",
+   "description": "Draft a repository README with installation and quickstart commands."
+  },
+  {
+   "id": "playwright",
+   "description": "Reproduce visual defects in a live browser, capturing screenshots and network traffic."
+  },
+  {
+   "id": "argocd",
+   "description": "Diagnose OutOfSync or Degraded GitOps applications and manifest drift."
+  },
+  {
+   "id": "workbook",
+   "description": "Create and fix spreadsheet formulas, named ranges and cross-sheet references."
+  },
+  {
+   "id": "pdf",
+   "description": "Merge, split and compare PDF files and diagnose clipped text or pagination."
+  },
+  {
+   "id": "performance-optimization",
+   "description": "Profile latency regressions, CPU spikes and heap growth with paired benchmarks."
+  },
+  {
+   "id": "security-best-practices",
+   "description": "Harden authentication, sessions, tenant isolation, CSRF and SSRF."
+  }
+ ],
+ "memories": [
+  {
+   "id": "release/local-cli-delivery",
+   "type": "Procedure",
+   "title": "Local CLI release delivery",
+   "description": "Build and install the local command line release.",
+   "tags": [
+    "release",
+    "cli",
+    "delivery"
+   ],
+   "body": "Run the release build, copy the binary over the installed one and restart the managed service."
+  },
+  {
+   "id": "troubleshooting/clippy-stale-artifacts",
+   "type": "Troubleshooting",
+   "title": "Clippy reports warnings that the source no longer has",
+   "description": "Stale artifacts keep old lint warnings.",
+   "tags": [
+    "clippy",
+    "lint"
+   ],
+   "body": "Remove the package artifacts for the edited crate, then run clippy again."
+  },
+  {
+   "id": "troubleshooting/sqlite-writer-lock",
+   "type": "Troubleshooting",
+   "title": "Database is locked during parallel writes",
+   "description": "A second writer holds the SQLite lock.",
+   "tags": [
+    "sqlite",
+    "lock"
+   ],
+   "body": "Route writes through the single writer thread and keep read snapshots short."
+  },
+  {
+   "id": "decisions/runtime-thread-per-core",
+   "type": "Decision",
+   "title": "The runtime is thread per core",
+   "description": "compio replaces tokio in workspace crates.",
+   "tags": [
+    "compio",
+    "runtime"
+   ],
+   "body": "Blocking work goes to spawn_blocking; no crate depends on tokio directly."
+  },
+  {
+   "id": "lessons/snapshot-capacity",
+   "type": "Lesson",
+   "title": "Model snapshot run fails on a full volume",
+   "description": "Check free disk before copying model weights.",
+   "tags": [
+    "snapshot",
+    "disk"
+   ],
+   "body": "A snapshot copy needs twice the weight size free."
+  },
+  {
+   "id": "troubleshooting/chrome-extension-handshake",
+   "type": "Troubleshooting",
+   "title": "Extension handshake times out",
+   "description": "The native host manifest points at a removed binary.",
+   "tags": [
+    "chrome",
+    "extension",
+    "handshake"
+   ],
+   "body": "Reinstall the native messaging manifest after moving the binary."
+  },
+  {
+   "id": "decisions/worktree-naming",
+   "type": "Constraint",
+   "title": "Worktree branches use the worktree name",
+   "description": "Every worktree has a same-named branch.",
+   "tags": [
+    "worktree",
+    "branch"
+   ],
+   "body": "Never create a detached HEAD worktree; name the branch after the directory."
+  },
+  {
+   "id": "facts/remote-relay-authority",
+   "type": "Fact",
+   "title": "The relay forwards frames only",
+   "description": "The relay has no shell or model authority.",
+   "tags": [
+    "relay",
+    "remote"
+   ],
+   "body": "Ownership is checked before a frame is forwarded."
+  },
+  {
+   "id": "troubleshooting/notarization-rejected",
+   "type": "Troubleshooting",
+   "title": "Notarization rejects the Mac app bundle",
+   "description": "A nested helper is unsigned.",
+   "tags": [
+    "notarization",
+    "macos",
+    "signing"
+   ],
+   "body": "Sign nested helpers before the outer bundle and resubmit."
+  },
+  {
+   "id": "lessons/tui-snapshot-width",
+   "type": "Lesson",
+   "title": "Terminal render tests differ by width",
+   "description": "Fixed column width keeps render tests stable.",
+   "tags": [
+    "terminal",
+    "render"
+   ],
+   "body": "Render at 100 columns in every terminal test."
+  },
+  {
+   "id": "reference/okf-bundle-layout",
+   "type": "Reference",
+   "title": "Knowledge bundle layout",
+   "description": "Where repository concepts live.",
+   "tags": [
+    "okf",
+    "knowledge"
+   ],
+   "body": "Concepts are Markdown files under feature folders with one index."
+  },
+  {
+   "id": "decisions/usage-cells-incremental",
+   "type": "Decision",
+   "title": "Usage totals are incremental cells",
+   "description": "Reads never rescan source requests.",
+   "tags": [
+    "usage",
+    "analytics"
+   ],
+   "body": "Update the cell in the write transaction and serve last good values."
+  }
+ ],
+ "prompts": [
+  {
+   "text": "release already",
+   "skill": null,
+   "memory": "release/local-cli-delivery"
+  },
+  {
+   "text": "notarization again",
+   "skill": null,
+   "memory": "troubleshooting/notarization-rejected"
+  },
+  {
+   "text": "worktree branch name?",
+   "skill": null,
+   "memory": "decisions/worktree-naming"
+  },
+  {
+   "text": "relay permissions",
+   "skill": null,
+   "memory": "facts/remote-relay-authority"
+  },
+  {
+   "text": "the build says database is locked when two jobs write at once, the sqlite lock never clears",
+   "skill": null,
+   "memory": "troubleshooting/sqlite-writer-lock"
+  },
+  {
+   "text": "clippy still shows warnings in the crate although I removed that lint from the source",
+   "skill": "rust-developer",
+   "memory": "troubleshooting/clippy-stale-artifacts"
+  },
+  {
+   "text": "the extension handshake times out after I moved the binary, check the native host manifest",
+   "skill": null,
+   "memory": "troubleshooting/chrome-extension-handshake"
+  },
+  {
+   "text": "copying the model weights failed because the volume is full during the snapshot run",
+   "skill": null,
+   "memory": "lessons/snapshot-capacity"
+  },
+  {
+   "text": "review the pull request diff on my branch for regressions before I merge it",
+   "skill": "code-reviewer",
+   "memory": null
+  },
+  {
+   "text": "our goroutine leaks when the request is cancelled and the race detector reports data races",
+   "skill": "go-developer",
+   "memory": null
+  },
+  {
+   "text": "the Dockerfile produces a huge image and the Compose healthchecks keep failing",
+   "skill": "docker-containerization",
+   "memory": null
+  },
+  {
+   "text": "GitHub Actions workflows ignore the dependency caches on every tag release",
+   "skill": "release-engineering",
+   "memory": null
+  },
+  {
+   "text": "tune this slow query, EXPLAIN ANALYZE shows a sequential scan instead of using indexes",
+   "skill": "sql-best-practices",
+   "memory": null
+  },
+  {
+   "text": "the mermaid sequence diagrams fail to parse in the flowcharts page",
+   "skill": "mermaid-diagram",
+   "memory": null
+  },
+  {
+   "text": "redact the tokens and credentials from these diagnostic logs before sharing",
+   "skill": "secret-redaction",
+   "memory": null
+  },
+  {
+   "text": "GitOps applications show OutOfSync with manifest drift since this morning",
+   "skill": "argocd",
+   "memory": null
+  },
+  {
+   "text": "latency regressions and CPU spikes appeared, profile it with paired benchmarks",
+   "skill": "performance-optimization",
+   "memory": null
+  },
+  {
+   "text": "fix the borrow-checker lifetime error that Clippy warnings hide in the Cargo workspace",
+   "skill": "rust-developer",
+   "memory": null
+  },
+  {
+   "text": "Here is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nThe notarization of the Mac app bundle was rejected because a nested helper is unsigned.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\n",
+   "skill": null,
+   "memory": "troubleshooting/notarization-rejected"
+  },
+  {
+   "text": "Here is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nHere is the context from the earlier run, nothing in this paragraph matters for the request.\nTerminal render tests differ between machines; which column width should the render use?",
+   "skill": null,
+   "memory": "lessons/tui-snapshot-width"
+  },
+  {
+   "text": "write the change and test it",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "can you check the data and write a short note about what changed",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "continue",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "looks good, go ahead",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "what is the status of the work so far",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "rename this variable to something clearer and keep the tests passing",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "add a column to the table in the settings page",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "why did the last step take so long",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "make the button text larger on the welcome screen",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "summarize the discussion about pricing for the team",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "translate the error message into Thai",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "move the helper function next to its only caller",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "update the values in the sample file with the new names",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "please do the same for the other two files",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "delete the unused import and format the file",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "how many users signed up last week",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "draft a polite reply to the customer about the delay",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "sort the list by date instead of by name",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "compare the two options and recommend one",
+   "skill": null,
+   "memory": null
+  },
+  {
+   "text": "create a new folder for the images",
+   "skill": null,
+   "memory": null
+  }
+ ]
+}

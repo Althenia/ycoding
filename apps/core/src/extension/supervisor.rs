@@ -596,7 +596,7 @@ impl Shared {
             parent.failure("Parent implementation release could not be queued");
         }
     }
-    pub(super) fn services(&self) -> Result<SessionServices, Error> {
+    pub(super) async fn services(&self) -> Result<SessionServices, Error> {
         if let Some(services) = self
             .parent_services
             .lock()
@@ -608,17 +608,21 @@ impl Shared {
         if self.parent {
             return Err(Error::Stopped);
         }
-        self.host
+        let build = self
+            .host
             .sessions
             .as_ref()
-            .and_then(|host| host.services.as_ref())
-            .ok_or(Error::Stopped)?()
+            .and_then(|host| host.services.clone())
+            .ok_or(Error::Stopped)?;
+        crate::exec::spawn_blocking(move || build())
+            .await
+            .map_err(|_| Error::Stopped)?
     }
     pub(super) async fn services_at(
         &self,
         location: &ycoding_schema::location::Ref,
     ) -> Result<SessionServices, Error> {
-        let current = self.services()?;
+        let current = self.services().await?;
         if current.runner.location() == location {
             return Ok(current);
         }

@@ -256,6 +256,19 @@ fn relay_of(system: &Read<AtRevision<SystemView>>, revision: Option<u64>) -> Rel
     Relay::Waiting
 }
 
+pub(super) fn pairing_page(
+    system: &Read<AtRevision<SystemView>>,
+    revision: Option<u64>,
+) -> Option<String> {
+    match relay_of(system, revision) {
+        Relay::Known(endpoint) => Some(format!(
+            "{}/remote/settings#screen/67",
+            endpoint.relay.trim_end_matches('/')
+        )),
+        _ => None,
+    }
+}
+
 fn directory() -> std::path::PathBuf {
     std::env::home_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -271,6 +284,15 @@ impl Desktop {
         let relay = self.account.relay.clone();
         let inbox = self.account.inbox.clone();
         let wake = self.sender.clone();
+        #[cfg(feature = "visual-fixture")]
+        if super::visual_fixture::sealed() {
+            if let Ok(mut inbox) = inbox.lock() {
+                let sample = super::visual_fixture::sample_account();
+                inbox.push((generation, Outcome::Loaded(Ok(sample))));
+            }
+            let _ = wake.try_send(HostAction::Account(Action::Arrived));
+            return;
+        }
         std::thread::spawn(move || {
             let deliver: Box<dyn Fn(Outcome)> = Box::new(move |outcome| {
                 if let Ok(mut inbox) = inbox.lock() {
@@ -310,7 +332,7 @@ impl Desktop {
         });
     }
 
-    fn read_remote_status(&mut self) -> bool {
+    pub(super) fn read_remote_status(&mut self) -> bool {
         let Some(revision) = self.state.connection.revision() else {
             return false;
         };
@@ -423,6 +445,21 @@ impl Desktop {
     }
 
     pub(super) fn account_devices(
+        &mut self,
+        manage: bool,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut App,
+        palette: ShellPalette,
+    ) -> Div {
+        let section = self.account_section(manage, compact, window, cx, palette);
+        if manage || matches!(self.account.load, Load::Ready(_)) {
+            return section;
+        }
+        section.child(registered_devices_row(None, compact, palette))
+    }
+
+    fn account_section(
         &mut self,
         manage: bool,
         compact: bool,
@@ -552,33 +589,38 @@ impl Desktop {
                 ));
             }
         };
-        section = section
-            .child(settings_pages::pref_row(
-                "Signed in",
-                format!("Account {}", overview.account),
+        section = section.child(settings_pages::pref_row(
+            "Signed in",
+            format!("Account {}", overview.account),
+            compact,
+            palette,
+            div()
+                .flex()
+                .gap_2()
+                .child(self.account_button("account-refresh", "Refresh", Action::Refresh, palette))
+                .child(self.account_button(
+                    "account-sign-out",
+                    "Sign out",
+                    Action::SignOut,
+                    palette,
+                )),
+        ));
+        if !manage {
+            section = section.child(registered_devices_row(
+                Some(overview.devices.len()),
                 compact,
                 palette,
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(self.account_button(
-                        "account-refresh",
-                        "Refresh",
-                        Action::Refresh,
-                        palette,
-                    ))
-                    .child(self.account_button(
-                        "account-sign-out",
-                        "Sign out",
-                        Action::SignOut,
-                        palette,
-                    )),
-            ))
-            .child(settings_pages::pref_heading(
-                "Registered devices",
-                false,
-                palette,
             ));
+        }
+        section = section.child(settings_pages::pref_heading(
+            if manage {
+                "Registered devices"
+            } else {
+                "Devices"
+            },
+            false,
+            palette,
+        ));
         let query = if manage {
             section = section.child(panels::field_frame(
                 self.field(SEARCH, "Search devices", "", None, window, cx),
@@ -822,8 +864,47 @@ enum Change {
     Forget,
 }
 
+fn registered_devices(count: Option<usize>) -> String {
+    count.map_or_else(
+        || "Device list not read".to_owned(),
+        |count| count.to_string(),
+    )
+}
+
+fn registered_devices_row(count: Option<usize>, compact: bool, palette: ShellPalette) -> Div {
+    settings_pages::pref_row(
+        "Registered devices",
+        "",
+        compact,
+        palette,
+        settings_pages::pref_value_badge(
+            "account-registered-devices",
+            registered_devices(count),
+            palette.secondary_ink,
+            palette,
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_code_opens_the_relays_pairing_screen_only_once_the_relay_is_reported() {
+        assert_eq!(
+            pairing_page(&status("https://relay.example"), Some(1)),
+            Some("https://relay.example/remote/settings#screen/67".into())
+        );
+        assert_eq!(pairing_page(&Read::Loading, Some(1)), None);
+        assert_eq!(pairing_page(&status("https://relay.example"), None), None);
+    }
+
+    #[test]
+    fn an_unloaded_device_list_is_not_reported_rather_than_zero() {
+        assert_eq!(super::registered_devices(None), "Device list not read");
+        assert_eq!(super::registered_devices(Some(0)), "0");
+        assert_eq!(super::registered_devices(Some(2)), "2");
+    }
+
     use super::*;
 
     fn device(id: &str, state: DeviceState) -> Device {

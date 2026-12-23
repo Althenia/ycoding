@@ -260,6 +260,7 @@ async fn operation_value(
                     prompt.resume,
                     &shared
                         .services()
+                        .await
                         .map_err(|_| v6::FailureCode::Rejected)?
                         .runner,
                 )
@@ -313,7 +314,7 @@ async fn domain_read(
     operation: v6::host_call::Operation,
 ) -> Result<JsonValue, v6::FailureCode> {
     use v6::host_call::Operation;
-    let (services, reads, current) = read_services(shared)?;
+    let (services, reads, current) = read_services(shared).await?;
     let wrapped = |data: JsonValue| {
         ObjectEncoder::new()
             .field("location", &reads.location)
@@ -699,7 +700,7 @@ fn integration_registry(
         .as_ref()
         .ok_or(v6::FailureCode::Rejected)
 }
-fn read_services(
+async fn read_services(
     shared: &Shared,
 ) -> Result<
     (
@@ -717,7 +718,10 @@ fn read_services(
         .sessions
         .as_ref()
         .ok_or(v6::FailureCode::Rejected)?;
-    let services = shared.services().map_err(|_| v6::FailureCode::Rejected)?;
+    let services = shared
+        .services()
+        .await
+        .map_err(|_| v6::FailureCode::Rejected)?;
     if services.runner.location() != &host.location {
         return Err(v6::FailureCode::Rejected);
     }

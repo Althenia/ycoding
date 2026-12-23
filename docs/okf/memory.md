@@ -52,7 +52,7 @@ The default base is `<data>/memory`, with `memory/repository/repo_<sha256>/` and
 YCoding concepts enter memory through explicit, permission-checked writes by the `memory` tool, and every write, supersede, retire, delete, restore, purge, graph export, model install and applied vacuum needs `memory_write` plus a `file_mutation` guardrail reservation on the collection root.[^memory-doc][^tool]
 A managed write needs a body, at least one source with an id and a resource, an explicit `verified` field and at least one tag, and every declared source id must be cited by a `[^id]` footnote in prose.[^memory-doc]
 The harness stamps `generated` authorship and never accepts a new verification event or a human actor from an agent.[^memory-doc]
-Harness² reflection is the one automatic writer: it records Experience concepts with `verified: []` into a separate collection under the repository's harness directory.[^memory-doc][^experience]
+No automatic path writes concepts; Harness² keeps its lessons in its own store outside memory.[^memory-doc]
 YCoding never extracts concepts from Session transcripts, and compaction summaries are never written to memory.[^memory-doc]
 
 ## Automatic Recall
@@ -79,7 +79,7 @@ Semantic ranking needs the local embedding model that the `model-install` action
 ## Related Concepts
 
 - [Cue and Recall](./cue-recall.md)
-- [Harness² Guidance Revisions](./harness.md)
+- [Harness² Lessons](./harness.md)
 - [Component Architecture and Ownership](./architecture.md)
 - [Configuration Surfaces](./configuration.md)
 

@@ -710,7 +710,7 @@ async fn run(
             return;
         }
     };
-    connection.set_pong_timeout_ms(500);
+    connection.set_pong_timeout_ms(ycoding_protocol::connection::PONG_TIMEOUT_MS);
     let mut driver = Driver {
         connection: Rc::new(RefCell::new(connection)),
         tracks_enabled,
@@ -787,105 +787,118 @@ impl Driver {
             .start(0)
             .map_err(Error::Protocol)?;
         let mut voice = voice::Tracks::new(carrier);
-        loop {
-            let has_more = loop {
-                for commands in [&commands.priority, &commands.write, &commands.read] {
-                    for command in std::iter::from_fn(|| commands.try_recv().ok()).take(REQUESTS) {
-                        match command {
-                            DriverCommand::Request(command) => self.admit(command),
-                            DriverCommand::Voice(open) => voice.open(carrier, open),
-                            DriverCommand::Track { track, reply } => {
-                                let _ = reply.send(open_track(carrier, track));
-                            }
-                            DriverCommand::SubscribeTrack { track, kind, reply } => {
-                                self.subscribe_track(carrier, track, kind, reply);
+        enum Event {
+            Command(Result<DriverCommand, async_channel::RecvError>),
+            Incoming(Incoming),
+            Wake,
+            Timer,
+        }
+        'drive: loop {
+            let queued = self
+                .connection
+                .borrow()
+                .pong_overdue(self.now())
+                .then(|| carrier.try_recv())
+                .flatten();
+            let event = 'event: {
+                if let Some(incoming) = queued {
+                    break 'event Event::Incoming(incoming);
+                }
+                let has_more = loop {
+                    for commands in [&commands.priority, &commands.write, &commands.read] {
+                        for command in
+                            std::iter::from_fn(|| commands.try_recv().ok()).take(REQUESTS)
+                        {
+                            match command {
+                                DriverCommand::Request(command) => self.admit(command),
+                                DriverCommand::Voice(open) => voice.open(carrier, open),
+                                DriverCommand::Track { track, reply } => {
+                                    let _ = reply.send(open_track(carrier, track));
+                                }
+                                DriverCommand::SubscribeTrack { track, kind, reply } => {
+                                    self.subscribe_track(carrier, track, kind, reply);
+                                }
                             }
                         }
                     }
-                }
-                let deferred_cleanup = self.cancel_abandoned()?;
-                let _ = self.drain_backlog();
-                let (flushed_any, has_more) = self.flush(carrier, stop)?;
-                if *stop.lock() {
-                    return Ok(());
-                }
-                if has_more {
-                    break true;
-                }
-                if !(deferred_cleanup && flushed_any) && !self.drain_backlog() {
-                    break false;
-                }
-            };
-            if self.connection_epoch.is_some()
-                && let Some(ready) = self.ready.take()
-            {
-                let _ = ready.send(Ok(()));
-            }
-            let timer = self
-                .connection
-                .borrow()
-                .next_deadline()
-                .into_iter()
-                .chain(
-                    self.streams
-                        .values()
-                        .filter_map(|stream| stream.cleanup_at)
-                        .map(|at| at.saturating_add(limits::DELIVERY_TIMEOUT_MS)),
-                )
-                .min();
-            enum Event {
-                Command(Result<DriverCommand, async_channel::RecvError>),
-                Incoming(Incoming),
-                Wake,
-                Timer,
-            }
-            let wait_event = async {
-                let read_command = commands.read.recv().fuse();
-                let priority_command = commands.priority.recv().fuse();
-                let write_command = commands.write.recv().fuse();
-                let resumed = carrier.send_resumed().fuse();
-                let incoming = carrier.recv().fuse();
-                let woken = wake.wait().fuse();
-                let deadline = async {
-                    if let Some(at) = timer {
-                        sleep_until(self.start + Duration::from_millis(at)).await;
-                    } else {
-                        pending::<()>().await;
+                    let deferred_cleanup = self.cancel_abandoned()?;
+                    let _ = self.drain_backlog();
+                    let (flushed_any, has_more) = self.flush(carrier, stop)?;
+                    if *stop.lock() {
+                        return Ok(());
                     }
-                }
-                .fuse();
-                pin_mut!(
-                    read_command,
-                    priority_command,
-                    write_command,
-                    incoming,
-                    woken,
-                    deadline,
-                    resumed
-                );
-                futures_util::select! {
-                    command = priority_command => Event::Command(command),
-                    command = read_command => Event::Command(command),
-                    _ = voice.progress().fuse() => Event::Wake,
-                    incoming = incoming => Event::Incoming(incoming),
-                    command = write_command => Event::Command(command),
-                    _ = woken => Event::Wake,
-                    _ = resumed => Event::Wake,
-                    _ = deadline => Event::Timer,
-                }
-            };
-            let event = if has_more {
-                match futures_util::future::select(
-                    std::pin::pin!(wait_event),
-                    std::pin::pin!(yield_now()),
-                )
-                .await
+                    if has_more {
+                        break true;
+                    }
+                    if !(deferred_cleanup && flushed_any) && !self.drain_backlog() {
+                        break false;
+                    }
+                };
+                if self.connection_epoch.is_some()
+                    && let Some(ready) = self.ready.take()
                 {
-                    futures_util::future::Either::Left((event, _)) => event,
-                    futures_util::future::Either::Right(_) => continue,
+                    let _ = ready.send(Ok(()));
                 }
-            } else {
-                wait_event.await
+                let timer = self
+                    .connection
+                    .borrow()
+                    .next_deadline()
+                    .into_iter()
+                    .chain(
+                        self.streams
+                            .values()
+                            .filter_map(|stream| stream.cleanup_at)
+                            .map(|at| at.saturating_add(limits::DELIVERY_TIMEOUT_MS)),
+                    )
+                    .min();
+                let wait_event = async {
+                    let read_command = commands.read.recv().fuse();
+                    let priority_command = commands.priority.recv().fuse();
+                    let write_command = commands.write.recv().fuse();
+                    let resumed = carrier.send_resumed().fuse();
+                    let incoming = carrier.recv().fuse();
+                    let woken = wake.wait().fuse();
+                    let deadline = async {
+                        if let Some(at) = timer {
+                            sleep_until(self.start + Duration::from_millis(at)).await;
+                        } else {
+                            pending::<()>().await;
+                        }
+                    }
+                    .fuse();
+                    pin_mut!(
+                        read_command,
+                        priority_command,
+                        write_command,
+                        incoming,
+                        woken,
+                        deadline,
+                        resumed
+                    );
+                    futures_util::select! {
+                        command = priority_command => Event::Command(command),
+                        command = read_command => Event::Command(command),
+                        _ = voice.progress().fuse() => Event::Wake,
+                        incoming = incoming => Event::Incoming(incoming),
+                        command = write_command => Event::Command(command),
+                        _ = woken => Event::Wake,
+                        _ = resumed => Event::Wake,
+                        _ = deadline => Event::Timer,
+                    }
+                };
+                if has_more {
+                    match futures_util::future::select(
+                        std::pin::pin!(wait_event),
+                        std::pin::pin!(yield_now()),
+                    )
+                    .await
+                    {
+                        futures_util::future::Either::Left((event, _)) => event,
+                        futures_util::future::Either::Right(_) => continue 'drive,
+                    }
+                } else {
+                    wait_event.await
+                }
             };
             match event {
                 Event::Command(Ok(DriverCommand::Request(command))) => self.admit(command),

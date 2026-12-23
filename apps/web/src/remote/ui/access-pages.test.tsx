@@ -6,12 +6,12 @@ const none = () => undefined
 const mac = { id: "dev_1", name: "Studio Mac", online: true }
 
 test("a paired browser starting YCoding names the real machine and runtime state and offers the workspace and sign-in", () => {
-  const html = renderToString(() => <StartYCodingView machines={[mac]} activeID="dev_1" loading={false} connected runtime="Connected" onOpen={none} onSignIn={none} onSelect={none} onPair={none} />)
-  for (const text of ["Where are you working?", "This device", "Remote", "Studio Mac", "Runtime", "Connected", "Open workspace", "Sign in"]) expect(html).toContain(text)
+  const html = renderToString(() => <StartYCodingView machines={[mac]} activeID="dev_1" loading={false} connected onOpen={none} onSignIn={none} onSelect={none} onPair={none} />)
+  for (const text of ["Where are you working?", "This device", "Remote", "Studio Mac", "Runtime", "Runtime not reported", "Open workspace", "Sign in"]) expect(html).toContain(text)
 })
 
 test("starting with no paired machine offers pairing and cannot open a workspace", () => {
-  const html = renderToString(() => <StartYCodingView machines={[]} loading={false} connected={false} runtime="Not connected" onOpen={none} onSignIn={none} onSelect={none} onPair={none} />)
+  const html = renderToString(() => <StartYCodingView machines={[]} loading={false} connected={false} onOpen={none} onSignIn={none} onSelect={none} onPair={none} />)
   expect(html).toContain("No machine is paired yet.")
   expect(html).toContain("Pair a device")
   expect(html).toMatch(/<button[^>]*disabled[^>]*>(?:(?!<\/button>).)*Open workspace/s)

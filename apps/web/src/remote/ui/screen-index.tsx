@@ -450,6 +450,7 @@ export function SuitePages(props: {
   readonly wide?: boolean
   readonly hideHeading?: boolean
   readonly centered?: boolean
+  readonly bare?: boolean
   readonly active?: boolean
   readonly class?: string
   readonly onNavigate: (screen: number) => void
@@ -524,7 +525,7 @@ export function SuitePages(props: {
     "preferences",
     ...(props.class
       ? [props.class]
-      : ["suite-page", ...(props.wide ? ["suite-page--wide"] : []), ...(props.centered ? ["suite-page--centered"] : [])]),
+      : ["suite-page", ...(props.wide ? ["suite-page--wide"] : []), ...(props.centered ? ["suite-page--centered"] : []), ...(props.bare ? ["suite-page--bare"] : [])]),
     ...(list() ? ["preferences--list"] : []),
   ].join(" ")
   return <section class={sectionClass()} aria-label={props.group}>

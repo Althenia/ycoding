@@ -58,6 +58,42 @@ pub(super) fn shows_footer_connection_for(
         && (!has_session || has_dot_thread || atelier_view == crate::atelier::View::Focus)
 }
 
+const RETRY_MODELS: &str = "footer-retry-models";
+
+fn retry_action(id: &str) -> Option<Action> {
+    matches!(id, "retry-catalog" | RETRY_MODELS).then_some(Action::RetryComposer)
+}
+
+fn footer_press(
+    sender: async_channel::Sender<Action>,
+    id: &'static str,
+    body: impl IntoElement,
+    label: String,
+    action: Action,
+) -> Stateful<Div> {
+    gpui_view::action_button_with_body(
+        id.into(),
+        body,
+        label,
+        None,
+        Rc::new(move || {
+            let _ = sender.try_send(action.clone());
+        }),
+    )
+}
+
+fn offer_model_retry(left: &mut Vec<Item>) {
+    if left
+        .iter()
+        .all(|item| item.id != "retry-catalog" && item.id != RETRY_MODELS)
+    {
+        left.insert(
+            0,
+            Item::new(RETRY_MODELS, None, "Retry models", Tone::Caution),
+        );
+    }
+}
+
 pub(super) fn visible_for_width(id: &str, width: f32) -> bool {
     match id {
         "footer-subagents" | "footer-shells" => width > 1100.,
@@ -457,7 +493,7 @@ impl Desktop {
             change.choice.as_ref().or(reported.as_ref())
         } else if selected.is_some() {
             catalog
-                .and_then(|catalog| catalog.current.as_ref())
+                .and_then(|catalog| catalog.next_choice())
                 .or(reported.as_ref())
         } else {
             self.staged_model_choice()
@@ -563,7 +599,7 @@ impl Desktop {
         let context = Action::Companion(companion::Action::Show(crate::companion::Tab::Context));
         Some(match id {
             "composer-agent" => Action::System(management::Tab::AgentsSkills),
-            "retry-catalog" => Action::RetryComposer,
+            "retry-catalog" | RETRY_MODELS => return retry_action(id),
             "retry-send" => Action::Intent(Intent::RetrySend(self.state.retry_send.clone()?)),
             "composer-model" => Action::Pane(Pane::Models),
             "composer-approval" if !session => Action::Autonomy(match self.draft.autonomy {
@@ -671,30 +707,21 @@ impl Desktop {
         } else {
             label
         };
-        let sender = self.sender.clone();
-        let button: Stateful<Div> = gpui_view::action_button_with_body(
-            item.id.into(),
-            body,
-            label,
-            None,
-            Rc::new(move || {
-                let _ = sender.try_send(action.clone());
-            }),
-        )
-        .flex()
-        .items_center()
-        .h(px(crate::presentation::tokens::STATUS_STRIP))
-        .px_0()
-        .py_0()
-        .rounded(px(0.))
-        .when(activity, |button| {
-            button.aria_expanded(
-                self.inspector_open()
-                    && self.companion.state.tab == crate::companion::Tab::Activity,
-            )
-        })
-        .hover(move |style| style.text_color(rgb(palette.ink)))
-        .focus_visible(move |style| style.rounded(px(4.)).shadow(shell::glow(palette)));
+        let button = footer_press(self.sender.clone(), item.id, body, label, action)
+            .flex()
+            .items_center()
+            .h(px(crate::presentation::tokens::STATUS_STRIP))
+            .px_0()
+            .py_0()
+            .rounded(px(0.))
+            .when(activity, |button| {
+                button.aria_expanded(
+                    self.inspector_open()
+                        && self.companion.state.tab == crate::companion::Tab::Activity,
+                )
+            })
+            .hover(move |style| style.text_color(rgb(palette.ink)))
+            .focus_visible(move |style| style.rounded(px(4.)).shadow(shell::glow(palette)));
         if item.id == "companion-context" {
             return button
                 .aria_expanded(self.companion.state.open)
@@ -782,6 +809,9 @@ impl Desktop {
             };
             if let Some(item) = feedback {
                 left.insert(usize::from(changing).min(left.len()), item);
+            }
+            if self.catalog_failed() {
+                offer_model_retry(&mut left);
             }
         }
         let connected = self.state.connection.revision().is_some();
@@ -1315,6 +1345,55 @@ mod tests {
         assert!(left.iter().all(|item| item.id != "footer-shortcuts"));
         assert_eq!(Phase::Ready.label(), "Ready");
         assert_eq!(Phase::Responding.label(), "Responding");
+    }
+
+    struct Retry(async_channel::Sender<Action>);
+
+    impl gpui::Render for Retry {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let mut left = Vec::new();
+            offer_model_retry(&mut left);
+            let item = &left[0];
+            footer_press(
+                self.0.clone(),
+                item.id,
+                div().child(item.value.clone()),
+                item.text(),
+                retry_action(item.id).unwrap(),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_retry_models_in_the_footer_retries_the_model_list(cx: &mut gpui::TestAppContext) {
+        let (sender, receiver) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| Retry(sender));
+        let retry = cx.debug_bounds(RETRY_MODELS).unwrap();
+        cx.simulate_click(retry.center(), Default::default());
+        let actions: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert!(matches!(actions.as_slice(), [Action::RetryComposer]));
+    }
+
+    #[test]
+    fn a_failed_model_list_offers_one_retry_that_a_discovery_retry_replaces() {
+        let mut left = Vec::new();
+        offer_model_retry(&mut left);
+        offer_model_retry(&mut left);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, RETRY_MODELS);
+        assert_eq!(left[0].value, "Retry models");
+        let mut discovery = vec![Item::new(
+            "retry-catalog",
+            None,
+            "Retry discovery",
+            Tone::Caution,
+        )];
+        offer_model_retry(&mut discovery);
+        assert_eq!(discovery.len(), 1);
     }
 
     #[test]

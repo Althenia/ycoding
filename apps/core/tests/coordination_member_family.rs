@@ -635,15 +635,21 @@ async fn phase_recovered_child_question(family: &Family, runtimes: &Runtimes) {
         })
     }).unwrap().wait().unwrap();
     let runtime = &runtimes.runtime;
-    let remove = || {
-        runtime.remove(
-            &family.master,
-            coordination::runtime::MemberInput {
-                session_id: member_id.clone(),
-            },
-            Some(&family.group),
-        )
+    let (request, _, waiting) = family.ask_permission("per_recovered", &child_id).await;
+    let child_task = || {
+        use std::ops::Bound::Unbounded;
+        family
+            .fixture
+            .store
+            .snapshot()
+            .unwrap()
+            .scan::<TaskTable>(Unbounded, Unbounded, 32)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.session_id == "ses_recovered_child".into())
+            .unwrap()
     };
+    let asked = child_task();
     let member = runtime
         .roster(&family.master)
         .await
@@ -652,37 +658,37 @@ async fn phase_recovered_child_question(family: &Family, runtimes: &Runtimes) {
         .into_iter()
         .find(|row| row.session_id == member_id)
         .unwrap();
-    assert!(remove().await.is_err());
     let listed = member.pending.iter().any(|q| {
         q.request_id.as_str() == Some("qst_fixture")
             && q.request_session_id.as_ref() == Some(&child_id)
     });
-    family
-        .fixture
-        .store
-        .submit(|tx| {
-            let mut child = task("ses_recovered_child", "ses_recovered", "completed");
-            child.revision = 2;
-            TaskTable::put(tx, &child)
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
-    let settled = runtime
-        .roster(&family.master)
-        .await
-        .unwrap()
-        .members
-        .into_iter()
-        .find(|row| row.session_id == member_id)
-        .unwrap();
-    assert!(settled.pending.is_empty());
-    let detached = remove().await;
     assert!(
-        listed && detached.is_ok(),
-        "listed question: {listed}, detach after settlement: {detached:?}"
+        listed,
+        "the Master sees the descendant's question while the member is attached"
+    );
+    let removed = runtime
+        .remove(
+            &family.master,
+            coordination::runtime::MemberInput {
+                session_id: member_id.clone(),
+            },
+            Some(&family.group),
+        )
+        .await
+        .unwrap();
+    assert!(removed.removed, "waiting descendants are not running work");
+    assert_eq!(
+        child_task(),
+        asked,
+        "removal leaves the descendant's question unanswered on its task"
+    );
+    assert!(
+        family.permissions.snapshot(&request.id).is_some(),
+        "removal leaves the descendant's permission request open"
     );
     assert_eq!(runtimes.sessions.pending_list(&member_id).unwrap().len(), 1);
+    family.permissions.cancel(&request.id);
+    assert!(!joined(waiting).await);
 }
 
 #[path = "coordination_member_family/detach.rs"]

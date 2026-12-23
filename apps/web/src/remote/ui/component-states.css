@@ -559,3 +559,19 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.component-state__subhead {
+  margin: var(--yc-space-4) 0 var(--yc-space-2);
+  font-size: var(--yc-size-lg);
+  font-weight: 560;
+}
+
+.component-state__more > summary {
+  min-block-size: var(--yc-hit-min);
+  padding-block: var(--yc-space-3);
+  color: var(--yc-ink-secondary);
+}
+
+.component-state__slot {
+  text-transform: capitalize;
+}

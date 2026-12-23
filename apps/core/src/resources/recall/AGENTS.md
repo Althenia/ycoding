@@ -16,12 +16,15 @@ Not here: eligibility, permissions, budgets, injection and receipts (`apps/core/
 | --- | --- |
 | `document.rs` | `Document`, `Kind`, `Scope`, `Fields`, `Lifecycle` (the engine's only input type) |
 | `candidate.rs` | `Query`, `Candidate`, `Method`, `Reason`, `Retrieval`, `Signals`, `Budget` |
+| `event.rs` | Tool events, the one error normalizer, lesson matching and the `Lessons` interface that Harness² implements |
 | `analysis.rs` | The `cue` analyzer, its `REVISION`, the stop-word list |
 | `markdown.rs` | Heading-aware chunking and chunk hashes |
 | `index.rs` | Tantivy schema, field boosts, `sync`, exact-match tiers, corruption handling |
 | `semantic.rs`, `vectors.rs` | Embedding queue and model load; the `CUEVEC01` vector cache |
 | `provision.rs` | The model pin, SHA-256 verification, the explicit download |
 | `hybrid.rs` | `Retriever`, `Calibration`, gates, `rrf_score` |
+| `event.rs` | Tool events, error normalization and the Harness² `Lessons` contract |
+| `evidence.rs` | The strong-evidence rule, short-prompt names and long-prompt pieces |
 | `error.rs` | Engine errors |
 
 ## Rules

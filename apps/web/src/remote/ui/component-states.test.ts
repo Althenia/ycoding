@@ -388,7 +388,7 @@ describe("component-states model (screens 130-135)", () => {
     expect(writes).toEqual(["Compact"])
   })
 
-  test("#131 maps text-size range indices strictly and keeps #132/#134 free of mock state switches", () => {
+  test("#131 maps text-size range indices strictly and keeps live #132/#134 readouts free of mock state switches and names the sample ones as examples", () => {
     expect(COMPONENT_TEXT_SIZES).toEqual(["Small", "Default", "Large"])
     expect(textSizeFromRangeIndex(0)).toBe("Small")
     expect(textSizeFromRangeIndex(1)).toBe("Default")
@@ -414,6 +414,10 @@ describe("component-states model (screens 130-135)", () => {
     expect(source).toContain('aria-label="Live composer state"')
     expect(source).toContain('data-action="retry-held-send"')
     expect(source).toContain('data-action="dismiss-held-send"')
+    expect(source).toContain('aria-label="Example recovery state"')
+    expect(source).toContain('aria-label="Example composer state"')
+    expect(source).toContain("Sample states. They do not describe this connection.")
+    expect(source).toContain("Sample states. Nothing here is sent.")
   })
 
   test("v3 full-page suite shell renders searchable left rail, removes helper prose and number prefixes, and defines cyan/rose tokens", () => {

@@ -327,3 +327,4 @@
   .sheet.board-sheet:is([data-related], [data-selected]), .board-sheet__actions [aria-pressed="true"] { border-color:Highlight; }
   .minimap__sheet[data-selected] { stroke:Highlight; }
 }
+.board-inspection .overlay__body { padding: 0; }

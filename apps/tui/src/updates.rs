@@ -148,7 +148,10 @@ pub(crate) fn open(app: &mut App) {
             let mut confirm = Confirm::new(
                 format!("Update YCoding to v{version}?"),
                 "Install update",
-                "Verify and install the local release. Running Sessions stay open. Reopen YCoding after work finishes to use it.",
+                format!(
+                    "Installed · v{}. Verify and install the local release. Running Sessions stay open. Reopen YCoding after work finishes to use it.",
+                    crate::launch::VERSION
+                ),
             );
             confirm.confirm = false;
             app.modal = Modal::Update(confirm);
@@ -207,6 +210,24 @@ pub(crate) fn settle(app: &mut App, result: io::Result<Outcome>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_install_prompt_names_the_installed_and_the_offered_version() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/tmp/ycoding/updates".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        app.updates = Updates::Available("9.9.9".into());
+        open(&mut app);
+        let Modal::Update(confirm) = &app.modal else {
+            panic!("no install prompt")
+        };
+        assert!(confirm.title.contains("v9.9.9"));
+        assert!(confirm.message.contains(crate::launch::VERSION));
+    }
 
     #[test]
     fn automatic_update_checks_respect_global_preferences_and_fail_closed() {

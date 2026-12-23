@@ -158,6 +158,9 @@
 .review-box__list { display: grid; gap: var(--yc-space-1); max-block-size: 50dvh; overflow: auto; margin: 0; padding: 0; list-style: none; }
 .review-box__list button { display: grid; gap: var(--yc-space-1); inline-size: 100%; min-block-size: var(--yc-hit-min); padding: var(--yc-space-3); border: 0; border-radius: var(--yc-radius-control); background: transparent; color: var(--yc-ink); text-align: start; overflow-wrap: anywhere; }
 .review-box__list button[aria-pressed="true"] { background: var(--yc-accent-tonal); }
+.review-box__list button { grid-template-columns: auto minmax(0, 1fr); column-gap: var(--yc-space-3); align-items: center; }
+.review-box__list .review-box__icon { grid-row: 1 / span 2; color: var(--yc-accent-graphic); }
+.review-box__list button > :is(strong, span:last-child) { grid-column: 2; }
 .review-box__list button span { color: var(--yc-ink-secondary); font-size: var(--yc-size-xs); }
 .review-box__details { min-inline-size: 0; }
 .review-box__back { margin-block-end: var(--yc-space-3); }

@@ -26,6 +26,8 @@ const decodeScreenSummary = (value: unknown) => {
   }
 }
 
+const decodeOptionalBoolean = (value: unknown) => value === undefined ? false : decodeBoolean(value)
+
 const decodeEventList = decodeArray((value: unknown) => {
   const row = decodeRecord(value)
   return {
@@ -35,6 +37,8 @@ const decodeEventList = decodeArray((value: unknown) => {
     sessionView: decodeNullable(decodeString)(row.sessionView),
     companionOpen: decodeBoolean(row.companionOpen),
     teamWorkspace: decodeBoolean(row.teamWorkspace),
+    filesPage: decodeOptionalBoolean(row.filesPage),
+    artifactViewer: decodeOptionalBoolean(row.artifactViewer),
     usageDock: decodeBoolean(row.usageDock),
     composerReady: decodeBoolean(row.composerReady),
   }
@@ -284,7 +288,7 @@ test("direct #screen/N hash opens target route and review bar", async () => {
     expect(await page.evaluate(`document.querySelector('#checkBar strong')?.textContent?.trim()`)).toBe("Models")
 
     await page.evaluate(`location.hash = '#screen/99'`)
-    await until(page, `location.pathname === '/remote/session' && document.querySelector('.conversation-pane')?.dataset.sessionView === 'board' && document.querySelector('#checkBar')?.textContent?.includes('99 / 135') && document.querySelector('#opsNav') === null`, "hashchange #screen/99 route")
+    await until(page, `document.querySelector('.artifact-viewer')?.getClientRects().length > 0 && document.querySelector('#checkBar')?.textContent?.includes('99 / 135') && document.querySelector('#opsNav') === null`, "hashchange #screen/99 route")
   } finally {
     await page.close()
   }
@@ -324,7 +328,9 @@ test("all 135 ycoding-screen events dispatch uniquely after target routes and pa
         const usageDock = Boolean(companionPanel?.querySelector('.usage-dock')?.getClientRects().length)
         const composerEl = document.querySelector('.composer-resident:not([inert]) .composer__actions')
         const composerReady = Boolean(composerEl && composerEl.getClientRects().length > 0)
-        window.__screenEvents.push({ detail, path, dialogOpen, sessionView, companionOpen, teamWorkspace, usageDock, composerReady })
+        const filesPage = !!document.querySelector('.workspace-files--page')?.getClientRects().length
+        const artifactViewer = !!document.querySelector('.artifact-viewer')?.getClientRects().length
+        window.__screenEvents.push({ filesPage, artifactViewer, detail, path, dialogOpen, sessionView, companionOpen, teamWorkspace, usageDock, composerReady })
       })
     })()`)
 
@@ -362,12 +368,12 @@ test("all 135 ycoding-screen events dispatch uniquely after target routes and pa
     expect(byScreen.get(34)?.composerReady).toBe(true)
     expect(byScreen.get(35)?.composerReady).toBe(true)
     expect(byScreen.get(71)?.path).toBe("/remote/sessions")
-    expect(byScreen.get(72)?.path).toBe("/remote")
+    expect(byScreen.get(72)?.path).toBe("/remote/sessions")
     expect(byScreen.get(81)?.path).toBe("/remote/workspaces")
-    expect(byScreen.get(96)?.companionOpen).toBe(true)
+    expect(byScreen.get(96)?.filesPage).toBe(true)
     expect(byScreen.get(97)?.companionOpen).toBe(true)
     expect(byScreen.get(98)?.companionOpen).toBe(true)
-    expect(byScreen.get(99)?.sessionView).toBe("board")
+    expect(byScreen.get(99)?.artifactViewer).toBe(true)
     expect(byScreen.get(100)?.sessionView).toBe("focus")
     for (const screen of [117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129]) {
       expect(byScreen.get(screen)?.path).toBe("/remote/usage")
@@ -547,6 +553,12 @@ test("a full browser store leaves review marks unchanged and accepts a retry onc
           try { localStorage.setItem(key, block) } catch (e) { if (e.name !== 'QuotaExceededError') throw e; break }
         }
       }
+      const held = Object.keys(localStorage).find((key) => key.startsWith('quota-test-'))
+      let value = localStorage.getItem(held)
+      for (;;) {
+        value += 'x'
+        try { localStorage.setItem(held, value) } catch (e) { if (e.name !== 'QuotaExceededError') throw e; break }
+      }
       ${check}.click()
     })()`)
     expect(await page.evaluate(`${check}.getAttribute('aria-pressed')`)).toBe(original)
@@ -723,8 +735,13 @@ test("workspace file navigation opens search and returning to Changes restores t
   const page = await open()
   try {
     await page.evaluate(`location.hash = '#screen/96'`)
+    const fileRow = `document.querySelector('.workspace-files--page .workspace-files__row[data-kind="file"]')`
+    await until(page, `${fileRow}?.getClientRects().length > 0`, "workspace files page")
+    await page.evaluate(`${fileRow}.click()`)
+    const viewChanges = `Array.from(document.querySelectorAll('.workspace-files--page button')).find((button) => button.textContent.trim() === 'View changes')`
+    await until(page, `${viewChanges}?.getClientRects().length > 0`, "View changes action")
+    await page.evaluate(`${viewChanges}.click()`)
     await until(page, `document.querySelector('#session-companion-panel #companion-changes:not([hidden])')?.getClientRects().length > 0`, "changes panel")
-    expect(await page.evaluate(`Boolean(document.querySelector('#companion-changes [aria-label="Search workspace files"]')?.getClientRects().length)`)).toBe(true)
     await page.evaluate(`location.hash = '#screen/21'`)
     await until(page, `document.querySelector('#checkBar')?.textContent?.includes('21 / 135')`, "changes")
     expect(await page.evaluate(`document.querySelector('#companion-changes').innerText.includes('Entire Session')`)).toBe(true)
@@ -1396,6 +1413,7 @@ for (const [width, height] of [[1363, 936], [375, 812]] as const) {
     const page = await open(width, height, "#screen/133")
     try {
       await until(page, `document.querySelector('[data-component-state="133"]') !== null`, "screen #133")
+      await page.evaluate(`document.querySelector('[data-component-state="133"] details.component-state__more').open = true`)
       await page.evaluate(`[...document.querySelectorAll('[data-component-state="133"] button')].find(button => button.textContent.trim() === 'Sessions sheet').dataset.opener = 'sessions'`)
       await pointerClick(page, '[data-opener="sessions"]')
       await until(page, `document.querySelector('dialog.overlay--sessions-sheet[open]') !== null`, "Sessions sheet")

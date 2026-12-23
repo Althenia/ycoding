@@ -21,6 +21,21 @@ use ycoding_core::ycoding_schema::{location, session};
 use ycoding_core::ycoding_store::Client;
 use ycoding_protocol::connection::Budgets;
 
+pub(crate) async fn off_core<I, T>(
+    resolver: &Arc<dyn Fn(&I) -> Result<T, String> + Send + Sync>,
+    input: &I,
+) -> Result<T, String>
+where
+    I: Clone + Send + Sync + 'static,
+    T: Send + 'static,
+{
+    let resolver = Arc::clone(resolver);
+    let input = input.clone();
+    ycoding_core::exec::spawn_blocking(move || resolver(&input))
+        .await
+        .map_err(|_| "Location resolver worker failed".to_owned())?
+}
+
 #[derive(Clone)]
 pub struct Identity {
     pub version: String,
@@ -70,6 +85,7 @@ pub struct Core {
     pub telemetry: ycoding_core::telemetry::Service,
     pub keep_awake: ycoding_core::platform::keep_awake::Service,
     pub switches: Arc<ycoding_core::resources::switches::Switches>,
+    pub launch_mode: crate::launch::Mode,
     pub provider_usage: Option<ProviderUsageResolver>,
     pub(crate) refresh_quota_schedule: Option<QuotaScheduleReload>,
     pub retention: Retention,
@@ -207,6 +223,7 @@ impl Core {
             telemetry: ycoding_core::telemetry::Service::new(client.clone(), retention.clone()),
             keep_awake: ycoding_core::platform::keep_awake::Service::new(),
             switches: Default::default(),
+            launch_mode: crate::launch::Mode::Default,
             provider_usage: None,
             refresh_quota_schedule: None,
             retention,
@@ -284,16 +301,18 @@ pub struct DestinationServices {
 }
 
 impl Core {
-    pub fn session_services(
+    pub async fn session_services(
         &self,
         location: &crate::LocationServices,
     ) -> Result<(CatalogServices, SessionServices), crate::dispatch::Failure> {
-        let catalogs = self.catalogs.as_ref().ok_or_else(|| {
+        let resolver = self.catalogs.as_ref().ok_or_else(|| {
             crate::dispatch::Failure::Unavailable(
                 "Location catalog services are not composed".into(),
             )
-        })?(&location.info)
-        .map_err(crate::dispatch::Failure::Unavailable)?;
+        })?;
+        let catalogs = off_core(resolver, &location.info)
+            .await
+            .map_err(crate::dispatch::Failure::Unavailable)?;
         let services = catalogs.session.clone().ok_or_else(|| {
             crate::dispatch::Failure::Unavailable(
                 "Location Session ingress services are not composed".into(),

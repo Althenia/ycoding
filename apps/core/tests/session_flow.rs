@@ -572,13 +572,14 @@ async fn user_reply_exhaustion_waits_only_for_an_outstanding_goal_dependency() {
             }
             _ => {}
         }
-        let (endpoint, requests, _server) = server(vec![EMPTY, final_reply, TEXT]).await;
+        let (endpoint, requests, _server) =
+            server(vec![EMPTY, EMPTY, EMPTY, final_reply, TEXT]).await;
         world.place(&directory, &endpoint, registry());
         within(world.execution.resume(&id)).await.unwrap();
         within(world.execution.await_idle(&id)).await;
         let types = event_types(&world.client, &name);
         let goal = autonomy.get(&id).unwrap().goal.unwrap();
-        assert_eq!(requests.len(), if wait.is_some() { 2 } else { 3 }, "{case}");
+        assert_eq!(requests.len(), if wait.is_some() { 4 } else { 5 }, "{case}");
         assert_eq!(count(&types, "session.tool.called"), 0);
         assert_eq!(count(&types, "session.work.completed"), 0);
         assert_eq!(
@@ -1354,9 +1355,9 @@ async fn test012_settlement_table_exactly_one_terminal_per_step() {
     }
     for (replies, steps, attempts) in [
         (
-            vec![Reply::Status(200, MALFORMED), Reply::Status(200, MALFORMED)],
-            2,
-            2,
+            (0..4).map(|_| Reply::Status(200, MALFORMED)).collect(),
+            4,
+            4,
         ),
         (
             (0..10)

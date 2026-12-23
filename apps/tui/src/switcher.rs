@@ -13,12 +13,13 @@ use compio::time::timeout;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 use ycoding_client::{Client, Error, Location, Scope};
 
-const TITLE: &str = "Switch session";
+const TITLE: &str = "Session library";
+const TABS: [&str; 3] = ["Recent", "Archived", "Removed"];
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 const SLOT: Color = crate::chrome::SUCCESS;
 const HINTS: [(&str, &str); 4] = [
@@ -116,10 +117,14 @@ pub(crate) struct State {
     renaming: Option<String>,
     search: Option<(String, Result<Vec<Value>, String>)>,
     search_serial: u64,
+    tab: u8,
+    pub(crate) managing: Option<String>,
     pinned: Vec<Value>,
     roots: Vec<Value>,
     waiting: BTreeSet<String>,
     running: BTreeSet<String>,
+    activity_at: Option<u64>,
+    defaults: BTreeMap<Place, Result<Defaults, ()>>,
     live_running: BTreeSet<String>,
     activity_changes: Option<BTreeSet<String>>,
     pub dot_threads: Vec<DotThreadSummary>,
@@ -157,12 +162,23 @@ pub(crate) struct Activity {
     pub waiting: Option<BTreeSet<String>>,
     pub running: Option<BTreeSet<String>>,
     pub dot_threads: Option<Vec<DotThreadSummary>>,
+    pub defaults: BTreeMap<Place, Result<Defaults, ()>>,
+}
+
+pub(crate) type Place = (String, Option<String>);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Defaults {
+    pub model: Option<Value>,
+    pub agents: Vec<Value>,
 }
 
 pub(crate) enum Next {
     None,
     Submit(usize),
     Op(Op),
+    New,
+    Manage(String),
 }
 
 pub(crate) fn open(app: &mut App) {
@@ -534,12 +550,125 @@ pub(crate) fn sessions<'a>(app: &'a App, filter: &str) -> Vec<(&'a Value, &'stat
             && session["parentID"].is_null()
             && session["origin"] != "dots-unattributed"
     })
+    .filter(|(_, category)| {
+        !filter.is_empty()
+            || match app.switcher.tab {
+                0 => !matches!(*category, "Archived" | "Removed"),
+                1 => *category == "Archived",
+                _ => *category == "Removed",
+            }
+    })
     .collect()
 }
 
 fn waiting(app: &App, session: &Value) -> bool {
     session["time"]["archived"].is_null()
         && field(session, "id").is_some_and(|id| app.switcher.waiting.contains(id))
+}
+
+pub(crate) struct Workload {
+    pub(crate) read_at: u64,
+    pub(crate) running: Vec<(String, String)>,
+    pub(crate) waiting: usize,
+}
+
+pub(crate) fn workload(app: &App) -> Option<Workload> {
+    let read_at = app.switcher.activity_at?;
+    let known = |id: &str| {
+        app.switcher
+            .roots
+            .iter()
+            .chain(&app.list)
+            .chain(&app.switcher.pinned)
+            .find(|session| field(session, "id") == Some(id))
+    };
+    Some(Workload {
+        read_at,
+        running: app
+            .switcher
+            .running
+            .iter()
+            .map(|id| match known(id) {
+                Some(session) => (
+                    crate::terminal::safe(title(session)),
+                    model_in_use(app, session),
+                ),
+                None => (crate::terminal::safe(id), "loading model".to_owned()),
+            })
+            .collect(),
+        waiting: app.switcher.waiting.len(),
+    })
+}
+
+fn route_label(model: &Value) -> Option<String> {
+    let mut route = format!("{}/{}", field(model, "providerID")?, field(model, "id")?);
+    for key in ["variant", "profile"] {
+        if let Some(value) = field(model, key) {
+            route.push_str(" · ");
+            route.push_str(value);
+        }
+    }
+    Some(crate::terminal::safe(&route))
+}
+
+fn session_place(session: &Value) -> Option<Place> {
+    let location = &session["location"];
+    Some((
+        field(location, "directory")?.to_owned(),
+        field(location, "workspaceID").map(str::to_owned),
+    ))
+}
+
+fn model_in_use(app: &App, session: &Value) -> String {
+    if let Some(route) = route_label(&session["model"]) {
+        return route;
+    }
+    let defaults = match session_place(session).and_then(|place| app.switcher.defaults.get(&place))
+    {
+        None => return "loading default model".to_owned(),
+        Some(Err(())) => return "default model failed to load".to_owned(),
+        Some(Ok(defaults)) => defaults,
+    };
+    let agent = match field(session, "agent") {
+        Some(id) => defaults
+            .agents
+            .iter()
+            .find(|agent| field(agent, "id") == Some(id)),
+        None => defaults.agents.iter().find(|agent| {
+            agent["mode"] != "subagent"
+                && agent["hidden"] != true
+                && field(agent, "id") != Some("btw")
+        }),
+    };
+    agent
+        .and_then(|agent| route_label(&agent["model"]))
+        .or_else(|| defaults.model.as_ref().and_then(route_label))
+        .map_or_else(
+            || "no default model set".to_owned(),
+            |route| format!("{route} · default"),
+        )
+}
+
+async fn defaults_at(client: &Client, (directory, workspace_id): Place) -> Result<Defaults, ()> {
+    let location = Location {
+        directory,
+        workspace_id,
+    };
+    let read = |operation: &'static str| {
+        wire::read(
+            client,
+            operation,
+            Scope::Location(location.clone()),
+            json!({"query":{}}),
+        )
+    };
+    let (model, agents) = futures_util::join!(read("model.default"), read("agent.list"));
+    let mut model = model.map_err(|_| ())?;
+    let mut agents = agents.map_err(|_| ())?;
+    Ok(Defaults {
+        model: Some(model["data"]["selection"].take()).filter(Value::is_object),
+        agents: std::mem::take(agents["data"].as_array_mut().ok_or(())?),
+    })
 }
 
 pub(crate) fn moving(app: &App) -> bool {
@@ -566,6 +695,28 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     let target = sessions(app, &filter)
         .get(select.selected)
         .map(|(session, _)| (*session).clone());
+    match key {
+        Key::Tab | Key::BackTab if filter.is_empty() => {
+            let step = if key == Key::Tab { 1 } else { TABS.len() - 1 };
+            app.switcher.tab = ((usize::from(app.switcher.tab) + step) % TABS.len()) as u8;
+            app.switcher.deleting = None;
+            if let Modal::Sessions(select) = &mut app.modal {
+                select.selected = 0;
+                select.offset = 0;
+            }
+            return Next::None;
+        }
+        Key::Ctrl('t') => {
+            app.modal = Modal::None;
+            return Next::New;
+        }
+        Key::Ctrl('o') => {
+            if let Some(id) = target.as_ref().and_then(|session| field(session, "id")) {
+                return Next::Manage(id.to_owned());
+            }
+        }
+        _ => {}
+    }
     let deleting = app.switcher.deleting.take();
     let id = target
         .as_ref()
@@ -615,7 +766,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         (None, ..) => {
             let options = options(app, &filter, crate::session::epoch_millis());
             let view = view(&options);
-            let viewport = dialog::viewport(Layout::Dialog, size, &view);
+            let viewport = dialog::viewport(Layout::Page, size, &view);
             let Modal::Sessions(select) = &mut app.modal else {
                 return Next::None;
             };
@@ -878,7 +1029,30 @@ async fn activity(client: &Client, mut known: Vec<Value>) -> Activity {
     };
     let waiting = ids_of(waiting);
     let running = ids_of(running);
+    let places = running
+        .iter()
+        .flatten()
+        .filter_map(|id| {
+            roots
+                .iter()
+                .find(|root| field(root, "id") == Some(id.as_str()))
+        })
+        .filter(|root| route_label(&root["model"]).is_none())
+        .filter_map(session_place)
+        .collect::<BTreeSet<_>>();
+    let defaults = futures_util::future::join_all(places.into_iter().map(|place| async move {
+        let read = timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            defaults_at(client, place.clone()),
+        )
+        .await;
+        (place, read.unwrap_or(Err(())))
+    }))
+    .await
+    .into_iter()
+    .collect();
     Activity {
+        defaults,
         pinned,
         roots,
         waiting,
@@ -1022,9 +1196,15 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
                     app.switcher.live_running = running.clone();
                 }
                 app.switcher.running = running;
+                app.switcher.activity_at = Some(crate::session::epoch_millis());
             }
             if let Some(dot_threads) = activity.dot_threads {
                 app.switcher.dot_threads = dot_threads;
+            }
+            for (place, read) in activity.defaults {
+                if read.is_ok() || !matches!(app.switcher.defaults.get(&place), Some(Ok(_))) {
+                    app.switcher.defaults.insert(place, read);
+                }
             }
             false
         }
@@ -1235,12 +1415,28 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
         .transcript
         .clock
         .unwrap_or_else(crate::session::epoch_millis);
-    let options = options(app, &select.filter.text(), now);
+    let machine = machine(app);
+    let mut options = options(app, &select.filter.text(), now);
+    let list_size = if size.0 >= PREVIEW_COLUMNS && !options.is_empty() {
+        (size.0 - PREVIEW_PANE, size.1)
+    } else {
+        size
+    };
+    for (option, (session, _)) in options.iter_mut().zip(sessions(app, &select.filter.text())) {
+        let id = field(session, "id");
+        if id.is_none_or(|id| {
+            app.switcher.deleting.as_deref() != Some(id)
+                && !app.switcher.deleting_in_flight.contains(id)
+        }) {
+            name_machine(option, &machine, list_size);
+        }
+    }
     let view = view(&options);
-    let mut panel = dialog::select_panel(TITLE, select, &options, &view, size, Layout::Dialog);
-    let room = dialog::bounded_height(size.1, size.1);
+    let mut panel = dialog::select_panel(TITLE, select, &options, &view, list_size, Layout::Page);
+    let room = dialog::page_geometry(size).3;
     let width = panel.width;
     let blank = || dialog::row(width, Vec::new());
+    let mut key_bar = false;
     if options.is_empty() {
         let (message, ink) = empty(app, &select.filter.text());
         panel.lines.truncate(dialog::LIST_TOP);
@@ -1251,13 +1447,25 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
         ]);
     } else {
         panel.lines.pop();
-        decorate(app, select, &options, &view, &mut panel, size, now);
+        key_bar = !decorate(app, select, &options, &view, &mut panel, list_size, now);
     }
     panel
         .lines
         .extend([hints(app, width, !options.is_empty()), blank(), blank()]);
+    if key_bar {
+        let at = panel.lines.len() - 2;
+        panel.lines[at] = dialog::row(
+            width,
+            vec![
+                (6, "ctrl+o".into(), style(TEXT, PANEL, false)),
+                (13, "Manage".into(), style(SUBDUED, PANEL, false)),
+                (21, "enter".into(), style(TEXT, PANEL, false)),
+                (27, "Open".into(), style(SUBDUED, PANEL, false)),
+            ],
+        );
+    }
     panel.lines.truncate(room);
-    if size.0 >= 136
+    if size.0 >= PREVIEW_COLUMNS
         && let Some(&chosen) = view.order.get(select.selected)
         && let Some((session, category)) = sessions(app, &select.filter.text()).get(chosen)
         && let Some(id) = field(session, "id")
@@ -1273,13 +1481,93 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
             title(session),
             &[
                 ("STATE", state(app, id)),
+                ("PROJECT", &project(directory)),
+                ("MACHINE", &machine),
+                ("SESSION", &short_session_id(id)),
                 ("WORKSPACE", directory),
                 ("UPDATED", &updated),
                 ("GROUP", category),
             ],
         );
     }
-    panel.centered(size)
+    tabs(app, &mut panel);
+    panel.paged(size)
+}
+
+const PREVIEW_COLUMNS: usize = 136;
+const PREVIEW_PANE: usize = 44;
+
+fn machine(app: &App) -> String {
+    let host = crate::manage::host(app);
+    dialog::truncate(host.strip_suffix(".local").unwrap_or(&host), 20)
+}
+
+fn project(directory: &str) -> String {
+    std::path::Path::new(directory).file_name().map_or_else(
+        || directory.to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+fn short_session_id(id: &str) -> String {
+    let count = id.chars().count();
+    if count <= 12 {
+        return id.to_owned();
+    }
+    let tail: String = id.chars().skip(count - 8).collect();
+    format!("…{tail}")
+}
+
+fn name_machine(option: &mut SelectOption, machine: &str, size: (usize, usize)) {
+    let sheet = dialog::page_geometry(size).2;
+    let (content, right) = dialog::pane(sheet).map_or_else(
+        || (sheet, sheet.saturating_sub(4)),
+        |list| (list, list.saturating_sub(1)),
+    );
+    let footer = terminal::cell_width(&option.footer);
+    let end = right.saturating_sub(footer);
+    let state = option.description.take().unwrap_or_default();
+    let named = if state.is_empty() {
+        machine.to_owned()
+    } else {
+        format!("{state} · {machine}")
+    };
+    let needed = terminal::cell_width(&named);
+    let start = (6 + terminal::cell_width(&option.title) + 2).max(content * 2 / 5);
+    if start + needed < end {
+        option.description = Some(named);
+    } else if size.0 >= PREVIEW_COLUMNS {
+        option.description = Some(state);
+    } else {
+        let room = end.saturating_sub(needed + 9).max(8);
+        option.title = terminal::trim_cells(&option.title, room);
+        option.description = Some(named);
+    }
+}
+
+fn tabs(app: &App, panel: &mut Panel) {
+    let mut cells = Vec::new();
+    let mut at = 3;
+    for (index, name) in TABS.iter().enumerate() {
+        let active = usize::from(app.switcher.tab) == index;
+        let ink = if active {
+            style(TEXT, SELECTED, true)
+        } else {
+            style(SUBDUED, PANEL, false)
+        };
+        cells.push((at, format!(" {name} "), ink));
+        at += name.len() + 3;
+    }
+    cells.push((at + 2, "New chat ctrl+t".into(), style(TEXT, PANEL, true)));
+    cells.push((
+        at + 20,
+        "tab switches · this machine only".into(),
+        style(SUBDUED, PANEL, false),
+    ));
+    let width = panel.width;
+    if let Some(line) = panel.lines.first_mut() {
+        *line = dialog::row(width, cells);
+    }
 }
 
 fn empty(app: &App, filter: &str) -> (&'static str, Color) {
@@ -1325,7 +1613,7 @@ fn decorate(
     panel: &mut Panel,
     size: (usize, usize),
     now: u64,
-) {
+) -> bool {
     let listed = sessions(app, &select.filter.text());
     let slots = crate::navigate::slots(
         &listed
@@ -1349,7 +1637,8 @@ fn decorate(
                 .map(Some),
         );
     }
-    let viewport = dialog::viewport(Layout::Dialog, size, view);
+    let viewport = dialog::viewport(Layout::Page, size, view);
+    let mut hinted = false;
     for line in 0..viewport {
         let Some(Some(index)) = rows.get(select.offset + line).copied() else {
             continue;
@@ -1362,6 +1651,26 @@ fn decorate(
         };
         let width = panel.width;
         let id = field(session, "id").unwrap_or_default();
+        if view.order.get(select.selected) == Some(&index) {
+            let cells = terminal::cells(target, width);
+            let actions = "  Manage ctrl+o  Open enter".chars().collect::<Vec<_>>();
+            let room = (4..width.saturating_sub(actions.len())).find(|&at| {
+                cells
+                    .iter()
+                    .skip(at)
+                    .take(actions.len() + 1)
+                    .all(|(_, text)| text.trim().is_empty())
+            });
+            if let Some(start) = room {
+                hinted = true;
+                paint(target, width, |column, cell| {
+                    if let Some(ch) = column.checked_sub(start).and_then(|at| actions.get(at)) {
+                        cell.1 = ch.to_string();
+                        cell.0.foreground_color = Some(TEXT);
+                    }
+                });
+            }
+        }
         if app.switcher.deleting.as_deref() == Some(id)
             || app.switcher.deleting_in_flight.contains(id)
         {
@@ -1406,6 +1715,7 @@ fn decorate(
             cell.0.attributes = ContentStyle::default().attributes;
         });
     }
+    hinted
 }
 
 pub(crate) fn paint(
@@ -1500,11 +1810,7 @@ pub(crate) fn hit(
     if !(x..x + width).contains(&col) || !(y..y + panel.lines.len()).contains(&row) {
         return None;
     }
-    select.hit(
-        &view,
-        row - y,
-        dialog::viewport(Layout::Dialog, size, &view),
-    )
+    select.hit(&view, row - y, dialog::viewport(Layout::Page, size, &view))
 }
 
 pub(crate) fn state(app: &App, id: &str) -> &'static str {
@@ -2059,12 +2365,28 @@ mod tests {
                 ("ses_dots_running", "Running"),
                 ("ses_dots_recent", "Recent"),
                 ("ses_plain_titled", "Recent"),
-                ("ses_dots_archived", "Archived"),
-                ("ses_dots_removed", "Removed"),
             ]
         );
+        for (tab, expected) in [
+            (1, ("ses_dots_archived", "Archived")),
+            (2, ("ses_dots_removed", "Removed")),
+        ] {
+            app.switcher.tab = tab;
+            let listed = sessions(&app, "")
+                .iter()
+                .map(|(session, category)| (field(session, "id").unwrap(), *category))
+                .collect::<Vec<_>>();
+            assert_eq!(listed, vec![expected]);
+        }
+        app.switcher.tab = 0;
 
-        let opts = options(&app, "", now);
+        let opts = (0..3)
+            .flat_map(|tab| {
+                app.switcher.tab = tab;
+                options(&app, "", now)
+            })
+            .collect::<Vec<_>>();
+        app.switcher.tab = 0;
         let option = |title: &str| opts.iter().find(|opt| opt.title == title).unwrap();
         assert_eq!(
             option("Pinned dots").description.as_deref(),
@@ -2482,10 +2804,8 @@ mod tests {
         }
 
         app.switcher.archiving = None;
-        app.modal = Modal::Sessions(Select {
-            selected: 1,
-            ..Select::default()
-        });
+        app.switcher.tab = 2;
+        app.modal = Modal::Sessions(Select::default());
         assert!(matches!(
             key(&mut app, Key::Ctrl('a'), size),
             Next::Op(Op::Unarchive(ref id)) if id == "ses_removed"
@@ -2592,6 +2912,153 @@ mod tests {
                 "session.remove".to_owned(),
                 json!({"params": {"sessionID": "ses_del"}})
             )
+        );
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn library_tabs_separate_archived_sessions_and_manage_names_the_selected_one() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_a".into()),
+        );
+        app.list = vec![
+            json!({"id":"ses_a","title":"Release planning","time":{"updated":1}}),
+            json!({"id":"ses_b","title":"Old spike","time":{"updated":1,"archived":2}}),
+        ];
+        open(&mut app);
+        let shown = |app: &App| {
+            sessions(app, "")
+                .iter()
+                .map(|(session, _)| title(session).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&app), ["Release planning"]);
+        assert!(matches!(
+            key(&mut app, Key::Ctrl('o'), (140, 42)),
+            Next::Manage(id) if id == "ses_a"
+        ));
+        key(&mut app, Key::Tab, (140, 42));
+        assert_eq!(shown(&app), ["Old spike"]);
+        assert!(matches!(
+            key(&mut app, Key::Ctrl('t'), (140, 42)),
+            Next::New
+        ));
+    }
+}
+
+#[cfg(test)]
+mod machine_tests {
+    use super::*;
+
+    #[test]
+    fn the_session_library_says_it_lists_this_machine_only() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_a".into()),
+        );
+        open(&mut app);
+        let shown = crate::view::frame(&app, (160, 42))
+            .lines
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains("this machine only"), "{shown}");
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn library() -> App {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic/ycoding".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_00000000aaaa1111".into()),
+        );
+        app.remote_runtime = true;
+        app.services.backend = Some("studio".into());
+        let location = json!({"directory":"/synthetic/ycoding"});
+        app.list = vec![
+            json!({"id":"ses_00000000aaaa1111","title":"Release planning","location":location,"time":{"updated":3000}}),
+            json!({"id":"ses_00000000bbbb2222","title":"Release planning","location":location,"time":{"updated":2000}}),
+            json!({"id":"ses_00000000cccc3333","title":"Old spike","location":location,"time":{"updated":1,"archived":2}}),
+        ];
+        open(&mut app);
+        app
+    }
+
+    fn shown(app: &App, size: (usize, usize)) -> Vec<String> {
+        crate::view::frame(app, size)
+            .lines
+            .iter()
+            .map(|line| line.text.clone())
+            .collect()
+    }
+
+    fn rows<'a>(lines: &'a [String], title: &str) -> Vec<&'a String> {
+        lines
+            .iter()
+            .filter(|line| line.contains(title) && line.contains("studio"))
+            .collect()
+    }
+
+    #[test]
+    fn a_wide_preview_tells_equal_titles_apart_by_session_project_and_machine() {
+        let mut app = library();
+        let first = shown(&app, (160, 42)).join("\n");
+        for text in ["PROJECT", "ycoding", "MACHINE", "studio", "SESSION"] {
+            assert!(first.contains(text), "{text}: {first}");
+        }
+        assert!(first.contains("…aaaa1111"), "{first}");
+        key(&mut app, Key::Down, (160, 42));
+        let second = shown(&app, (160, 42)).join("\n");
+        assert!(second.contains("…bbbb2222"), "{second}");
+    }
+
+    #[test]
+    fn a_narrow_row_keeps_title_state_and_machine() {
+        let mut app = library();
+        let recent = shown(&app, (80, 24));
+        assert_eq!(rows(&recent, "Release planning").len(), 2, "{recent:#?}");
+        key(&mut app, Key::Tab, (80, 24));
+        let archived = shown(&app, (80, 24));
+        let row = rows(&archived, "Old spike");
+        assert_eq!(row.len(), 1, "{archived:#?}");
+        assert!(row[0].contains("Archived"), "{}", row[0]);
+    }
+
+    #[test]
+    fn a_row_without_room_leaves_manage_and_open_in_the_key_bar() {
+        let app = library();
+        let lines = shown(&app, (70, 24));
+        assert!(
+            rows(&lines, "Release")
+                .iter()
+                .all(|line| !line.contains("Manage")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("ctrl+o Manage  enter Open")),
+            "{lines:#?}"
         );
     }
 }

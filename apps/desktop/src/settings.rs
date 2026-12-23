@@ -417,8 +417,9 @@ mod tests {
 
 use crate::{
     ui::{
-        AtRevision, BackendSettings, BackendSettingsChange, IntegrationSwitches, KeepAwake,
-        LatencySample, ModelSource, Read, SavedPermission,
+        AgentSettings, AtRevision, Autonomy, AutonomyModes, BackendSettings, BackendSettingsChange,
+        ExecutionMode, IntegrationSwitches, KeepAwake, LatencySample, ModelSource, Read,
+        SavedPermission, SessionDefaults,
     },
     workspace::{
         INVALID_DATA, Lease, Source, Workspace, WorkspaceError, array, field, location_request,
@@ -588,6 +589,8 @@ pub(crate) async fn backend(
         saved_permissions,
         monitoring,
         integration,
+        agent,
+        defaults,
     ) = futures_util::join!(
         timed_keep_awake,
         crate::quota_interval::read(workspace, &lease),
@@ -597,7 +600,14 @@ pub(crate) async fn backend(
             TELEMETRY_READ_TIMEOUT,
             workspace.read(&lease, "monitoring.get", machine(), json!({}))
         ),
-        workspace.read(&lease, "integration.switches.get", global(), json!({}))
+        workspace.read(&lease, "integration.switches.get", global(), json!({})),
+        workspace.read(&lease, "agent.settings.get", global(), json!({})),
+        workspace.read(
+            &lease,
+            "autonomyDefaults.get",
+            machine(),
+            json!({"query":{"includeExecution":true}})
+        )
     );
     let keep_awake = keep_awake.and_then(|reply| awake(field(&reply, "data")?));
     let telemetry = telemetry.and_then(|reply| consent(field(&reply, "data")?));
@@ -626,6 +636,16 @@ pub(crate) async fn backend(
         value: BackendSettings {
             source,
             round_trip_ms,
+            runtime_kind: read(
+                agent
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|reply| runtime_kind(field(reply, "data")?)),
+            ),
+            session_defaults: read(
+                defaults.and_then(|reply| session_defaults(field(&reply, "data")?)),
+            ),
+            agent_settings: read(agent.and_then(|reply| agent_settings(field(&reply, "data")?))),
             keep_awake: read(keep_awake),
             switches: read(integration.and_then(|reply| switches(field(&reply, "data")?))),
             quota_refresh: read(quota_refresh),
@@ -642,8 +662,61 @@ pub(crate) async fn backend(
     })
 }
 
+fn agent_settings(value: &Value) -> Result<AgentSettings, WorkspaceError> {
+    Ok(AgentSettings {
+        default_agent: text(value, "defaultAgent")?.into(),
+        skills: value["skills"].as_bool().ok_or(INVALID_DATA)?,
+        memory: value["memory"].as_bool().ok_or(INVALID_DATA)?,
+    })
+}
+
+fn agent_change(change: &BackendSettingsChange) -> Value {
+    match change {
+        BackendSettingsChange::DefaultAgent(agent) => json!({"defaultAgent":agent}),
+        BackendSettingsChange::SkillActivation(enabled) => json!({"skills":enabled}),
+        BackendSettingsChange::ProjectMemory(enabled) => json!({"memory":enabled}),
+        _ => json!({"defaultAgent":"god","skills":true,"memory":true}),
+    }
+}
+
+fn session_defaults(value: &Value) -> Result<SessionDefaults, WorkspaceError> {
+    Ok(SessionDefaults {
+        modes: AutonomyModes::reported([
+            text(value, "permissions")?,
+            text(value, "guardrails")?,
+            text(value, "answers")?,
+        ])
+        .ok_or(INVALID_DATA)?,
+        execution: match value["execution"].as_str() {
+            Some("sandboxed") => Some(ExecutionMode::Sandboxed),
+            Some("full_access") => Some(ExecutionMode::FullAccess),
+            _ => None,
+        },
+    })
+}
+
+fn default_change(change: &BackendSettingsChange) -> Value {
+    match change {
+        BackendSettingsChange::AutonomyDefault(on) => {
+            let mode = if *on { "approve_for_me" } else { "manual" };
+            json!({"permissions":mode,"guardrails":mode,"answers":mode})
+        }
+        BackendSettingsChange::SandboxDefault(on) => {
+            json!({"execution":if *on { "sandboxed" } else { "full_access" }})
+        }
+        _ => json!({}),
+    }
+}
+
 fn global() -> ycoding_protocol::v5::scope::Target {
     ycoding_protocol::v5::scope::Target::Global(Default::default())
+}
+
+fn runtime_kind(value: &serde_json::Value) -> Result<String, WorkspaceError> {
+    value["runtime"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(WorkspaceError::Read("The runtime kind was not reported."))
 }
 
 fn switches(value: &serde_json::Value) -> Result<IntegrationSwitches, WorkspaceError> {
@@ -669,6 +742,21 @@ pub fn allows_backend_change(settings: &BackendSettings, change: &BackendSetting
             Read::Ready(current) if current.plugins != *enabled),
         BackendSettingsChange::McpServers(enabled) => matches!(settings.switches,
             Read::Ready(current) if current.mcp_servers != *enabled),
+        BackendSettingsChange::DefaultAgent(agent) => matches!(&settings.agent_settings,
+            Read::Ready(current) if &current.default_agent != agent && !agent.is_empty()),
+        BackendSettingsChange::SkillActivation(enabled) => matches!(&settings.agent_settings,
+            Read::Ready(current) if current.skills != *enabled),
+        BackendSettingsChange::ProjectMemory(enabled) => matches!(&settings.agent_settings,
+            Read::Ready(current) if current.memory != *enabled),
+        BackendSettingsChange::AgentDefaults => {
+            matches!(&settings.agent_settings, Read::Ready(_))
+        }
+        BackendSettingsChange::AutonomyDefault(on) => matches!(&settings.session_defaults,
+            Read::Ready(current)
+                if current.modes.0.iter().any(|mode| *mode != Autonomy::Manual) != *on),
+        BackendSettingsChange::SandboxDefault(on) => matches!(&settings.session_defaults,
+            Read::Ready(current) if current.execution.is_some_and(
+                |mode| (mode == ExecutionMode::Sandboxed) != *on)),
         BackendSettingsChange::QuotaRefreshInterval(seconds) => {
             crate::quota_interval::allows_local_change(
                 Some(crate::ui::Mode::Own),
@@ -712,6 +800,48 @@ pub(crate) async fn apply_backend_change(
                 .await?;
             let data = field(&result, "data").map_err(not_confirmed)?;
             if data["mcpServers"].as_bool() != Some(enabled) {
+                return Err(WorkspaceError::NotConfirmed(SETTINGS_CHANGED));
+            }
+        }
+        change @ (BackendSettingsChange::DefaultAgent(_)
+        | BackendSettingsChange::SkillActivation(_)
+        | BackendSettingsChange::ProjectMemory(_)
+        | BackendSettingsChange::AgentDefaults) => {
+            let payload = agent_change(&change);
+            let result = workspace
+                .mutate(
+                    &lease,
+                    "agent.settings.set",
+                    global(),
+                    json!({"payload":payload}),
+                )
+                .await?;
+            let data = field(&result, "data").map_err(not_confirmed)?;
+            if agent_change(&change)
+                .as_object()
+                .is_none_or(|sent| sent.iter().any(|(key, value)| &data[key] != value))
+            {
+                return Err(WorkspaceError::NotConfirmed(SETTINGS_CHANGED));
+            }
+        }
+        change @ (BackendSettingsChange::AutonomyDefault(_)
+        | BackendSettingsChange::SandboxDefault(_)) => {
+            let sent = default_change(&change);
+            let mut payload = sent.clone();
+            payload["includeExecution"] = json!(true);
+            let result = workspace
+                .mutate(
+                    &lease,
+                    "autonomyDefaults.set",
+                    machine(),
+                    json!({"payload":payload}),
+                )
+                .await?;
+            let data = field(&result, "data").map_err(not_confirmed)?;
+            if sent
+                .as_object()
+                .is_none_or(|sent| sent.iter().any(|(key, value)| &data[key] != value))
+            {
                 return Err(WorkspaceError::NotConfirmed(SETTINGS_CHANGED));
             }
         }

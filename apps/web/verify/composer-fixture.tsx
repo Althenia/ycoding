@@ -107,6 +107,14 @@ const link: RemoteLink = {
   recoveries: () => 0,
   recovered: async () => false,
 }
+const modelSwitches: unknown[] = []
+let modelReply: { readonly hold: boolean; readonly refusal?: string } = { hold: false }
+let releaseModel: (() => void) | undefined
+Object.assign(window, {
+  composerModelSwitches: () => modelSwitches,
+  composerModelReply: (hold: boolean, refusal?: string) => { modelReply = { hold, ...(refusal === undefined ? {} : { refusal }) } },
+  composerReleaseModel: () => releaseModel?.(),
+})
 const store: RemoteStore = {
   ...base, link,
   load: async () => {}, dispose: () => {}, loadCatalog: async (target, options) => { await Promise.resolve(); if (options?.refresh) requests.push({ operation: "catalog.refresh", input: target }); if (options?.refresh || state().catalogs[catalogKey(target)] === undefined) update({ ...state(), catalogs: { ...state().catalogs, [catalogKey(target)]: catalog } }) },
@@ -150,7 +158,13 @@ const store: RemoteStore = {
   cancelSubagent: async () => ({ status: "failed", message: "Team is not available in this fixture." }), answerSubagent: async () => ({ status: "failed", message: "Team is not available in this fixture." }), killTeamShell: async () => ({ status: "failed", message: "Team is not available in this fixture." }),
   teamShellOutput: async () => { throw new Error("Team is not available in this fixture.") }, createSideChat: async () => ({ status: "failed", message: "Team is not available in this fixture." }),
   selectWorkspace: () => {}, refreshSessions: () => {}, searchSessions: () => {}, nextSessionsPage: async () => {}, previousSessionsPage: async () => {},
-  reloadMessages: async () => {}, loadImageSource: async (image: { readonly digest: string }) => { const source = sentImages.get(image.digest); if (source === undefined) throw new Error("Composer fixture does not load images"); return source }, loadShellOutputPage: async () => {}, switchModel: async () => true, switchAgent: async () => true, retryMutation: async (id) => { requests.push({ operation: "retry", input: { id } }) }, dismissMutation: (id) => update({ ...state(), mutations: state().mutations.filter((item) => item.id !== id) }), dismissMutationToast: (id) => update({ ...state(), mutationToasts: state().mutationToasts?.filter((item) => item.id !== id) }), readNotification: async () => {}, readAllNotifications: async () => {}, loadMoreNotifications: async () => {}, reloadNotifications: async () => {},
+  reloadMessages: async () => {}, loadImageSource: async (image: { readonly digest: string }) => { const source = sentImages.get(image.digest); if (source === undefined) throw new Error("Composer fixture does not load images"); return source }, loadShellOutputPage: async () => {}, switchModel: async (model) => {
+    modelSwitches.push(model)
+    if (modelReply.hold) await new Promise<void>((resolve) => { releaseModel = resolve })
+    if (modelReply.refusal === undefined) return true
+    update({ ...state(), mutations: [{ id: "model_fixture", kind: "model", label: "Switch model", state: "failed", sessionID: "ses_fixture", detail: modelReply.refusal, created: 1, operation: "session.switchModel", input: { model } }] })
+    return false
+  }, switchAgent: async () => true, retryMutation: async (id) => { requests.push({ operation: "retry", input: { id } }) }, dismissMutation: (id) => update({ ...state(), mutations: state().mutations.filter((item) => item.id !== id) }), dismissMutationToast: (id) => update({ ...state(), mutationToasts: state().mutationToasts?.filter((item) => item.id !== id) }), readNotification: async () => {}, readAllNotifications: async () => {}, loadMoreNotifications: async () => {}, reloadNotifications: async () => {},
   replyPermission: async () => {}, replyGuardrail: async () => {}, replyForm: async () => {}, cancelForm: async () => {},
   setAutonomous: async (change) => { requests.push({ operation: "session.autonomy.set", input: change }); setModes(change); return true },
   setGoal: async (goal) => { requests.push({ operation: "session.autonomy.set", input: { goal } }); update({ ...state(), view: { ...state().view!, autonomy: { ...state().view!.autonomy!, goal: { text: goal, status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } } } }); return true },
@@ -189,7 +203,7 @@ Object.assign(window, { composerSetRetryPhase: (phase: "countdown" | "retrying" 
   const step = applySessionEvent(started, event("session.step.started", { sessionID: "ses_fixture", assistantMessageID: "msg_retry" }), now - 900)
   const retry = applySessionEvent(step, event("session.retry.scheduled", { sessionID: "ses_fixture", assistantMessageID: "msg_retry", attempt: 2, at: phase === "countdown" ? now + 4_000 : now - 1, error: { code: "rate_limit", message: "Slow down" } }), now)
   const next = phase === "progress" ? applySessionEvent(retry, event("session.text.delta", { sessionID: "ses_fixture", assistantMessageID: "msg_retry", ordinal: 0, delta: "Recovered" }), now)
-    : phase === "next" ? applySessionEvent(retry, event("session.step.started", { sessionID: "ses_fixture", assistantMessageID: "msg_next" }), now)
+    : phase === "next" ? applySessionEvent(applySessionEvent(retry, event("session.step.ended", { sessionID: "ses_fixture", assistantMessageID: "msg_retry" }), now), event("session.step.started", { sessionID: "ses_fixture", assistantMessageID: "msg_next" }), now)
       : phase === "idle" ? applySessionEvent(retry, event("session.status", { sessionID: "ses_fixture", status: { type: "idle" } }), now)
         : phase === "failed" ? applySessionEvent(retry, event("session.execution.failed", { sessionID: "ses_fixture", error: { code: "provider_error", message: "Stopped" } }), now)
           : retry

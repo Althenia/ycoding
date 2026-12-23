@@ -276,7 +276,7 @@ impl Progress {
 
     fn copy_slice(
         &mut self,
-        snapshot: Snapshot,
+        store: &crate::Client,
         sources: &[Source],
         schema: &[u8],
         cancellation: &Cancellation,
@@ -310,6 +310,7 @@ impl Progress {
             let mut ingress = None;
             while fits_slice(pages, window) {
                 cancellation.enter(Phase::SourceRead, Some(source.name), deadline)?;
+                let snapshot = store.snapshot()?;
                 let rows = (source.page)(&snapshot, window.cursor.after.as_deref(), BATCH_SIZE)?;
                 if rows.len() > BATCH_SIZE {
                     return Err(Error::Limit);
@@ -340,6 +341,7 @@ impl Progress {
                     batch.push(values(row, self.captured.order));
                     window.bytes += bytes;
                 }
+                drop(snapshot);
                 if batch.is_empty() {
                     continue;
                 }
@@ -357,7 +359,6 @@ impl Progress {
                 ingress.finish()?;
             }
         }
-        drop(snapshot);
         cancellation.check(deadline)?;
         window.slices += 1;
         let complete = window.cursor.source == sources.len();
@@ -723,21 +724,21 @@ impl Worker {
         {
             return Ok(None);
         }
+        drop(snapshot);
         let connection = self.connection.as_mut().ok_or(Error::Unavailable)?;
         cancellation.attach(connection);
         if checkpoint.order < captured.order {
             cancellation.enter(Phase::SynchronizeApply, None, deadline)?;
             apply(
                 connection,
-                &snapshot,
-                &captured,
+                &self.store,
                 &intents,
                 self.sources,
+                &captured,
                 &self.schema,
                 (cancellation, deadline),
             )?;
         }
-        drop(snapshot);
         cancellation.check(deadline)?;
         if captured.applied != captured.order || !intents.is_empty() {
             cancellation.enter(Phase::SynchronizeAcknowledge, None, deadline)?;
@@ -924,10 +925,9 @@ impl Worker {
         deadline: Instant,
         yield_at: Instant,
     ) -> Result<bool, Error> {
-        let snapshot = self.store.snapshot()?;
         let progress = self.progress.as_mut().ok_or(Error::Unavailable)?;
         let result = progress.copy_slice(
-            snapshot,
+            &self.store,
             self.sources,
             &self.schema,
             cancellation,
@@ -972,6 +972,7 @@ impl Worker {
             if !complete_boundary(&current, &intents)? {
                 return Err(Error::Invalid);
             }
+            drop(snapshot);
             let progress = self.progress.as_mut().ok_or(Error::Unavailable)?;
             let native = checkpoint(&progress.connection)?;
             if !native.matches(&current, &self.schema) || native.order > current.order {
@@ -984,15 +985,14 @@ impl Worker {
                 cancellation.enter(Phase::ActivationApply, None, deadline)?;
                 apply(
                     &mut progress.connection,
-                    &snapshot,
-                    &current,
+                    &self.store,
                     &intents,
                     self.sources,
+                    &current,
                     &self.schema,
                     (cancellation, deadline),
                 )?;
             }
-            drop(snapshot);
             cancellation.enter(Phase::ActivationCheckpoint, None, deadline)?;
             #[cfg(test)]
             tests::arm_checkpoint_crash(true);
@@ -1132,12 +1132,42 @@ fn settle<R>(receipt: crate::Receipt<R>, deadline: Instant) -> Result<R, Error> 
     }
 }
 
+fn load_batch(
+    store: &crate::Client,
+    source: &Source,
+    intents: &[&Intent],
+    control: (&Cancellation, Instant),
+) -> Result<Vec<Vec<Value>>, Error> {
+    let (cancellation, deadline) = control;
+    let snapshot = store.snapshot()?;
+    let mut rows = Vec::new();
+    for intent in intents {
+        cancellation.check(deadline)?;
+        let row = (source.load)(&snapshot, &intent.identity)?.filter(|_| !intent.delete);
+        let allowed = row
+            .as_ref()
+            .map(|row| (source.allowed)(&snapshot, &row.scope))
+            .transpose()?
+            .unwrap_or(false);
+        if !allowed {
+            continue;
+        }
+        let row = row.ok_or(Error::Configuration)?;
+        validate_row(source, &row)?;
+        if row.identity != intent.identity {
+            return Err(Error::Configuration);
+        }
+        rows.push(values(row, intent.order));
+    }
+    Ok(rows)
+}
+
 fn apply(
     connection: &mut Connection,
-    snapshot: &Snapshot,
-    captured: &Delivery,
+    store: &crate::Client,
     intents: &[Intent],
     sources: &[Source],
+    captured: &Delivery,
     schema: &[u8],
     control: (&Cancellation, Instant),
 ) -> Result<(), Error> {
@@ -1150,30 +1180,13 @@ fn apply(
     }
     let transaction = connection.transaction()?;
     for source in sources {
-        let changes = intents
+        let changed = intents
             .iter()
             .filter(|intent| intent.source == source.name)
             .collect::<Vec<_>>();
-        for batch in changes.chunks(BATCH_SIZE) {
-            let mut rows = Vec::new();
-            for intent in batch {
-                cancellation.check(deadline)?;
-                let row = (source.load)(snapshot, &intent.identity)?.filter(|_| !intent.delete);
-                let allowed = row
-                    .as_ref()
-                    .map(|row| (source.allowed)(snapshot, &row.scope))
-                    .transpose()?
-                    .unwrap_or(false);
-                if !allowed {
-                    continue;
-                }
-                let row = row.ok_or(Error::Configuration)?;
-                validate_row(source, &row)?;
-                if row.identity != intent.identity {
-                    return Err(Error::Configuration);
-                }
-                rows.push(values(row, intent.order));
-            }
+        for batch in changed.chunks(BATCH_SIZE) {
+            let rows = load_batch(store, source, batch, control)?;
+            cancellation.check(deadline)?;
             let placeholders = vec!["?"; batch.len()].join(",");
             transaction
                 .execute(
@@ -1184,9 +1197,7 @@ fn apply(
                     params_from_iter(batch.iter().map(|intent| &intent.identity)),
                 )
                 .map_err(|error| source_error(source.name, "batch delete", error))?;
-            if !rows.is_empty() {
-                insert_rows(&transaction, source, source.name, &rows)?;
-            }
+            insert_rows(&transaction, source, source.name, &rows)?;
         }
     }
     write_checkpoint(&transaction, captured, schema)?;
@@ -1350,6 +1361,8 @@ impl<'a> Ingress<'a> {
     }
 
     fn append(&mut self, row: &[Value]) -> Result<(), Error> {
+        #[cfg(test)]
+        tests::inserting();
         self.appender
             .append_row(appender_params_from_iter(row.iter()))
             .map_err(|error| source_error(self.source, "input append", error))

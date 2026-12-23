@@ -212,6 +212,7 @@ impl external::Controls for Controls {
                 if native { None } else { request.target.clone() },
             )
             .validate(&self.environment)
+            .await
             .map_err(|_| Failure::message("Native authority is unavailable"))?;
             if native {
                 return native::validate(request);

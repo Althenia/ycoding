@@ -13,8 +13,10 @@ panel 0 0 80 24
 ~42:-/10131b 5:4d8eff/10131b 33:-/10131b
 |   TOTAL   1,234 steps   3,514,811 tokens   $48.13
 ~3:-/10131b 5:8c909f/10131b 3:-/10131b 5:e0e2ed/10131bb 1:-/10131b 5:c2c6d6/10131b 3:-/10131b 9:e0e2ed/10131bb 1:-/10131b 6:c2c6d6/10131b 3:-/10131b 6:e0e2ed/10131bb 30:-/10131b
-|   Inclusive task rows overlap; do not add them for a family total.
-~3:-/10131b 9:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 8:c2c6d6/10131b 1:-/10131b 2:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 13:-/10131b
+|   Inclusive task rows overlap; do not add them for a family total. Duration
+~3:-/10131b 9:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 8:c2c6d6/10131b 1:-/10131b 2:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 8:c2c6d6/10131b 4:-/10131b
+|   runs from first start to last end and includes idle time.
+~3:-/10131b 4:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 2:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 1:-/10131b 8:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 20:-/10131b
 |   b group Tasks (inclusive)   f range All retained history   p provider any
 ~3:-/10131b 1:e0e2ed/10131bb 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 5:e0e2ed/10131b 1:-/10131b 11:e0e2ed/10131b 3:-/10131b 1:e0e2ed/10131bb 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 3:e0e2ed/10131b 1:-/10131b 8:e0e2ed/10131b 1:-/10131b 7:e0e2ed/10131b 3:-/10131b 1:e0e2ed/10131bb 1:-/10131b 8:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 4:-/10131b
 |   l profile any   m model any   e effort any
@@ -29,8 +31,6 @@ panel 0 0 80 24
 ~5:-/10131b 3:e0e2ed/10131b 1:-/10131b 3:e0e2ed/10131b 1:-/10131b 11:e0e2ed/10131b 11:-/10131b 1:adc6ff/10131b 9:424754/10131b 5:-/10131b 3:c2c6d6/10131b 5:-/10131b 6:e0e2ed/10131b 8:-/10131b 5:e0e2ed/10131b 3:-/10131b
 |     Qwen (inclusive)              ━─────────      34     49,134
 ~5:-/10131b 4:e0e2ed/10131b 1:-/10131b 11:e0e2ed/10131b 14:-/10131b 1:adc6ff/10131b 9:424754/10131b 6:-/10131b 2:c2c6d6/10131b 5:-/10131b 6:e0e2ed/10131b 16:-/10131b
-|
-~80:-/10131b
 |   STEPS model calls · TOKENS include cache · ≥ lower bound · details hold e…
 ~3:-/10131b 5:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 7:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 7:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 2:c2c6d6/10131b 3:-/10131b
 |   Sort: total tokens descending · Rows 1–3 of 3 · Meters compare total

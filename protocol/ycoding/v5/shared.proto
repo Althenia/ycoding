@@ -383,6 +383,19 @@ message ProviderRequest_ReportRow {
   optional ProviderRequest_Outcomes outcomes = 16;
   optional ProviderRequest_Speed speed = 12;
   optional double concurrency = 17 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.ReportRow" }];
+  optional ProviderRequest_TaskDuration duration = 19;
+  optional ProviderRequest_TaskOwner owner = 20;
+}
+
+message ProviderRequest_TaskDuration {
+  required uint64 milliseconds = 1 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required bool running = 2;
+  required bool resumed = 3;
+}
+
+message ProviderRequest_TaskOwner {
+  required LosslessString sessionID = 1;
+  optional LosslessString title = 2;
 }
 
 message ProviderRequest_ReportDimensions {

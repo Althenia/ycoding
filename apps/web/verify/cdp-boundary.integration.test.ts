@@ -45,3 +45,15 @@ test("raw evaluation preserves values and rejects browser exceptions", async () 
     expect(outcome).toContain("Browser evaluation failed")
   } finally { await page.close() }
 }, 15_000)
+
+test("a reply Chrome never sends fails that page alone and the next page still opens", async () => {
+  const short = await launchBrowser(process.env.YCODING_WEB_CHROME!, 640, 480, { replyDeadline: 1_000 })
+  try {
+    const hung = await short.openPage()
+    await expect(hung.evaluate("new Promise(() => {})")).rejects.toThrow("Runtime.evaluate: no reply from Chrome within 1000ms")
+    await hung.close()
+    const next = await short.openPage()
+    expect(await next.evaluate("1 + 1")).toBeDefined()
+    await next.close()
+  } finally { await short.close() }
+}, 10_000)

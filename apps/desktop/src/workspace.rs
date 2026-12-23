@@ -110,6 +110,40 @@ fn server_reason(error: &v5::TypedPayload) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+fn refuses_reply(name: &str, type_name: &str) -> bool {
+    matches!(
+        name,
+        "session.form.reply"
+            | "session.form.cancel"
+            | "session.permission.reply"
+            | "session.question.reply"
+            | "session.question.reject"
+            | "session.guardrail.request.reply"
+            | "session.guardrail.request.cancel"
+            | "session.guardrail.request.retry"
+            | "session.review.decide"
+            | "session.subagent.answer"
+            | "session.resolveSkillConflict"
+    ) && matches!(
+        type_name.strip_prefix("ycoding.v5."),
+        Some(
+            "InvalidRequestError"
+                | "ForbiddenError"
+                | "ConflictError"
+                | "UnauthorizedError"
+                | "SessionNotFoundError"
+                | "FormAlreadySettledError"
+                | "FormInvalidAnswerError"
+                | "FormNotFoundError"
+                | "PermissionNotFoundError"
+                | "QuestionNotFoundError"
+                | "GuardrailRequestNotFoundError"
+                | "ReviewItemNotFoundError"
+                | "SkillConflictNotFoundError"
+        )
+    )
+}
+
 fn refused_error(error: v5::TypedPayload) -> WorkspaceError {
     WorkspaceError::Refused(
         server_reason(&error).unwrap_or_else(|| "The backend rejected the request.".into()),
@@ -158,6 +192,12 @@ pub(crate) const CHANGED: &str = "The backend connection changed.";
 const OFFLINE: &str = "Connect to a backend first.";
 const FAILED: &str =
     "The runtime sent no result for this request. Check its state before trying again.";
+
+impl WorkspaceError {
+    pub fn never_applied(&self) -> bool {
+        matches!(self, Self::NotSent(_) | Self::Refused(_))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AtRevision<T> {
@@ -347,7 +387,16 @@ pub struct Models {
     pub items: Vec<ModelItem>,
     pub current: Option<ModelChoice>,
     pub default: Option<ModelChoice>,
+    pub agents: Vec<AgentModel>,
+    pub location_default: Option<ModelChoice>,
     pub running: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentModel {
+    pub id: String,
+    pub selectable: bool,
+    pub model: Option<ModelChoice>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -613,6 +662,37 @@ impl Workspace {
         Ok(lease.clone())
     }
 
+    pub(crate) async fn session_quiet(
+        &self,
+        revision: Revision,
+        id: &str,
+    ) -> Result<bool, WorkspaceError> {
+        let lease = self.lease(Some(revision), false)?;
+        let (autonomy, subagents, shells) = futures_util::try_join!(
+            self.read(
+                &lease,
+                "session.autonomy.get",
+                session_scope(id),
+                session_params(id),
+            ),
+            self.read(
+                &lease,
+                "session.subagent.list",
+                session_scope(id),
+                json!({"params":{"parentID":id},"query":{"limit":1}}),
+            ),
+            self.read(
+                &lease,
+                "session.team.shell.list",
+                session_scope(id),
+                json!({}),
+            ),
+        )?;
+        Ok(crate::attention::nothing_running(
+            &autonomy, &subagents, &shells,
+        ))
+    }
+
     pub(crate) async fn read(
         &self,
         lease: &Lease,
@@ -845,9 +925,19 @@ impl Workspace {
                     server_reason(&error).map_or_else(|| after(FAILED), WorkspaceError::Reported)
                 );
             }
+            Some(v5::result::Outcome::Error(error)) if matching && name == "credential.remove" => {
+                return Err(
+                    server_reason(&error).map_or_else(|| after(FAILED), WorkspaceError::Reported)
+                );
+            }
             Some(v5::result::Outcome::Error(error)) if matching && name == "shell.output" => {
                 return Err(server_reason(&error)
                     .map_or_else(|| after(FAILED), WorkspaceError::OutputRefused));
+            }
+            Some(v5::result::Outcome::Error(error))
+                if matching && refuses_reply(name, &error.type_name) =>
+            {
+                return Err(refused_error(error));
             }
             _ if project_read => return Err(WorkspaceError::ProjectFence(FAILED.into())),
             _ => return Err(after(FAILED)),
@@ -1065,6 +1155,97 @@ impl Workspace {
             .collect();
         self.remember_cursor(&lease, next.as_deref(), false)?;
         Ok(lease.at(SessionPage { items, next }))
+    }
+
+    pub async fn workload(&self, revision: Revision, open: Option<String>) -> crate::ui::Workload {
+        const ROUTES: usize = 6;
+        let (running, waiting) = self.directory_activity(revision).await;
+        let mut ids: Vec<&String> = running.iter().flatten().collect();
+        ids.sort_unstable();
+        let mut routes = Vec::new();
+        if let Ok(lease) = self.lease(Some(revision), false) {
+            for id in ids.into_iter().take(ROUTES) {
+                let record = self.session_at(&lease, id).await.ok();
+                let title = record
+                    .as_ref()
+                    .map_or_else(|| id.clone(), |record| record.item.title.clone());
+                let (choice, source) = match record {
+                    None => (None, crate::ui::RouteSource::SessionFailed),
+                    Some(SessionRecord {
+                        model_choice: Some(choice),
+                        ..
+                    }) => (Some(choice), crate::ui::RouteSource::Session),
+                    Some(record) => match self.default_route(&lease, &record).await {
+                        Ok(Some(choice)) => (Some(choice), crate::ui::RouteSource::Default),
+                        Ok(None) => (None, crate::ui::RouteSource::NoDefault),
+                        Err(_) => (None, crate::ui::RouteSource::DefaultFailed),
+                    },
+                };
+                routes.push(crate::ui::RunningRoute {
+                    title,
+                    provider: choice
+                        .as_ref()
+                        .map(|choice| choice.identity.provider_id.clone()),
+                    model: choice.as_ref().map(|choice| choice.identity.id.clone()),
+                    effort: choice.as_ref().and_then(|choice| choice.variant.clone()),
+                    profile: choice.and_then(|choice| choice.profile),
+                    source,
+                });
+            }
+        }
+        let open = match open {
+            Some(id) => self
+                .activity(&id)
+                .await
+                .ok()
+                .map(|activity| crate::ui::OpenWork {
+                    shells: activity
+                        .value
+                        .data
+                        .shells
+                        .iter()
+                        .filter(|shell| shell.status == "running")
+                        .count(),
+                    subagents: activity.value.data.active_total,
+                }),
+            None => None,
+        };
+        crate::ui::Workload {
+            read_at: crate::management::now_ms(),
+            running: running.map(|ids| ids.len()),
+            waiting: waiting.map(|ids| ids.len()),
+            routes,
+            open,
+        }
+    }
+
+    async fn default_route(
+        &self,
+        lease: &Lease,
+        record: &SessionRecord,
+    ) -> Result<Option<ModelChoice>, WorkspaceError> {
+        let workspace = record.workspace_id.as_deref();
+        let (scope, query) = location_request(&record.item.directory, workspace);
+        let (agents, default) = futures_util::try_join!(
+            self.read(lease, "agent.list", scope.clone(), json!({"query":query})),
+            self.read(lease, "model.default", scope, json!({"query":query})),
+        )?;
+        check_location(&agents, &record.item.directory, workspace)?;
+        check_location(&default, &record.item.directory, workspace)?;
+        let agent = array(field(&agents, "data")?)?
+            .iter()
+            .find(|agent| match record.item.agent.as_deref() {
+                Some(id) => agent["id"] == id,
+                None => agent["mode"] != "subagent" && agent["hidden"] != true,
+            })
+            .and_then(|agent| agent.get("model"))
+            .and_then(|model| model_choice(model).ok());
+        Ok(agent.or_else(|| {
+            field(&default, "data")
+                .ok()?
+                .get("selection")
+                .and_then(|selection| model_choice(selection).ok())
+        }))
     }
 
     pub async fn directory_activity(
@@ -1497,6 +1678,19 @@ impl Workspace {
                             completed,
                         });
                     }
+                    let silent = error.is_none()
+                        && matches!(
+                            message.get("finish").and_then(Value::as_str),
+                            Some("stop" | "length" | "content-filter")
+                        )
+                        && text_parts.iter().all(|text| text.trim().is_empty())
+                        && parts.iter().all(|part| {
+                            !matches!(part, MessagePart::Tool { status, .. }
+                                if !matches!(status.as_str(), "completed" | "error" | "failed"))
+                        });
+                    if silent {
+                        parts.push(MessagePart::Unanswered);
+                    }
                     if parts.is_empty() {
                         continue;
                     }
@@ -1673,11 +1867,48 @@ impl Workspace {
         })
     }
 
-    pub(crate) async fn transcript_history(
+    pub(crate) async fn transcript_newest(
         &self,
         revision: u64,
         id: &str,
     ) -> Result<Vec<crate::ui::TranscriptNotice>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), false)?;
+        let events = lease
+            .client
+            .transcript_newest(id, lease.cancel.clone())
+            .await
+            .map_err(|_| {
+                WorkspaceError::Read("Transcript notices could not be read. Refresh to retry.")
+            })?;
+        self.lease(Some(revision), false)?;
+        Ok(transcript_notices(&events))
+    }
+
+    pub(crate) async fn transcript_since(
+        &self,
+        revision: u64,
+        id: &str,
+        position: &crate::ui::ReadPosition,
+    ) -> Result<TranscriptRead, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), false)?;
+        let events = lease
+            .client
+            .transcript_since(id, position.after, lease.cancel.clone())
+            .await
+            .map_err(|_| {
+                WorkspaceError::Read("Transcript notices could not be read. Refresh to retry.")
+            })?;
+        self.lease(Some(revision), false)?;
+        Ok(read_notices(events, &position.cues))
+    }
+
+    pub(crate) async fn transcript_history(
+        &self,
+        revision: u64,
+        id: &str,
+    ) -> Result<TranscriptRead, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(Some(revision), false)?;
         let events = lease
@@ -1688,7 +1919,7 @@ impl Workspace {
                 WorkspaceError::Read("Transcript notices could not be read. Refresh to retry.")
             })?;
         self.lease(Some(revision), false)?;
-        Ok(transcript_notices(&events))
+        Ok(read_notices(events, &[]))
     }
 
     pub async fn stop(&self, id: &str) -> Result<(), WorkspaceError> {
@@ -2643,6 +2874,7 @@ impl Workspace {
     pub async fn file_changes(
         &self,
         id: &str,
+        directory: Option<&str>,
     ) -> Result<AtRevision<SessionData<Vec<FileChange>>>, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(None, false)?;
@@ -2659,9 +2891,11 @@ impl Workspace {
         if items.iter().any(|item| item.path.is_empty()) {
             return Err(INVALID_DATA);
         }
+        let data =
+            crate::captured_origin::session_files(self, &lease, id, directory, items).await?;
         Ok(lease.at(SessionData {
             session_id: id.into(),
-            data: items,
+            data,
         }))
     }
 
@@ -3159,7 +3393,7 @@ impl Workspace {
         lease: &Lease,
         source: &Source,
     ) -> Result<Models, WorkspaceError> {
-        let (directory, workspace_id, current, running) = match source {
+        let (directory, workspace_id, current, agent, running) = match source {
             Source::Session(id) => {
                 validate_session(id)?;
                 let (session, running) = futures_util::try_join!(
@@ -3170,6 +3404,7 @@ impl Workspace {
                     session.item.directory,
                     session.workspace_id,
                     session.model_choice,
+                    session.item.agent,
                     running,
                 )
             }
@@ -3178,7 +3413,7 @@ impl Workspace {
                     self.admit_directory(lease, directory).await?;
                 }
                 let (directory, workspace_id) = self.read_source_at(lease, source).await?;
-                (directory, workspace_id, None, false)
+                (directory, workspace_id, None, None, false)
             }
         };
         validate_directory(&directory).map_err(|_| INVALID_DATA)?;
@@ -3192,17 +3427,13 @@ impl Workspace {
                 json!({"query":query})
             ),
         )?;
-        let agent_model = match source {
-            Source::Session(_) => None,
-            Source::Directory(_) => self
-                .read(lease, "agent.list", scope, json!({"query":query}))
-                .await
-                .ok()
-                .filter(|agents| {
-                    check_location(agents, &directory, workspace_id.as_deref()).is_ok()
-                })
-                .and_then(|agents| default_agent_model(&agents)),
-        };
+        let agents = self
+            .read(lease, "agent.list", scope, json!({"query":query}))
+            .await
+            .ok()
+            .filter(|agents| check_location(agents, &directory, workspace_id.as_deref()).is_ok())
+            .map(|agents| agent_models(&agents))
+            .unwrap_or_default();
         check_location(&list, &directory, workspace_id.as_deref())?;
         check_location(&default, &directory, workspace_id.as_deref())?;
         let items = array(field(&list, "data")?)?
@@ -3210,15 +3441,25 @@ impl Workspace {
             .filter_map(|item| model_item(item).ok())
             .collect();
         let default = field(&default, "data")?;
+        let location_default = default
+            .get("selection")
+            .and_then(|selection| model_choice(selection).ok());
+        let chosen = agents
+            .iter()
+            .find(|entry| {
+                agent
+                    .as_deref()
+                    .map_or(entry.selectable, |id| entry.id == id)
+            })
+            .and_then(|entry| entry.model.clone())
+            .or_else(|| location_default.clone());
         Ok(Models {
             directory,
             items,
             current,
-            default: agent_model.or_else(|| {
-                default
-                    .get("selection")
-                    .and_then(|selection| model_choice(selection).ok())
-            }),
+            default: chosen,
+            agents,
+            location_default,
             running,
         })
     }
@@ -3808,14 +4049,22 @@ pub(crate) fn location_request(path: &str, workspace: Option<&str>) -> (v5::scop
     (location_scope(path), query)
 }
 
-fn default_agent_model(agents: &Value) -> Option<ModelChoice> {
+fn agent_models(agents: &Value) -> Vec<AgentModel> {
     agents
-        .get("data")?
-        .as_array()?
-        .iter()
-        .find(|agent| agent["mode"] != "subagent" && agent["hidden"] != true)?
-        .get("model")
-        .and_then(|model| model_choice(model).ok())
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|agent| {
+            Some(AgentModel {
+                id: agent.get("id")?.as_str()?.to_owned(),
+                selectable: agent["mode"] != "subagent" && agent["hidden"] != true,
+                model: agent
+                    .get("model")
+                    .and_then(|model| model_choice(model).ok()),
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn check_location(
@@ -4100,6 +4349,44 @@ mod response_visibility_tests {
     }
 
     #[test]
+    fn a_reply_that_ends_without_text_is_named_only_when_nothing_is_left_running() {
+        let page = Page::parse(
+            &json!({
+                "sourceEpoch":"epoch", "session":{"id":"ses_response"},
+                "watermark":{"aggregateID":"ses_response", "seq":20},
+                "messages":[{
+                    "type":"assistant", "id":"msg_answer", "agent":"build",
+                    "time":{"created":1,"completed":9}, "content":[], "finish":"stop"
+                }]
+            }),
+            "ses_response",
+        )
+        .unwrap();
+        let messages = [project(page)];
+        assert!(view::transcript_blocks(&messages[0], Default::default()).is_empty());
+        assert!(view::only_silence(&messages[0]));
+        let mut state = ui::State::default();
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_response".into(),
+            title: "Response".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: false,
+            waiting: false,
+        });
+        assert!(view::unanswered(&state, &messages, &messages[0]));
+        state.chat.session.as_mut().unwrap().running = true;
+        assert!(!view::unanswered(&state, &messages, &messages[0]));
+    }
+
+    #[test]
     fn failed_partial_response_keeps_the_reported_cause_once_after_the_tool_on_reopen() {
         let page = snapshot(
             json!([
@@ -4316,15 +4603,188 @@ pub(crate) fn transcript_notices(events: &[Value]) -> Vec<crate::ui::TranscriptN
     for event in events {
         recall.event(event);
     }
-    recall
-        .entries
+    let left_out = recall.older_left_out
+        || events
+            .iter()
+            .any(|event| event["type"] == "session.recall.older_left_out");
+    let incomplete = events
+        .iter()
+        .any(|event| event["type"] == "session.recall.gap");
+    left_out
+        .then(|| serde_json::json!({"olderLeftOut":true}))
         .into_iter()
+        .chain(incomplete.then(|| serde_json::json!({"incomplete":true})))
+        .chain(recall.entries)
+        .map(std::sync::Arc::new)
         .map(TranscriptNotice::Recall)
         .chain(
             ycoding_client::lifecycle::visible_steps(events)
                 .into_iter()
                 .map(TranscriptNotice::Lifecycle),
         )
+        .collect()
+}
+
+pub(crate) fn gap_notice() -> crate::ui::TranscriptNotice {
+    crate::ui::TranscriptNotice::Recall(std::sync::Arc::new(serde_json::json!({"incomplete":true})))
+}
+
+pub(crate) fn marked(notices: &[crate::ui::TranscriptNotice], name: &str) -> bool {
+    notices
+        .iter()
+        .map_while(|notice| match notice {
+            crate::ui::TranscriptNotice::Recall(record) if record.get("id").is_none() => {
+                Some(record)
+            }
+            _ => None,
+        })
+        .any(|record| record[name] == true)
+}
+
+pub(crate) fn has_gap(notices: &[crate::ui::TranscriptNotice]) -> bool {
+    marked(notices, "incomplete")
+}
+
+pub(crate) type TranscriptRead = (
+    Vec<crate::ui::TranscriptNotice>,
+    Option<crate::ui::ReadPosition>,
+);
+
+fn read_notices(events: Vec<Value>, carried: &[Value]) -> TranscriptRead {
+    let after = events
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "session.recall.read_through")
+        .and_then(|event| event["seq"].as_u64());
+    let events = carried.iter().cloned().chain(events).collect::<Vec<_>>();
+    let notices = transcript_notices(&events);
+    let position = after.map(|after| {
+        let bound = events
+            .iter()
+            .filter(|event| event["type"] == "session.recall.recorded")
+            .filter_map(|event| event["data"]["cueID"].as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let mut cues = events
+            .iter()
+            .filter(|event| {
+                event["type"] == "session.cue.detected"
+                    && event["data"]["cueID"]
+                        .as_str()
+                        .is_some_and(|cue| !bound.contains(cue))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        cues.drain(..cues.len().saturating_sub(256));
+        crate::ui::ReadPosition { after, cues }
+    });
+    (notices, position)
+}
+
+pub(crate) fn append_notices(
+    previous: &[crate::ui::TranscriptNotice],
+    next: Vec<crate::ui::TranscriptNotice>,
+) -> Vec<crate::ui::TranscriptNotice> {
+    use crate::ui::TranscriptNotice;
+
+    let mut left_out = marked(previous, "olderLeftOut") || marked(&next, "olderLeftOut");
+    let mut added = Vec::new();
+    let mut added_steps = Vec::new();
+    for notice in next {
+        match notice {
+            TranscriptNotice::Recall(record) if record.get("id").is_some() => added.push(record),
+            TranscriptNotice::Recall(_) => {}
+            TranscriptNotice::Lifecycle(step) => added_steps.push(step),
+        }
+    }
+    let mut receipts = Vec::new();
+    let mut steps = Vec::new();
+    for notice in previous {
+        match notice {
+            TranscriptNotice::Recall(record)
+                if record.get("id").is_some()
+                    && !added.iter().any(|new| {
+                        new["id"] == record["id"] || new["data"]["key"] == record["data"]["key"]
+                    }) =>
+            {
+                receipts.push(record.clone())
+            }
+            TranscriptNotice::Recall(_) => {}
+            TranscriptNotice::Lifecycle(step)
+                if !added_steps
+                    .iter()
+                    .any(|new: &ycoding_client::lifecycle::Step| new.id == step.id) =>
+            {
+                steps.push(step.clone())
+            }
+            TranscriptNotice::Lifecycle(_) => {}
+        }
+    }
+    receipts.extend(added);
+    steps.extend(added_steps);
+    let extra = receipts
+        .len()
+        .saturating_sub(ycoding_client::recall::HISTORY_LIMIT);
+    left_out |= extra > 0;
+    left_out
+        .then(|| {
+            TranscriptNotice::Recall(std::sync::Arc::new(
+                serde_json::json!({"olderLeftOut":true}),
+            ))
+        })
+        .into_iter()
+        .chain(
+            receipts
+                .into_iter()
+                .skip(extra)
+                .map(TranscriptNotice::Recall),
+        )
+        .chain(steps.into_iter().map(TranscriptNotice::Lifecycle))
+        .collect()
+}
+
+pub(crate) fn merge_notices(
+    previous: &[crate::ui::TranscriptNotice],
+    next: Vec<crate::ui::TranscriptNotice>,
+) -> Vec<crate::ui::TranscriptNotice> {
+    use crate::ui::TranscriptNotice;
+
+    let left_out = marked(previous, "olderLeftOut") || marked(&next, "olderLeftOut");
+    let mut receipts = Vec::new();
+    let mut steps = std::collections::HashMap::new();
+    for notice in previous.iter().cloned().chain(next) {
+        match notice {
+            TranscriptNotice::Recall(record) if record.get("id").is_some() => {
+                receipts.push(std::sync::Arc::unwrap_or_clone(record))
+            }
+            TranscriptNotice::Recall(_) => {}
+            TranscriptNotice::Lifecycle(step) => {
+                steps.insert(step.id.clone(), step);
+            }
+        }
+    }
+    let mut recall = ycoding_client::recall::Recall::default();
+    recall.adopt(receipts);
+    let mut steps = steps.into_values().collect::<Vec<_>>();
+    steps.sort_by(|a, b| {
+        a.created
+            .total_cmp(&b.created)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    (left_out || recall.older_left_out)
+        .then(|| {
+            TranscriptNotice::Recall(std::sync::Arc::new(
+                serde_json::json!({"olderLeftOut":true}),
+            ))
+        })
+        .into_iter()
+        .chain(std::iter::once(gap_notice()))
+        .chain(
+            recall
+                .entries
+                .into_iter()
+                .map(|record| TranscriptNotice::Recall(std::sync::Arc::new(record))),
+        )
+        .chain(steps.into_iter().map(TranscriptNotice::Lifecycle))
         .collect()
 }
 
@@ -5636,6 +6096,53 @@ mod image_tests {
 
 #[cfg(test)]
 mod restart_and_shell_output_tests {
+    #[test]
+    fn copying_the_shown_receipts_shares_their_records() {
+        fn record(notice: &crate::ui::TranscriptNotice) -> *const serde_json::Value {
+            match notice {
+                crate::ui::TranscriptNotice::Recall(record) => {
+                    let record: &serde_json::Value = record;
+                    record
+                }
+                crate::ui::TranscriptNotice::Lifecycle(_) => std::ptr::null(),
+            }
+        }
+        let shown = vec![super::gap_notice()];
+        let copied = shown.clone();
+        assert!(std::ptr::eq(record(&shown[0]), record(&copied[0])));
+    }
+
+    #[test]
+    fn a_history_with_a_failed_page_is_marked_incomplete() {
+        let notices =
+            super::transcript_notices(&[serde_json::json!({"type":"session.recall.gap"})]);
+        assert!(
+            matches!(notices.as_slice(), [crate::ui::TranscriptNotice::Recall(record)] if record["incomplete"] == true),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn a_hundred_thousand_receipts_load_quickly_and_say_older_ones_are_left_out() {
+        let events = (0..100_000_u64)
+            .map(|index| {
+                serde_json::json!({"type":"session.recall.recorded","id":format!("evt_{index}"),"created":index + 1,"data":{"key":format!("k{index}"),"trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"facts/one","stage":"injected","method":"bm25","source":{"id":"seed","revision":"1"}}],"elapsedMs":3,"injectedTokens":12}})
+            })
+            .collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        let notices = super::transcript_notices(&events);
+        let elapsed = started.elapsed();
+        eprintln!("desktop notices from {} rows {elapsed:?}", events.len());
+        assert_eq!(notices.len(), 20_001);
+        assert!(
+            matches!(&notices[0], crate::ui::TranscriptNotice::Recall(record) if record["olderLeftOut"] == true)
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "load took {elapsed:?}"
+        );
+    }
+
     use super::*;
     use crate::client::{ClientError, ClientEvent, ClientFuture};
 

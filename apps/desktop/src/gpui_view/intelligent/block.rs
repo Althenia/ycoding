@@ -98,6 +98,45 @@ fn probe(id: String) -> Stateful<Div> {
         .debug_selector(move || id)
 }
 
+#[derive(IntoElement)]
+struct RolloutMore {
+    id: String,
+    content: Vec<gpui::AnyElement>,
+    palette: ShellPalette,
+}
+
+impl gpui::RenderOnce for RolloutMore {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            content,
+            palette,
+        } = self;
+        let open = window.use_keyed_state(gpui::SharedString::from(id.clone()), cx, |_, _| false);
+        let shown = *open.read(cx);
+        div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .items_center()
+            .gap_1()
+            .child(button(
+                id,
+                if shown { "Less" } else { "More" },
+                "More scenario actions".to_owned(),
+                Some(shown),
+                palette,
+                move |cx| {
+                    open.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                },
+            ))
+            .when(shown, |row| row.children(content))
+    }
+}
+
 fn button(
     id: String,
     text: &str,
@@ -2564,36 +2603,62 @@ impl BlockView {
         };
         let mut row = div().flex().flex_wrap().items_center().gap_1();
         if viewing.is_none() {
-            row = row
-                .child(act("baseline", "Pin baseline", Some(pinned), |s, k, _| {
-                    s.pin(k)
-                }))
-                .when(rollout, |d| {
-                    d.child(mono("Simulation only", p.secondary_ink))
-                })
-                .child(act("save", "Save scenario", None, |s, k, _| s.save(k)))
-                .child(act("undo", "Undo", None, |s, k, _| s.undo(k)))
-                .when(!rollout, |d| {
-                    d.child(act("reset", "Reset", None, |s, k, spec| s.reset(k, spec)))
-                })
-                .child({
-                    let (store, key, block) =
-                        (self.store.clone(), self.key.clone(), self.block.clone());
-                    button(
-                        self.id("ask"),
-                        "Ask about this",
-                        format!(
-                            "Ask about this scenario: {}",
-                            safe_text(&self.block.spec.title)
+            let ask = {
+                let (store, key, block) =
+                    (self.store.clone(), self.key.clone(), self.block.clone());
+                button(
+                    self.id("ask"),
+                    "Ask about this",
+                    format!(
+                        "Ask about this scenario: {}",
+                        safe_text(&self.block.spec.title)
+                    ),
+                    None,
+                    p,
+                    move |cx| {
+                        store.ask_scenario(&key, &block);
+                        cx.refresh_windows();
+                    },
+                )
+            };
+            if rollout {
+                let secondary = vec![
+                    act("baseline", "Pin baseline", Some(pinned), |s, k, _| s.pin(k))
+                        .into_any_element(),
+                    act("undo", "Undo", None, |s, k, _| s.undo(k)).into_any_element(),
+                    ask.into_any_element(),
+                ];
+                row = row.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .child(mono("Simulation only", p.secondary_ink))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_1()
+                                .child(RolloutMore {
+                                    id: self.id("rollout-more"),
+                                    content: secondary,
+                                    palette: p,
+                                })
+                                .child(act("save", "Save scenario", None, |s, k, _| s.save(k))),
                         ),
-                        None,
-                        p,
-                        move |cx| {
-                            store.ask_scenario(&key, &block);
-                            cx.refresh_windows();
-                        },
-                    )
-                });
+                );
+            } else {
+                row = row
+                    .child(act("baseline", "Pin baseline", Some(pinned), |s, k, _| {
+                        s.pin(k)
+                    }))
+                    .child(act("save", "Save scenario", None, |s, k, _| s.save(k)))
+                    .child(act("undo", "Undo", None, |s, k, _| s.undo(k)))
+                    .child(act("reset", "Reset", None, |s, k, spec| s.reset(k, spec)))
+                    .child(ask);
+            }
         }
         let saves = saved.into_iter().map(|saved| {
             let number = saved.number;
@@ -3327,7 +3392,7 @@ mod tests {
         window.simulate_click(view.center(), Default::default());
         window.run_until_parked();
         assert_eq!(observed.viewing("msg_19-beta-rollout"), Some(1));
-        let mut bounds = |name: &'static str| window.debug_bounds(name).unwrap();
+        let mut bounds = |name: &'static str| window.debug_bounds(name).expect(name);
         let panel = bounds("rollout-panel-msg_19-beta-rollout");
         let controls = bounds("controls-msg_19-beta-rollout");
         assert!(
@@ -3347,6 +3412,22 @@ mod tests {
         window.simulate_click(view.center(), Default::default());
         window.run_until_parked();
         assert_eq!(observed.viewing("msg_19-beta-rollout"), None);
+        assert!(
+            window
+                .debug_bounds("save-msg_19-beta-rollout")
+                .is_some_and(|save| save.size.height > gpui::px(0.))
+        );
+        assert!(
+            window
+                .debug_bounds("rollout-more-msg_19-beta-rollout")
+                .unwrap()
+                .right()
+                <= window
+                    .debug_bounds("save-msg_19-beta-rollout")
+                    .unwrap()
+                    .left(),
+            "the other scenario actions sit behind More beside Save scenario"
+        );
         assert!(
             window
                 .debug_bounds("rollout-day-msg_19-beta-rollout-8")

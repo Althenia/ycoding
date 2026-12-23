@@ -1,5 +1,6 @@
 import { onScreenEvent } from "./intelligent/screen-events"
 import { claimScreenJump } from "./intelligent/screen-nav"
+import { emptyRecall, recallReading, type RecallState } from "../presentation/cue-recall"
 
 export type SessionToolScreen = 73 | 74 | 75 | 76 | 78 | 79 | 80
 
@@ -19,14 +20,14 @@ export function claimSessionToolJump(event: Event): boolean {
   return claimScreenJump(event)
 }
 
-export function sessionToolPrerequisite(screen: SessionToolScreen): string {
+export function sessionToolPrerequisite(screen: SessionToolScreen, recall: RecallState = emptyRecall): string {
   if (screen === 73) return "Select a Session to pin, archive, restore, rename, fork, move (idle root Sessions to an advertised workspace) or delete it."
   if (screen === 74) return "Open a Session with side chats enabled to start or inspect a related thread."
   if (screen === 75) return "No pending messages in this Session. Queue a message while a turn is running to promote it, copy its text or withdraw it."
   if (screen === 76) return "Goal controls require an open Session with autonomy state."
   if (screen === 78) return "No user prompts in this Session yet. Send a prompt to use the prompt map."
   if (screen === 79) return "No tool calls are rendered in this Session yet. Run a turn that invokes a tool to inspect its details."
-  return "No recall sources are recorded in this Session yet. Recall entries appear after Cue & Recall runs."
+  return recallReading(recall) ?? "No recall sources are recorded in this Session yet. Recall entries appear after Cue & Recall runs."
 }
 
 type QueryableNode = {

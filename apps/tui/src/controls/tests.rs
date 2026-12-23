@@ -218,9 +218,11 @@ fn start_page_saves_a_machine_without_credentials_and_forgets_it() {
             size,
             &[
                 "Start YCoding",
+                "Where are you working?",
                 "Managed local backend",
                 "Dedicated local runtime",
                 "Chosen",
+                "No saved machines.",
             ],
         );
         press(&mut app, Key::Char('a'));
@@ -397,11 +399,11 @@ fn workspace_page_labels_defaults_apart_from_this_session_and_writes_through_the
         &app,
         SIZES[1],
         &[
-            "Workspace defaults",
+            "Session defaults",
             "This Session",
             "Tool calls",
             "Grouped",
-            "Long pastes",
+            "Collapse long pastes",
             "Collapsed",
         ],
     );
@@ -485,5 +487,35 @@ fn app_diagnostics_opens_machine_status_and_privacy_from_related_pages() {
         press(&mut app, Key::Enter);
         shows(&app, SIZES[0], &[title]);
         assert!(!screen(&app, SIZES[0]).contains("Installed build"));
+    }
+}
+
+#[test]
+fn settings_pages_group_their_rows_and_never_invent_a_desktop_setting() {
+    for (page, expected) in [
+        (
+            crate::pages::PageId::Notifications,
+            &[
+                "Attention alerts",
+                "Needs your input",
+                "System alerts",
+                "Notification content",
+                "Notifications inbox",
+            ][..],
+        ),
+        (
+            crate::pages::PageId::LiveControl,
+            &[
+                "Pill position",
+                "Not available",
+                "Stop immediately",
+                "Open Live Control",
+                "Browser targets",
+            ],
+        ),
+    ] {
+        let mut app = app();
+        open_page(&mut app, page);
+        shows(&app, (110, 60), expected);
     }
 }

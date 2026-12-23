@@ -702,3 +702,17 @@ html.atelier-switching::view-transition-new(answer-viewer) { animation-duration:
   .intelligent-block[data-assembly-view="true"] .intelligent-block__tools { gap: 0; }
   .intelligent-block[data-assembly-view="true"] .intelligent-block__tools .button--icon { inline-size: 32px; min-inline-size: 32px; }
 }
+
+.scene-view__more > summary,
+.scenario__more > summary {
+  color: var(--yc-ink-tertiary);
+  font: var(--yc-weight-regular) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans);
+}
+
+.scenario__more--inline {
+  display: contents;
+}
+
+.scenario__more--inline > summary {
+  display: none;
+}

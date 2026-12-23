@@ -24,6 +24,7 @@ import {
   sessionFilterCounts,
   sessionRowSignal,
   settlePresence,
+  companionLayoutChange,
   shouldAutoOpenCompanion,
   shouldClearOverlayOnDeviceChange,
   transcriptContextMessages,
@@ -554,4 +555,12 @@ describe("filterSessionLibraryRows and crossWorkspaceSessionStatus", () => {
     })
     expect(clearedAt).toEqual([false, true, false])
   })
+})
+
+test("a companion that opened by itself does not cover the chat when the window narrows to a phone", () => {
+  const open = { phoneLayout: true, open: true, autoOpened: true, hiddenForPhone: false }
+  expect(companionLayoutChange(open)).toBe("hide")
+  expect(companionLayoutChange({ ...open, autoOpened: false })).toBeUndefined()
+  expect(companionLayoutChange({ phoneLayout: false, open: false, autoOpened: true, hiddenForPhone: true })).toBe("restore")
+  expect(companionLayoutChange({ phoneLayout: false, open: false, autoOpened: false, hiddenForPhone: false })).toBeUndefined()
 })

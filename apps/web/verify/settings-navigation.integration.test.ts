@@ -449,9 +449,10 @@ describe("Web 49-63 Settings navigation and presentation", () => {
       await until(page, `document.querySelectorAll('.office-settings [role="switch"]')[0].getAttribute('aria-checked') !== ${JSON.stringify(decodeString(labelsFocus["before"]))}`, "Character labels toggled")
       expect(await page.evaluate(`JSON.parse(localStorage.getItem('ycoding.office') || '{}').labels`)).toBe(decodeString(labelsFocus["before"]) !== "true")
 
-      await page.evaluate(`document.querySelector('[aria-labelledby="office-bubbles-label"] [role="radio"][tabindex="0"]').focus(); true`)
-      await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })); true`)
-      await until(page, `document.querySelector('[aria-labelledby="office-bubbles-label"] [role="radio"][aria-checked="true"]')?.textContent?.trim() === 'Completed text'`, "Speech bubbles moved via ArrowRight")
+      await page.evaluate(`document.querySelector('#office-bubbles .custom-select__trigger').click()`)
+      await until(page, `[...document.querySelectorAll('.custom-select__option')].some((item) => item.textContent.includes('Completed text'))`, "Speech bubbles options listed")
+      await page.evaluate(`[...document.querySelectorAll('.custom-select__option')].find((item) => item.textContent.includes('Completed text')).click()`)
+      await until(page, `document.querySelector('#office-bubbles .custom-select__trigger').textContent.includes('Completed text')`, "Speech bubbles chosen")
 
       await page.evaluate(`[...document.querySelectorAll('.office-settings button')].find((b) => b.textContent?.trim() === 'Reset').click(); true`)
       await until(page, `document.querySelector('[aria-labelledby="office-settings"] [role="status"]')?.textContent === 'Office appearance reset.'`, "Reset status announced")

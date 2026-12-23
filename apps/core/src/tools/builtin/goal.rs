@@ -3,7 +3,11 @@ use super::{
     session_action::{authorize_control, decode, invalid, output},
 };
 use crate::{
-    session::autonomy::{self, GoalStatus, State},
+    session::{
+        autonomy::{self, GoalStatus, State},
+        pending,
+        prompt_cache::sha256,
+    },
     tools::{
         context::{Context, policy::LeafPolicy},
         registry::{Failure, Tool, ToolFuture},
@@ -11,7 +15,31 @@ use crate::{
 };
 use std::sync::Arc;
 use ycoding_ai::llm::ToolDefinition;
-use ycoding_schema::{JsonValue, LosslessString, ObjectEncoder};
+use ycoding_schema::{
+    DomainDecode, JsonValue, LosslessString, ObjectEncoder, session_message, session_pending,
+};
+
+const PENDING: &str = "A /goal request from the user is still pending for this Session. The goal cannot be set, changed, stopped or cleared until that request is settled; try again after it is.";
+
+enum Edit {
+    Set {
+        objective: String,
+        budget: Option<u64>,
+    },
+    Update {
+        objective: Option<String>,
+        budget: Option<u64>,
+        resume: bool,
+    },
+    Stop,
+    Clear,
+}
+
+struct Planned {
+    next: Option<State>,
+    replaced: Option<(&'static str, autonomy::Goal)>,
+    message: String,
+}
 
 pub struct Goal {
     pub autonomy: autonomy::Service,
@@ -72,7 +100,7 @@ impl Tool for Goal {
             let action = action.as_str().unwrap_or_default();
             let fields: &[&str] = match action {
                 "set" => &["text", "maxNoProgress"],
-                "update" => &["status"],
+                "update" => &["status", "text", "maxNoProgress"],
                 "rework" => &["unit", "reason", "state", "evidence"],
                 _ => &[],
             };
@@ -87,22 +115,33 @@ impl Tool for Goal {
             if context.cancellation.is_cancelled() {
                 return Err(Failure::Cancelled);
             }
-            let request = if action == "set" {
-                let objective: LosslessString = input.field("text").map_err(invalid)?;
-                let objective = objective
-                    .as_str()
-                    .filter(|text| {
-                        !text
-                            .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
-                            .is_empty()
-                    })
-                    .ok_or_else(|| Failure::message("Goal text must be nonblank"))?;
-                let budget: Option<ycoding_schema::schema::PositiveInt> =
-                    input.optional("maxNoProgress").map_err(invalid)?;
-                Some((objective.to_owned(), budget.map(|value| value.get() as u64)))
-            } else {
-                None
-            };
+            let objective: Option<LosslessString> = input.optional("text").map_err(invalid)?;
+            if action == "set" && objective.is_none() {
+                return Err(Failure::message("Goal text must be nonblank"));
+            }
+            let objective = objective
+                .map(|objective| {
+                    objective
+                        .as_str()
+                        .map(|text| {
+                            text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                                .trim()
+                                .to_owned()
+                        })
+                        .filter(|text| !text.is_empty())
+                        .ok_or_else(|| Failure::message("Goal text must be nonblank"))
+                })
+                .transpose()?;
+            let budget: Option<ycoding_schema::schema::PositiveInt> =
+                input.optional("maxNoProgress").map_err(invalid)?;
+            let budget = budget.map(|value| value.get() as u64);
+            let wanted = status.as_ref().and_then(LosslessString::as_str);
+            let edits = objective.is_some() || budget.is_some();
+            if action == "update" && edits && matches!(wanted, Some("completed" | "stopped")) {
+                return Err(Failure::message(
+                    "Change the goal or end it, not both: send text and maxNoProgress without status completed or stopped",
+                ));
+            }
             let reservation = if action == "get" {
                 Some(authorize_control(&self.policy, &context, "goal", action, &value).await?)
             } else {
@@ -117,99 +156,75 @@ impl Tool for Goal {
             let revision = snapshot.sequence;
             let before = snapshot.state;
             let existing = before.goal.as_ref();
-            let rework_target = if action == "rework" {
-                let service = self.autonomy.clone();
-                let id = context.session_id.clone();
-                let (owner, target) = crate::exec::spawn_read_blocking(move || {
-                    let owner = service
-                        .goal_owner(&id)
-                        .map_err(failure)?
-                        .ok_or_else(|| Failure::message("No active goal to record rework"))?;
-                    let target = service.snapshot(&owner).map_err(failure)?;
-                    Ok::<_, Failure>((owner, target))
-                })
+            let id = context.session_id.clone();
+            let sessions = self.sessions.clone();
+            let parent = crate::exec::spawn_read_blocking(move || sessions.get(&id))
                 .await
-                .map_err(|_| Failure::Defect("Goal owner unavailable".into()))??;
-                Some((owner, target))
-            } else {
-                None
+                .map_err(|_| Failure::Defect("Session read unavailable".into()))?
+                .map_err(|error| Failure::Defect(error.to_string()))?
+                .ok_or_else(|| Failure::message("Session not found"))?
+                .parent_id;
+            let inherited = match &parent {
+                Some(parent) if matches!(action, "get" | "rework") => {
+                    let service = self.autonomy.clone();
+                    let parent = parent.clone();
+                    crate::exec::spawn_read_blocking(move || {
+                        let Some(owner) = service.goal_owner(&parent).map_err(failure)? else {
+                            return Ok(None);
+                        };
+                        let target = service.snapshot(&owner).map_err(failure)?;
+                        Ok::<_, Failure>(Some((owner, target)))
+                    })
+                    .await
+                    .map_err(|_| Failure::Defect("Goal owner unavailable".into()))??
+                }
+                _ => None,
             };
             let _reservation = match reservation {
                 Some(read) => read,
                 None => authorize_control(&self.policy, &context, "goal", action, &value).await?,
             };
-            if action == "set" && existing.is_some_and(autonomy::Goal::is_active) {
-                return Err(Failure::message(
-                    "An active goal is set. Inspect it with get; only /goal or the UI can replace it.",
-                ));
-            }
-            if action == "set"
-                && before
-                    .goal_request
-                    .as_ref()
-                    .is_some_and(|request| request.status.in_flight())
-            {
-                return Err(Failure::message(
-                    "A user goal request is pending. Do not set another goal.",
-                ));
-            }
-            let stop = async || {
-                let applied = self
-                    .autonomy
-                    .stop_goal_if_current(
-                        &context.session_id,
-                        revision,
-                        context.cancellation.clone(),
-                    )
-                    .await
-                    .map_err(failure)?;
-                applied_state(applied, &context)
-            };
+            let mut owner = None;
             let (returned_action, state, message) = match action {
-                "set" => {
-                    let (objective, budget) = request.expect("validated set request");
-                    let applied = self
-                        .autonomy
-                        .create_goal_unless_busy(
-                            &context.session_id,
-                            revision,
-                            objective,
+                "set" | "stop" | "clear" => {
+                    let change = match action {
+                        "set" => Edit::Set {
+                            objective: objective.expect("validated objective"),
                             budget,
-                            context.cancellation.clone(),
-                        )
-                        .await
-                        .map_err(failure)?;
-                    let state = applied_state(applied, &context)?;
-                    let goal = state.goal.as_ref().expect("created goal");
-                    let message = format!(
-                        "Active goal (iteration 0, noProgress 0/{}): {}",
-                        goal.max_no_progress,
-                        text(&goal.text)
-                    );
+                        },
+                        "stop" => Edit::Stop,
+                        _ => Edit::Clear,
+                    };
+                    let (state, message) = self.edit(&context, revision, &before, change).await?;
                     (action, state, message)
                 }
                 "get" => {
-                    let message = match existing {
-                        None if before
-                            .goal_request
-                            .as_ref()
-                            .is_some_and(|request| request.status.in_flight()) =>
-                        {
-                            "A user goal request is pending. Do not set another goal.".to_owned()
-                        }
+                    let pending = before.request_in_flight();
+                    let mut message = match existing {
+                        None if pending => PENDING.to_owned(),
                         None => "No active goal. Goal is off.".to_owned(),
-                        Some(goal) if goal.is_active() => format!(
-                            "Active goal (iteration {}, noProgress {}/{}): {}",
-                            goal.iteration,
-                            goal.no_progress,
-                            goal.max_no_progress,
-                            text(&goal.text)
-                        ),
-                        Some(goal) => {
-                            format!("Goal is {}: {}", goal.status.as_str(), text(&goal.text))
-                        }
+                        Some(goal) => describe(goal),
                     };
-                    (action, before, message)
+                    let mut shown = before.clone();
+                    if parent.is_some() {
+                        match inherited {
+                            Some((id, target)) if existing.is_none() => {
+                                let goal = target.state.goal.as_ref().expect("owned goal");
+                                let id = text(id.as_lossless());
+                                message = format!(
+                                    "This Session has no goal of its own. The goal of parent Session {id} covers its work: {}",
+                                    describe(goal)
+                                );
+                                owner = Some(id);
+                                shown = target.state;
+                            }
+                            _ if existing.is_some() => {
+                                message = format!("This Session's own goal. {message}");
+                            }
+                            _ => {}
+                        }
+                    }
+                    (action, shown, message)
                 }
                 "report" => {
                     if !existing.is_some_and(autonomy::Goal::is_active) {
@@ -251,42 +266,54 @@ impl Tool for Goal {
                             "Resolved rework requires evidence naming the check that now passes",
                         ));
                     }
-                    let (owner, target) = rework_target.expect("checked rework owner");
+                    let mut targets = Vec::new();
+                    if existing.is_some_and(autonomy::Goal::is_active) {
+                        targets.push((context.session_id.clone(), revision, before.clone()));
+                    }
+                    if let Some((id, target)) = inherited {
+                        targets.push((id, target.sequence, target.state));
+                    }
+                    if targets.is_empty() {
+                        return Err(Failure::message("No active goal to record rework"));
+                    }
                     let unit = text(unit.as_ref().expect("validated unit"));
-                    if owner == context.session_id && target.sequence != revision {
-                        return Err(Failure::message(
-                            "Goal changed; inspect it before recording rework",
-                        ));
-                    }
-                    if !opened
-                        && !target
-                            .state
-                            .goal
-                            .as_ref()
-                            .and_then(|goal| goal.rework_open.as_ref())
-                            .is_some_and(|open| {
-                                open.iter()
-                                    .any(|item| item.unit.as_str() == Some(unit.as_str()))
-                            })
-                    {
-                        return Err(Failure::message(format!("No open rework for {unit}")));
-                    }
-                    let state = self
-                        .autonomy
-                        .rework_if_current(
-                            &owner,
-                            Some((target.sequence, context.cancellation.clone())),
-                            unit.clone(),
-                            reason
+                    if !opened {
+                        targets.retain(|(_, _, state)| {
+                            state
+                                .goal
                                 .as_ref()
-                                .or(evidence.as_ref())
-                                .map(text)
-                                .unwrap_or_default(),
-                            opened,
-                        )
-                        .await
-                        .map_err(failure)?;
-                    let state = applied_state(state, &context)?;
+                                .and_then(|goal| goal.rework_open.as_ref())
+                                .is_some_and(|open| {
+                                    open.iter()
+                                        .any(|item| item.unit.as_str() == Some(unit.as_str()))
+                                })
+                        });
+                        if targets.is_empty() {
+                            return Err(Failure::message(format!("No open rework for {unit}")));
+                        }
+                    }
+                    let detail = reason
+                        .as_ref()
+                        .or(evidence.as_ref())
+                        .map(text)
+                        .unwrap_or_default();
+                    let mut recorded = None;
+                    for (id, sequence, _) in targets {
+                        let applied = self
+                            .autonomy
+                            .rework_if_current(
+                                &id,
+                                Some((sequence, context.cancellation.clone())),
+                                unit.clone(),
+                                detail.clone(),
+                                opened,
+                            )
+                            .await
+                            .map_err(failure)?;
+                        let state = applied_state(applied, &context)?;
+                        recorded.get_or_insert(state);
+                    }
+                    let state = recorded.expect("rework target");
                     let message = if opened {
                         format!(
                             "Rework opened for {unit}; rework count {}. Fix it, re-run the check, then resolve it with evidence.",
@@ -323,44 +350,43 @@ impl Tool for Goal {
                     );
                     (action, state, message)
                 }
-                "update" => {
-                    let goal = existing.ok_or_else(|| {
-                        Failure::message("No existing goal to update. Use set only for an explicit user request.")
-                    })?;
-                    match status.as_ref().and_then(LosslessString::as_str) {
-                        Some("completed") => {
+                _ => {
+                    if edits || wanted == Some("active") {
+                        let change = Edit::Update {
+                            objective,
+                            budget,
+                            resume: wanted == Some("active"),
+                        };
+                        let (state, message) =
+                            self.edit(&context, revision, &before, change).await?;
+                        ("update", state, message)
+                    } else if wanted == Some("stopped") {
+                        let (state, message) =
+                            self.edit(&context, revision, &before, Edit::Stop).await?;
+                        ("update", state, message)
+                    } else {
+                        let goal = existing.ok_or_else(|| {
+                            Failure::message(
+                                "No existing goal to update. Use set with the objective in text.",
+                            )
+                        })?;
+                        if wanted == Some("completed") {
                             let state = self.complete(&context, revision, goal).await?;
                             (
-                                action,
+                                "update",
                                 state,
                                 format!("Goal marked completed: {}", text(&goal.text)),
                             )
-                        }
-                        Some("stopped") => (
-                            action,
-                            stop().await?,
-                            "Goal stopped and removed from sidebar.".into(),
-                        ),
-                        Some("active") if goal.status != GoalStatus::Active => {
-                            return Err(Failure::message(
-                                "Do not resume a goal with this tool. Resume through /goal.",
-                            ));
-                        }
-                        _ => {
+                        } else {
                             let message = format!(
                                 "Goal unchanged: {} (status {})",
                                 text(&goal.text),
                                 goal.status.as_str()
                             );
-                            (action, before, message)
+                            ("update", before, message)
                         }
                     }
                 }
-                _ => (
-                    "stop",
-                    stop().await?,
-                    "Goal stopped and removed from sidebar.".into(),
-                ),
             };
             let encoded = state.encode();
             let goal = match &encoded {
@@ -371,6 +397,10 @@ impl Tool for Goal {
                 ObjectEncoder::new()
                     .field("action", returned_action)
                     .optional("goal", &goal)
+                    .optional(
+                        "owner",
+                        &owner.map(|id: String| LosslessString::from(id.as_str())),
+                    )
                     .field("message", message.as_str())
                     .finish(),
                 message,
@@ -380,6 +410,41 @@ impl Tool for Goal {
 }
 
 impl Goal {
+    async fn edit(
+        &self,
+        context: &Context,
+        revision: i64,
+        before: &State,
+        change: Edit,
+    ) -> Result<(State, String), Failure> {
+        if before.request_in_flight() {
+            return Err(Failure::message(PENDING));
+        }
+        let Planned {
+            next,
+            replaced,
+            message,
+        } = plan(before, change);
+        let Some(next) = next else {
+            return Ok((before.clone(), message));
+        };
+        let notice = replaced
+            .map(|(kind, goal)| notice(&context.session_id, revision, kind, &goal))
+            .transpose()?;
+        let applied = self
+            .autonomy
+            .edit_goal_if_current(
+                &context.session_id,
+                revision,
+                notice,
+                context.cancellation.clone(),
+                next,
+            )
+            .await
+            .map_err(failure)?;
+        Ok((applied_state(applied, context)?, message))
+    }
+
     async fn reviews(
         &self,
         context: &Context,
@@ -534,6 +599,199 @@ impl Goal {
         autonomy::verification::change_rejection(client, id).map_err(defect)
     }
 }
+fn plan(before: &State, change: Edit) -> Planned {
+    let unchanged = |message: String| Planned {
+        next: None,
+        replaced: None,
+        message,
+    };
+    let existing = before.goal.as_ref();
+    match change {
+        Edit::Set { objective, budget } => match existing {
+            Some(goal) if goal.is_active() && same_objective(goal, &objective) => {
+                revise(before, goal, None, budget, false)
+            }
+            _ => {
+                let goal = autonomy::accepted(before.replace_goal(autonomy::Goal {
+                    set_by_session: true,
+                    ..autonomy::Goal::new(&objective, None, budget)
+                }));
+                let created = goal.goal.as_ref().expect("created goal");
+                Planned {
+                    message: format!(
+                        "Active goal (iteration 0, noProgress 0/{}): {}",
+                        created.max_no_progress,
+                        text(&created.text)
+                    ),
+                    replaced: existing
+                        .filter(|old| !same_objective(old, &objective))
+                        .map(|old| ("replaced", old.clone())),
+                    next: Some(goal),
+                }
+            }
+        },
+        Edit::Update {
+            objective,
+            budget,
+            resume,
+        } => match (existing, objective) {
+            (Some(goal), objective) => revise(before, goal, objective, budget, resume),
+            (None, Some(objective)) => plan(before, Edit::Set { objective, budget }),
+            (None, None) => {
+                unchanged("No goal to change. Use set with the objective in text.".into())
+            }
+        },
+        Edit::Stop => match existing {
+            None => unchanged("No goal to stop.".into()),
+            Some(goal) if goal.status == GoalStatus::Stopped => {
+                unchanged("Goal already stopped.".into())
+            }
+            Some(_) => Planned {
+                next: Some(before.stop_goal()),
+                replaced: None,
+                message: "Goal stopped and removed from sidebar.".into(),
+            },
+        },
+        Edit::Clear => match existing {
+            None => unchanged("No goal to clear.".into()),
+            Some(goal) => Planned {
+                next: Some(State {
+                    goal: None,
+                    ..before.clone()
+                }),
+                replaced: Some(("cleared", goal.clone())),
+                message: format!("Goal cleared: {}", text(&goal.text)),
+            },
+        },
+    }
+}
+
+fn revise(
+    before: &State,
+    goal: &autonomy::Goal,
+    objective: Option<String>,
+    budget: Option<u64>,
+    resume: bool,
+) -> Planned {
+    let mut state = if resume && !goal.is_active() {
+        autonomy::accepted(before.resume_goal().expect("existing goal"))
+    } else {
+        before.clone()
+    };
+    let mut next = state.goal.clone().expect("existing goal");
+    if resume && !goal.is_active() {
+        next.set_by_session = true;
+    }
+    let mut replaced = None;
+    if let Some(objective) = objective.filter(|objective| !same_objective(goal, objective)) {
+        let previous = text(goal.raw_text.as_ref().unwrap_or(&goal.text));
+        let named = autonomy::verification::required_checks(&objective);
+        let kept = autonomy::verification::required_checks(&previous)
+            .into_iter()
+            .filter(|check| !named.contains(check))
+            .map(|check| format!("`{check}`"))
+            .collect::<Vec<_>>();
+        next.raw_text = Some(if kept.is_empty() {
+            objective.as_str().into()
+        } else {
+            format!("{objective}\nStill required: {}", kept.join(", ")).into()
+        });
+        if !next.set_by_session && next.user_text.is_none() {
+            next.user_text = Some(goal.text.clone());
+        }
+        next.text = objective.into();
+        next.supervision = None;
+        next.last_progress_digest = None;
+        replaced = Some(("updated", goal.clone()));
+    }
+    if let Some(budget) = budget {
+        next.max_no_progress = budget;
+    }
+    state.goal = Some(next.clone());
+    let message = format!("Goal updated. {}", describe(&next));
+    if state == *before {
+        return Planned {
+            next: None,
+            replaced: None,
+            message: format!("Goal unchanged. {}", describe(goal)),
+        };
+    }
+    Planned {
+        next: Some(state),
+        replaced,
+        message,
+    }
+}
+
+fn same_objective(goal: &autonomy::Goal, objective: &str) -> bool {
+    goal.text.as_str() == Some(objective)
+        || goal.raw_text.as_ref().and_then(LosslessString::as_str) == Some(objective)
+}
+
+fn describe(goal: &autonomy::Goal) -> String {
+    if goal.is_active() {
+        format!(
+            "Active goal (iteration {}, noProgress {}/{}): {}",
+            goal.iteration,
+            goal.no_progress,
+            goal.max_no_progress,
+            text(&goal.text)
+        )
+    } else {
+        format!("Goal is {}: {}", goal.status.as_str(), text(&goal.text))
+    }
+}
+
+fn notice(
+    session: &ycoding_schema::session::Id,
+    revision: i64,
+    kind: &str,
+    goal: &autonomy::Goal,
+) -> Result<pending::Request, Failure> {
+    let defect = |error: String| Failure::Defect(error);
+    let identity = sha256(&format!("{}\0{revision}", text(session.as_lossless())));
+    let body = format!(
+        "This Session {kind} its goal. The previous goal no longer applies as written (status {}, iteration {}, noProgress {}/{}): {}",
+        goal.status.as_str(),
+        goal.iteration,
+        goal.no_progress,
+        goal.max_no_progress,
+        text(&goal.text)
+    );
+    let input = session_pending::Message::decode(
+        &ObjectEncoder::new()
+            .field("type", "synthetic")
+            .field(
+                "data",
+                &ObjectEncoder::new()
+                    .field("text", body.as_str())
+                    .field("description", format!("Goal · {kind}").as_str())
+                    .field(
+                        "metadata",
+                        &ObjectEncoder::new()
+                            .field(
+                                "autonomy",
+                                &ObjectEncoder::new().field("goal", &true).finish(),
+                            )
+                            .finish(),
+                    )
+                    .finish(),
+            )
+            .field("delivery", "steer")
+            .finish(),
+    )
+    .map_err(|error| defect(error.to_string()))?;
+    Ok(pending::Request {
+        id: session_message::Id::new(format!("msg_goal_change_{}", &identity[..24]))
+            .map_err(|error| defect(error.to_string()))?,
+        session_id: session.clone(),
+        input,
+        event_id: crate::session::projector::random_event_id()
+            .map_err(|error| defect(error.to_string()))?,
+        created: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
 fn applied_state(applied: autonomy::Applied, context: &Context) -> Result<State, Failure> {
     if applied.applied {
         Ok(applied.state)

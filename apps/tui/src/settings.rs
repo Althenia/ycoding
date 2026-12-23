@@ -94,6 +94,14 @@ impl Settings {
             .collect()
     }
 
+    pub(crate) fn accent(&self) -> &str {
+        self.value["theme"]["accent"].as_str().unwrap_or("theme")
+    }
+
+    pub(crate) fn panel_left(&self) -> bool {
+        self.value["session"]["sidebar_side"] == "left"
+    }
+
     pub(crate) fn sidebar_hidden(&self) -> bool {
         self.value["session"]["sidebar"] == "hide"
     }

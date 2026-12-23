@@ -138,7 +138,7 @@ fn t01_f1_and_question_away_from_text_open_keys_pane_and_invoke_actions() {
     assert!(matches!(monitor_action, Action::Service(_)));
     assert!(matches!(
         &app.modal,
-        Modal::Service(dialog) if matches!(dialog.as_ref(), crate::services::Dialog::Status(_))
+        Modal::Service(dialog) if matches!(dialog.as_ref(), crate::services::Dialog::Monitor(_))
     ));
 
     app.modal = Modal::None;
@@ -329,6 +329,40 @@ fn t04_monitor_lifecycle_tracks_due_and_clears_on_disconnect() {
     app.disconnected("Connection lost");
     assert!(crate::services::monitor_refresh_at(&app).is_none());
     assert!(app.services.monitoring_pending.is_none());
+}
+
+#[test]
+fn the_runtime_monitor_shows_its_samples_and_opens_diagnostics() {
+    let mut app = v3_session_app();
+    let size = (100, 30);
+    assert!(matches!(
+        crate::services::open_monitor(&mut app),
+        crate::services::Next::Requests(_)
+    ));
+    let shown = view::frame(&app, size)
+        .lines
+        .into_iter()
+        .map(|line| line.text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "Runtime monitor",
+        "Round trip",
+        "RSS",
+        "CPU",
+        "Runtime diagnostics",
+    ] {
+        assert!(shown.contains(expected), "{expected}: {shown}");
+    }
+    assert!(!shown.contains("MCP servers"), "{shown}");
+    for _ in 0..3 {
+        app.edit(Key::Down, size);
+    }
+    app.edit(Key::Enter, size);
+    assert!(matches!(
+        &app.modal,
+        Modal::Service(dialog) if matches!(dialog.as_ref(), crate::services::Dialog::Status(_))
+    ));
 }
 
 #[test]
@@ -732,4 +766,143 @@ fn compact_80x24_footer_preserves_keys_and_mandatory_safety_with_long_model_labe
             .any(|spot| spot.intent == Intent::Run(Command::Update)),
         "missing Update hotspot at 32x20: {update_row:?}"
     );
+}
+
+#[test]
+fn keys_the_user_bound_win_over_the_diff_and_board_shortcuts() {
+    let size = (110, 50);
+    for (letter, hidden, kept) in [
+        ('r', "restore changes", "open review"),
+        ('g', "open review", "restore changes"),
+    ] {
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/landing".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_keys".into()),
+        );
+        app.apply_settings(crate::settings::Settings::with(
+            serde_json::json!({"keybinds": {"help_show": letter.to_string()}}),
+        ));
+        app.run(crate::palette::Command::Diff);
+        let screen = |app: &crate::session::App| {
+            crate::view::frame(app, size)
+                .lines
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let shown = screen(&app);
+        assert!(shown.contains("copy patch"), "{shown}");
+        assert!(!shown.contains(hidden), "{letter}: {shown}");
+        assert!(shown.contains(kept), "{letter}: {shown}");
+        app.edit(Key::Char(letter), size);
+        assert!(app.history.diff.is_none(), "{letter} kept the diff open");
+        assert!(
+            matches!(app.modal, crate::session::Modal::Help),
+            "{letter} did not open help: {}",
+            screen(&app)
+        );
+    }
+}
+
+#[test]
+fn a_bound_r_runs_any_command_and_closes_diff_behind_its_help() {
+    let size = (110, 50);
+    for (command, help_open) in [("input_clear", false), ("help_show", true)] {
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/landing".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_keys".into()),
+        );
+        app.apply_settings(crate::settings::Settings::with(
+            serde_json::json!({"keybinds": {command: "g"}}),
+        ));
+        for letter in "note".chars() {
+            app.edit(Key::Char(letter), size);
+        }
+        assert_eq!(app.draft.text(), "note");
+        app.run(crate::palette::Command::Diff);
+        if help_open {
+            app.edit(Key::Char('?'), size);
+        }
+        app.edit(Key::Char('g'), size);
+        assert!(
+            app.history.diff.is_none(),
+            "{command}: the diff stayed open"
+        );
+        if help_open {
+            assert!(
+                matches!(app.modal, crate::session::Modal::Help),
+                "{command}"
+            );
+        } else {
+            assert_eq!(app.draft.text(), "", "{command} did not run");
+        }
+    }
+}
+
+fn diff_app(bindings: serde_json::Value) -> crate::session::App {
+    let mut app = crate::session::App::new(
+        ycoding_client::Location {
+            directory: "/landing".into(),
+            workspace_id: None,
+        },
+        crate::launch::Selection::Exact("ses_keys".into()),
+    );
+    app.apply_settings(crate::settings::Settings::with(
+        serde_json::json!({ "keybinds": bindings }),
+    ));
+    app.run(crate::palette::Command::Diff);
+    app
+}
+
+#[test]
+fn an_unbound_r_or_g_closes_only_the_help_or_source_picker() {
+    let size = (110, 50);
+    for open in ['?', 'd'] {
+        for letter in ['r', 'g'] {
+            let mut app = diff_app(serde_json::json!({}));
+            app.edit(Key::Char(open), size);
+            assert!(
+                app.history
+                    .diff
+                    .as_ref()
+                    .is_some_and(|diff| diff.overlay_open())
+            );
+            assert!(matches!(
+                app.edit(Key::Char(letter), size),
+                crate::session::Action::None
+            ));
+            assert!(
+                app.history
+                    .diff
+                    .as_ref()
+                    .is_some_and(|diff| !diff.overlay_open()),
+                "{open} {letter}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_bound_letter_whose_command_cannot_run_keeps_diff_and_says_why() {
+    let size = (110, 50);
+    for command in ["input_clear", "messages_redo"] {
+        let mut app = diff_app(serde_json::json!({ command: "g" }));
+        app.edit(Key::Char('g'), size);
+        assert!(app.history.diff.is_some(), "{command} closed the diff");
+        assert_eq!(app.draft.text(), "", "{command} typed its letter");
+        let shown = crate::view::frame(&app, size)
+            .lines
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains("cannot run now"), "{command}: {shown}");
+    }
 }

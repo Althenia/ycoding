@@ -230,7 +230,7 @@ pub(super) fn render(
                     ))
                     .child(buttons.action_id(
                         "prompt-map-fork-session".into(),
-                        "Fork session",
+                        "Fork conversation",
                         can_write,
                         Event::Manage(ui::SessionManage::Fork),
                     )),
@@ -365,7 +365,7 @@ pub(super) fn render(
         div()
             .text_size(px(11.5))
             .text_color(rgb(palette.tertiary_ink))
-            .child("After jumping, return from the workspace header. Fork before prompt copies only earlier messages. Fork session copies the full conversation."),
+            .child("After jumping, return from the workspace header. Fork before prompt copies only earlier messages. Fork conversation copies all of it."),
     )
     .into_any_element()
 }

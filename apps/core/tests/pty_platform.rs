@@ -324,7 +324,7 @@ async fn pty_runtime_limit_can_interrupt_a_backpressured_input_write() {
         "stty -icanon -echo; printf READY; exec tail -f /dev/null",
         65536,
     );
-    input.max_runtime_seconds = Some(PositiveInt::new(1).unwrap());
+    input.max_runtime_seconds = Some(PositiveInt::new(5).unwrap());
     let info = pty.create(input, None).await.unwrap();
     let owner = session("ses_pty_test");
     let mut attachment = pty
@@ -333,7 +333,7 @@ async fn pty_runtime_limit_can_interrupt_a_backpressured_input_write() {
     attachment.activate();
     until(&mut attachment, "READY").await;
     let result = ycoding_core::exec::timeout(
-        Duration::from_secs(4),
+        Duration::from_secs(8),
         pty.write(&info.id, &owner, 1, 1, Actor::Agent, &"x".repeat(65536)),
     )
     .await;

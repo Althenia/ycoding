@@ -239,6 +239,10 @@
   text-align: start;
 }
 
+.team-ops__menu-item > svg {
+  margin-inline-start: auto;
+}
+
 .team-ops__menu-item[aria-checked="true"] {
   color: var(--yc-accent-ink);
   font-weight: var(--yc-weight-semibold);
@@ -968,4 +972,9 @@
   .team-ops .team-ops__child-node:not(:last-child)::before { block-size: auto; }
   .team-ops .team-ops__child-node + .team-ops__child-node::before { inset-block-start: 0; }
   .team-ops .team-ops__child-node + .team-ops__child-node:last-child::before { block-size: 29px; }
+}
+
+.team-ops__more > summary {
+  color: var(--yc-ink-tertiary);
+  font: var(--yc-weight-regular) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans);
 }

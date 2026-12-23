@@ -853,6 +853,133 @@ fn backend_task_rows_overlap_by_task_path_while_totals_count_each_request_once()
     }
 }
 
+fn timed_task(store: &Store, child: &'static str, state: &'static str, created: i64, updated: i64) {
+    task(store, child, "ses_one");
+    store
+        .submit(move |tx| {
+            let mut row = tx
+                .get::<TaskTable>(&ycoding_store::tuple_key(&[
+                    ycoding_store::KeyPart::String(&child.into()),
+                ]))?
+                .unwrap();
+            row.state = state.into();
+            row.time_created = created;
+            row.time_updated = updated;
+            TaskTable::put(tx, &row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+#[test]
+fn task_rows_report_finished_running_and_resumed_durations_and_omit_missing_times() {
+    let (store, service) = setup();
+    sessions(
+        &store,
+        ["ses_done", "ses_busy", "ses_again", "ses_untimed"]
+            .into_iter()
+            .map(|name| (name, Some("ses_one")))
+            .collect(),
+    );
+    let started = chrono::Utc::now().timestamp_millis() - 120_000;
+    timed_task(&store, "ses_done", "completed", 1_000, 61_000);
+    timed_task(&store, "ses_busy", "running", started, started + 1);
+    timed_task(&store, "ses_again", "failed", 1_000, 500_000);
+    store
+        .submit(|tx| {
+            ycoding_store::resources::set_kv(
+                tx,
+                &r#"task-run:"ses_again""#.into(),
+                &Document::new(ycoding_schema::JsonValue::Number(2.0))?,
+                1,
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    timed_task(&store, "ses_untimed", "completed", 0, 0);
+    insert(
+        &store,
+        vec![
+            Spec::new("ses_one", "prq_d1", 1).task_path(&["ses_done"]),
+            Spec::new("ses_one", "prq_d2", 2).task_path(&["ses_busy"]),
+            Spec::new("ses_one", "prq_d3", 3).task_path(&["ses_again"]),
+            Spec::new("ses_one", "prq_d4", 4).task_path(&["ses_untimed"]),
+            Spec::new("ses_one", "prq_d5", 5),
+        ],
+    );
+    let report = all(&store, &service, r#"{"group":"task"}"#);
+    let done = row_of(&report, r#"["task","ses_done"]"#);
+    expect_same(
+        at(&report, &format!("rows.{done}.duration")),
+        r#"{"milliseconds":60000,"running":false,"resumed":false}"#,
+        "finished",
+    );
+    let busy = row_of(&report, r#"["task","ses_busy"]"#);
+    assert!(number(&report, &format!("rows.{busy}.duration.milliseconds")) >= 120_000.0);
+    expect_same(
+        at(&report, &format!("rows.{busy}.duration.running")),
+        "true",
+        "running",
+    );
+    let again = row_of(&report, r#"["task","ses_again"]"#);
+    expect_same(
+        at(&report, &format!("rows.{again}.duration")),
+        r#"{"milliseconds":499000,"running":false,"resumed":true}"#,
+        "resumed, first start to last end",
+    );
+    let untimed = row_of(&report, r#"["task","ses_untimed"]"#);
+    assert!(!has(&report, &format!("rows.{untimed}.duration")));
+    let main = row_of(&report, r#"["task",null]"#);
+    assert!(!has(&report, &format!("rows.{main}.duration")));
+}
+
+#[test]
+fn task_rows_name_their_owner_session_and_omit_the_title_of_a_removed_owner() {
+    let (store, service) = setup();
+    sessions(
+        &store,
+        vec![
+            ("ses_kept", Some("ses_one")),
+            ("ses_orphan", Some("ses_one")),
+            ("ses_gone", Some("ses_one")),
+        ],
+    );
+    task(&store, "ses_kept", "ses_one");
+    task(&store, "ses_orphan", "ses_gone");
+    store
+        .submit(|tx| {
+            tx.delete::<SessionTable>(&ycoding_store::tuple_key(&[
+                ycoding_store::KeyPart::String(&"ses_gone".into()),
+            ]))
+            .map(|_| ())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    insert(
+        &store,
+        vec![
+            Spec::new("ses_one", "prq_o1", 1).task_path(&["ses_kept"]),
+            Spec::new("ses_one", "prq_o2", 2).task_path(&["ses_orphan"]),
+        ],
+    );
+    let report = all(&store, &service, r#"{"group":"task"}"#);
+    let kept = row_of(&report, r#"["task","ses_kept"]"#);
+    assert_eq!(
+        string(&report, &format!("rows.{kept}.owner.sessionID")),
+        "ses_one"
+    );
+    assert!(has(&report, &format!("rows.{kept}.owner.title")));
+    let orphan = row_of(&report, r#"["task","ses_orphan"]"#);
+    assert_eq!(
+        string(&report, &format!("rows.{orphan}.owner.sessionID")),
+        "ses_gone"
+    );
+    assert!(!has(&report, &format!("rows.{orphan}.owner.title")));
+}
+
 #[test]
 fn session_scope_task_rows_follow_the_task_ancestry_of_the_ledger_session() {
     let (store, service) = setup();

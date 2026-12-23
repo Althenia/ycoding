@@ -52,6 +52,22 @@ pub(crate) struct AuditionState {
     pub(crate) error: Option<String>,
 }
 
+/// The newest waveform bars, shared by the voice preview and the motion example page.
+pub(crate) fn wave(waveform: &[f32]) -> String {
+    (0..WAVEFORM_BARS)
+        .map(|index| {
+            let offset = waveform.len().saturating_sub(WAVEFORM_BARS);
+            let level = waveform
+                .get(offset + index)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let bucket = ((level * (BARS.len() - 1) as f32).round() as usize).min(BARS.len() - 1);
+            BARS[bucket]
+        })
+        .collect()
+}
+
 impl AuditionState {
     pub(crate) fn is_active(&self) -> bool {
         self.handle.is_some()
@@ -63,20 +79,7 @@ impl AuditionState {
         }
         let played_s = self.played_samples as f64 / f64::from(SAMPLE_RATE);
         let received_s = self.received_samples as f64 / f64::from(SAMPLE_RATE);
-        let wave: String = (0..WAVEFORM_BARS)
-            .map(|index| {
-                let offset = self.waveform.len().saturating_sub(WAVEFORM_BARS);
-                let level = self
-                    .waveform
-                    .get(offset + index)
-                    .copied()
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 1.0);
-                let bucket =
-                    ((level * (BARS.len() - 1) as f32).round() as usize).min(BARS.len() - 1);
-                BARS[bucket]
-            })
-            .collect();
+        let wave = wave(&self.waveform);
         let percent = if self.received_samples > 0 {
             ((self.played_samples.min(self.received_samples) as f64 / self.received_samples as f64)
                 * 100.0)

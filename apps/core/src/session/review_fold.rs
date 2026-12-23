@@ -478,6 +478,7 @@ pub(crate) fn fold_session(
         let Some(last) = page.last() else {
             break;
         };
+        crate::session::store::projection::journal::read_rows(page.len());
         after = Some(last.cursor.clone());
         events.extend(page.into_iter().map(|entry| entry.record));
     }
@@ -497,6 +498,7 @@ pub(crate) fn fold_session(
             let Some(last) = page.last() else {
                 break;
             };
+            crate::session::store::projection::journal::read_rows(page.len());
             after = Some(last.cursor.clone());
             events.extend(page.into_iter().map(|entry| entry.record));
         }
@@ -526,6 +528,7 @@ fn history(snapshot: &Snapshot, aggregate: &LosslessString) -> Result<Vec<Event>
             let Some(last) = page.last() else {
                 break;
             };
+            crate::session::store::projection::journal::read_rows(page.len());
             after = Some(last.cursor.clone());
             events.extend(page.into_iter().map(|entry| entry.record));
         }

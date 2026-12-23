@@ -5,14 +5,24 @@ panel 0 0 110 30
 ~1:-/10131b 1:4d8eff/0b0e15 1:-/0b0e15 6:c2c6d6/0b0e15 1:-/0b0e15 10:c2c6d6/0b0e15 1:-/0b0e15 2:c2c6d6/0b0e15 1:-/0b0e15 4:c2c6d6/0b0e15 1:-/0b0e15 1:c2c6d6/0b0e15 1:-/0b0e15 6:c2c6d6/0b0e15 1:-/0b0e15 4:c2c6d6/0b0e15 66:-/0b0e15 2:-/10131b
 |
 ~110:-/10131b
+|     CURRENT WORKSPACE
+~3:-/10131b 2:-/0b0e15 7:c2c6d6/0b0e15 1:-/0b0e15 9:c2c6d6/0b0e15 85:-/0b0e15 3:-/10131b
+|     /tmp/ycoding/palette-keyboard
+~3:-/10131b 2:-/0b0e15 29:e0e2ed/0b0e15b 73:-/0b0e15 3:-/10131b
+|
+~110:-/10131b
+|   ctrl+n Add folder · New chat: home · New project: /projects
+~3:-/10131b 6:adc6ff/10131b 1:-/10131b 3:adc6ff/10131b 1:-/10131b 6:adc6ff/10131b 1:-/10131b 1:adc6ff/10131b 1:-/10131b 3:adc6ff/10131b 1:-/10131b 5:adc6ff/10131b 1:-/10131b 4:adc6ff/10131b 1:-/10131b 1:adc6ff/10131b 1:-/10131b 3:adc6ff/10131b 1:-/10131b 8:adc6ff/10131b 1:-/10131b 9:adc6ff/10131b 48:-/10131b
+|
+~110:-/10131b
 |      app /srv/app                                                                                           █
 ~2:-/10131b 4:-/0b0e15 3:adc6ff/0b0e15b 1:-/0b0e15 8:c2c6d6/0b0e15 91:-/0b0e15 1:424754/10131b
-|    ✓ subdir   /srv/app/packages/pkg-01                                         0 sess 0 min ago             █
+|    ✓ subdir   /srv/app/packages/pkg-01                                         0 sess 0 min ago             ▀
 ~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 41:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:424754/10131b
-|    ✓ subdir   /srv/app/packages/pkg-02                                         1 sess 7 min ago             █
-~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 41:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:424754/10131b
-|    ✓ subdir   /srv/app/packages/pkg-03                                        2 sess 14 min ago             █
-~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 40:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:424754/10131b
+|    ✓ subdir   /srv/app/packages/pkg-02                                         1 sess 7 min ago
+~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 41:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:-/10131b
+|    ✓ subdir   /srv/app/packages/pkg-03                                        2 sess 14 min ago
+~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 40:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:-/10131b
 |    ✓ subdir   /srv/app/packages/pkg-04                                        3 sess 21 min ago
 ~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 40:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:-/10131b
 |    ✓ subdir   /srv/app/packages/pkg-05                                        4 sess 28 min ago
@@ -46,16 +56,6 @@ panel 0 0 110 30
 |    ✓ subdir   /srv/app/packages/pkg-19                                         18 sess 2 hr ago
 ~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 41:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:-/10131b
 |    ✓ subdir   /srv/app/packages/pkg-20                                         19 sess 2 hr ago
-~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 41:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:-/10131b
-|    ✓ subdir   /srv/app/packages/pkg-21                                         20 sess 2 hr ago
-~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 41:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:-/10131b
-|    ✓ subdir   /srv/app/packages/pkg-22                                         21 sess 2 hr ago
-~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 41:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:-/10131b
-|    ✓ subdir   /srv/app/packages/pkg-23                                         22 sess 2 hr ago
-~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 41:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:-/10131b
-|    ✓ subdir   /srv/app/packages/pkg-24                                         23 sess 2 hr ago
-~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 41:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:-/10131b
-|    ✓ subdir   /srv/app/packages/pkg-25                                         24 sess 2 hr ago
 ~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 24:e0e2ed/1d2027 41:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 13:-/1d2027 1:-/10131b
 |   ↑↓ select · enter open · ctrl+n add folder · ctrl+d delete copy · ctrl+x forget · ctrl+r refresh · esc
 ~3:-/10131b 2:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 7:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 5:-/10131b

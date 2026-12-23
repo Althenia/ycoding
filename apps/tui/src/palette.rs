@@ -81,6 +81,8 @@ pub(crate) enum Command {
     MachinePairing,
     Privacy,
     StartSource,
+    ComposerExample,
+    MotionExample,
     Docs,
     Timeline,
     Daybreak,
@@ -143,10 +145,13 @@ pub(crate) enum Command {
     FocusSheet,
     UnitTimeline,
     BoardToggle,
+    BoardMore,
     Usage,
     GateAllowOnce,
     GateAllowSession,
     GateDeny,
+    Tool(crate::tool_page::Kind),
+    ComponentStates,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -276,6 +281,14 @@ const ENTRIES: &[Entry] = &[
         "View",
         &[],
         "⌃x f",
+        Scope::Session,
+    ),
+    entry(
+        Command::BoardMore,
+        "More: unit cards on Board and Timeline",
+        "View",
+        &[],
+        "f4",
         Scope::Session,
     ),
     entry(
@@ -515,6 +528,17 @@ const ENTRIES: &[Entry] = &[
             Scope::Always,
         ),
         "Inspect installed plugins and supplied tools (read-only)",
+    ),
+    described(
+        entry(
+            Command::ComponentStates,
+            "Component states",
+            "System",
+            &["components"],
+            "",
+            Scope::Slash,
+        ),
+        "Buttons, inputs, loading states and overlays",
     ),
     entry(
         Command::Pair,
@@ -1338,6 +1362,22 @@ const ENTRIES: &[Entry] = &[
         Scope::Always,
     ),
     entry(
+        Command::ComposerExample,
+        "Composer states (example)",
+        "System",
+        &["composer-states"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::MotionExample,
+        "Motion & typography (example)",
+        "System",
+        &["motion"],
+        "",
+        Scope::Always,
+    ),
+    entry(
         Command::Stash,
         "Stash prompt",
         "Prompt",
@@ -1368,6 +1408,62 @@ const ENTRIES: &[Entry] = &[
         &[],
         "",
         Scope::Stashed,
+    ),
+    entry(
+        Command::Tool(crate::tool_page::Kind::Attach),
+        "Attach",
+        "Pages",
+        &["attach"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Tool(crate::tool_page::Kind::More),
+        "More tools",
+        "Pages",
+        &["more"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Tool(crate::tool_page::Kind::Location),
+        "New chat location",
+        "Pages",
+        &["location"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Tool(crate::tool_page::Kind::Manage),
+        "Manage session",
+        "Pages",
+        &["manage"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Tool(crate::tool_page::Kind::Profile),
+        "Profile & effort",
+        "Pages",
+        &["profile"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Tool(crate::tool_page::Kind::ToolDetails),
+        "Tool details",
+        "Pages",
+        &["tool-details"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Tool(crate::tool_page::Kind::Recall),
+        "Cue & Recall",
+        "Pages",
+        &["cue-recall"],
+        "",
+        Scope::Session,
     ),
 ];
 
@@ -1678,14 +1774,17 @@ mod tests {
             .collect::<Vec<_>>();
         let app = home();
         let rows = shown(&app);
-        let at = rows
+        let listed = |row: &[String; 5]| {
+            bun.iter()
+                .position(|cells| cells.as_slice() == row.as_slice())
+        };
+        let added = rows
             .iter()
-            .map(|row| {
-                bun.iter()
-                    .position(|cells| cells.as_slice() == row.as_slice())
-                    .unwrap_or_else(|| panic!("{row:?} is not in the Bun home catalog"))
-            })
+            .filter(|row| listed(row).is_none())
+            .map(|row| row[4].as_str())
             .collect::<Vec<_>>();
+        assert_eq!(added, ["/composer-states", "/motion"]);
+        let at = rows.iter().filter_map(listed).collect::<Vec<_>>();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{rows:#?}");
         let session = |rows: Vec<Vec<String>>| {
             rows.into_iter()

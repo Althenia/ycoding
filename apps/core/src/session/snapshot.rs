@@ -2,15 +2,19 @@ use super::revert::{SnapshotFailure, Snapshots};
 use crate::platform::git::{Repository, Service};
 use ring::digest;
 use std::{
+    collections::BTreeSet,
     fmt::Display,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 use ycoding_schema::{file_diff, schema::RelativePath, snapshot};
 
 const MAXIMUM_UNTRACKED_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const DIFF_CONTEXT: usize = 3;
+const UNSAVED: &str = "ycoding-unsaved";
+const OFF: &str = "snapshots are turned off";
+const NOT_GIT: &str = "the folder is not a Git repository";
 
 pub struct GitSnapshots {
     git: Arc<Service>,
@@ -20,6 +24,7 @@ pub struct GitSnapshots {
     directory: PathBuf,
     enabled: bool,
     repositories: OnceLock<Result<Repositories, SnapshotFailure>>,
+    failed: Mutex<Option<String>>,
 }
 
 struct Repositories {
@@ -45,6 +50,7 @@ impl GitSnapshots {
             directory,
             enabled,
             repositories: OnceLock::new(),
+            failed: Mutex::new(None),
         }
     }
 
@@ -63,10 +69,13 @@ impl GitSnapshots {
             .git
             .discover(&self.project_directory)
             .map_err(|cause| failure("capture", cause))?
-            .ok_or_else(|| failure("capture", "Project is not a Git repository"))?;
+            .ok_or_else(|| failure("capture", NOT_GIT))?;
         let worktree =
             fs::canonicalize(&source.worktree).map_err(|cause| failure("capture", cause))?;
         let git_directory = snapshot_directory(&self.data, &self.project_id, &worktree);
+        if git_directory.join("HEAD").exists() {
+            self.set_aside_mismatched(&source, &worktree, &git_directory)?;
+        }
         let snapshot = if git_directory.join("HEAD").exists() {
             Repository {
                 worktree: worktree.clone(),
@@ -92,22 +101,188 @@ impl GitSnapshots {
     }
 }
 
-impl Snapshots for GitSnapshots {
-    fn capture(&self) -> Option<snapshot::Id> {
-        if !self.enabled {
-            return None;
-        }
-        let repositories = self.repositories("capture").ok()?;
-        let tree = self
+impl GitSnapshots {
+    fn set_aside_mismatched(
+        &self,
+        source: &Repository,
+        worktree: &Path,
+        git_directory: &Path,
+    ) -> Result<(), SnapshotFailure> {
+        let existing = Repository {
+            worktree: worktree.to_path_buf(),
+            git_directory: git_directory.to_path_buf(),
+            common_directory: git_directory.to_path_buf(),
+        };
+        let expected = self
             .git
-            .capture_tree(
+            .object_format(source)
+            .map_err(|cause| failure("capture", cause))?;
+        let actual = self
+            .git
+            .object_format(&existing)
+            .map_err(|cause| failure("capture", cause))?;
+        if actual == expected {
+            return Ok(());
+        }
+        let name = git_directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("snapshot");
+        let aside = (1..)
+            .map(|index| git_directory.with_file_name(format!("{name}.{actual}-{index}")))
+            .find(|path| !path.exists())
+            .ok_or_else(|| failure("capture", "No free name for the old snapshot repository"))?;
+        tracing::warn!(
+            from = %actual,
+            to = %expected,
+            "set aside a snapshot repository with the wrong object format"
+        );
+        fs::rename(git_directory, aside).map_err(|cause| failure("capture", cause))
+    }
+
+    fn take(&self) -> Result<snapshot::Id, SnapshotFailure> {
+        let repositories = self.repositories("capture")?;
+        let (tree, skipped) = self
+            .git
+            .capture_tree_reporting(
                 &repositories.snapshot,
                 &[&repositories.scope],
                 Some(&repositories.source),
                 Some(MAXIMUM_UNTRACKED_FILE_BYTES),
             )
-            .ok()?;
-        snapshot::Id::new(tree).ok()
+            .map_err(|cause| failure("capture", cause))?;
+        record_unsaved(&repositories.snapshot.git_directory, &tree, &skipped)?;
+        snapshot::Id::new(tree).map_err(|cause| failure("capture", format!("{cause:?}")))
+    }
+}
+
+fn resolve(directory: &Path, path: &str) -> PathBuf {
+    let target = directory.join(path);
+    let parent = target
+        .parent()
+        .and_then(|parent| fs::canonicalize(parent).ok());
+    match (parent, target.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => target,
+    }
+}
+
+fn record_unsaved(directory: &Path, tree: &str, skipped: &[String]) -> Result<(), SnapshotFailure> {
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    let folder = directory.join(UNSAVED);
+    fs::create_dir_all(&folder).map_err(|cause| failure("capture", cause))?;
+    let path = folder.join(tree);
+    let mut names = fs::read_to_string(&path)
+        .unwrap_or_default()
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    names.extend(skipped.iter().cloned());
+    fs::write(path, names.into_iter().collect::<Vec<_>>().join("\0"))
+        .map_err(|cause| failure("capture", cause))
+}
+
+impl Snapshots for GitSnapshots {
+    fn capture(&self) -> Option<snapshot::Id> {
+        if !self.enabled {
+            return None;
+        }
+        let taken = self.take();
+        *self
+            .failed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            taken.as_ref().err().map(|cause| cause.message.clone());
+        match taken {
+            Ok(tree) => Some(tree),
+            Err(cause) => {
+                tracing::warn!(error = %cause.message, "snapshot capture failed");
+                None
+            }
+        }
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        if !self.enabled {
+            return Some(OFF.into());
+        }
+        if let Err(cause) = self.repositories("capture") {
+            return Some(if cause.message == NOT_GIT {
+                cause.message
+            } else {
+                format!("the snapshot could not be taken: {}", cause.message)
+            });
+        }
+        self.failed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|cause| format!("the snapshot could not be taken: {cause}"))
+    }
+
+    fn unsaved(&self, tree: &snapshot::Id) -> Vec<RelativePath> {
+        let Ok(repositories) = self.repositories("files") else {
+            return Vec::new();
+        };
+        let Ok(tree) = text(tree.as_lossless()) else {
+            return Vec::new();
+        };
+        fs::read_to_string(repositories.snapshot.git_directory.join(UNSAVED).join(tree))
+            .unwrap_or_default()
+            .split('\0')
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| RelativePath::new(name).ok())
+            .collect()
+    }
+
+    fn holds(&self, tree: &snapshot::Id, file: &RelativePath) -> bool {
+        let Ok(repositories) = self.repositories("files") else {
+            return true;
+        };
+        match (text(tree.as_lossless()), text(file.as_lossless())) {
+            (Ok(tree), Ok(file)) => !matches!(
+                self.git.entry(&repositories.snapshot, &tree, &file),
+                Ok(None)
+            ),
+            _ => true,
+        }
+    }
+
+    fn locate(&self, path: &str) -> String {
+        if !self.enabled {
+            return path.to_owned();
+        }
+        self.repositories("files")
+            .ok()
+            .and_then(|repositories| {
+                resolve(&self.directory, path)
+                    .strip_prefix(&repositories.snapshot.worktree)
+                    .ok()
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
+            })
+            .unwrap_or_else(|| path.to_owned())
+    }
+
+    fn omitted(&self, path: &str) -> Option<&'static str> {
+        let target = resolve(&self.directory, path);
+        let repositories = self.repositories("files").ok()?;
+        let Ok(relative) = target.strip_prefix(&repositories.snapshot.worktree) else {
+            return Some("it is outside the project");
+        };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if self
+            .git
+            .ignored(&repositories.source, &[relative.as_str()])
+            .is_ok_and(|ignored| !ignored.is_empty())
+        {
+            return Some("Git ignores it, so it is not saved");
+        }
+        fs::metadata(&target)
+            .is_ok_and(|info| info.len() > MAXIMUM_UNTRACKED_FILE_BYTES)
+            .then_some("it is too large to save (over 2 MiB)")
     }
 
     fn restore(&self, files: &[(RelativePath, snapshot::Id)]) -> Result<(), SnapshotFailure> {

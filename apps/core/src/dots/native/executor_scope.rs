@@ -903,7 +903,7 @@ impl ExecutorScopes {
                         });
                     let directory = match project {
                         Some(project) => project.worktree.clone(),
-                        None => self.first_directory(cwd.as_deref()),
+                        None => self.first_directory(cwd.as_deref()).await?,
                     };
                     let title = self.automatic_title(&directory).await?;
                     self.create_session(
@@ -933,17 +933,22 @@ impl ExecutorScopes {
         }))
     }
 
-    fn first_directory(&self, cwd: Option<&str>) -> String {
+    async fn first_directory(&self, cwd: Option<&str>) -> Result<String, ExecutorError> {
         let Some(cwd) = cwd else {
-            return self.0.home.clone();
+            return Ok(self.0.home.clone());
         };
         let resolved = crate::cca::policy::normalize(cwd);
-        let root = self.0.services.project_root(&resolved);
-        [root, Some(resolved)]
-            .into_iter()
-            .flatten()
-            .find(|candidate| is_directory(candidate))
-            .unwrap_or_else(|| self.0.home.clone())
+        let services = self.0.services.clone();
+        let found = crate::exec::spawn_blocking(move || {
+            let root = services.project_root(&resolved);
+            [root, Some(resolved)]
+                .into_iter()
+                .flatten()
+                .find(|candidate| is_directory(candidate))
+        })
+        .await
+        .map_err(|_| scope_unavailable())?;
+        Ok(found.unwrap_or_else(|| self.0.home.clone()))
     }
 
     async fn close_entry(&self, entry: &Arc<Entry>) -> Result<(), ExecutorError> {

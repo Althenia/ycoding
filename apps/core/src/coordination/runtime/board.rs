@@ -422,6 +422,35 @@ impl Runtime {
         Ok(())
     }
 
+    pub(super) async fn return_member_tasks(
+        &self,
+        group: &c::GroupId,
+        member: &session::Id,
+    ) -> Result<(), Error> {
+        let snapshot = self.0.coordination.client().snapshot()?;
+        for mut entry in journal(&snapshot, group)?
+            .tasks
+            .into_iter()
+            .filter(|entry| entry.task.session_id == *member && !terminal(entry.task.state))
+        {
+            let result = c::TaskResult {
+                message_id: None,
+                summary: Some(
+                    "The member was removed from the Project; this task is back with the Master"
+                        .into(),
+                ),
+            };
+            self.settle_assignment(
+                group,
+                &mut entry.task,
+                c::TaskState::Cancelled,
+                Some(result),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn advance_tasks<'a>(
         &'a self,
         group_id: &'a c::GroupId,
@@ -872,12 +901,6 @@ impl Boards {
 }
 
 impl BoardView {
-    pub(super) fn has_nonterminal_task(&self, id: &session::Id) -> bool {
-        self.tasks
-            .values()
-            .any(|(task, _)| task.session_id == *id && !terminal(task.state))
-    }
-
     pub(super) fn worker_task(&self, id: &session::Id) -> Option<(&c::BoardTask, bool)> {
         let worker = self.workers.get(id)?;
         let position = worker.pending.first().unwrap_or(&worker.latest);
@@ -996,16 +1019,6 @@ impl BoardView {
         self.last = Some(event.seq);
         Ok(())
     }
-}
-
-pub(super) fn has_nonterminal_task(
-    snapshot: &Snapshot,
-    group: &c::GroupId,
-    id: &session::Id,
-) -> Result<bool, Error> {
-    let mut view = BoardView::default();
-    view.load(snapshot, group.as_lossless(), |_| Ok(()))?;
-    Ok(view.has_nonterminal_task(id))
 }
 
 fn journal(snapshot: &Snapshot, group: &c::GroupId) -> Result<Journal, Error> {

@@ -18,7 +18,7 @@ Five rules hold YCoding together:
 2. Event-driven clients. A client sends an operation and renders what the runtime's event feed returns.
 3. Durable evidence and explicit recovery. Outcomes are stored events. After a restart the runtime settles interrupted work as failed or lost; it never replays a provider request or a tool call.
 4. Least authority. Guidance, recalled text and prompt wording grant nothing. Only permission rules, guardrail decisions and explicit replies do.
-5. Four separate records: what happened (Session history), what was learned (OKF memory), what belongs in this request (Recall), and what guidance should improve (Harness²). Each has its own owner and storage, and none writes into another.
+5. Four separate records: what happened (Session history), what was learned (OKF memory), what belongs in this request (Recall), and what should be done differently next time (Harness²). Each has its own owner and storage, and none writes into another.
 
 ## Who it is for
 
@@ -123,7 +123,7 @@ For contributors and operators, in this repository:
 | [Guardrails](./docs/guardrails-and-provider-usage.md) | Permission rules, custom guardrail files, provider quota sources |
 | [Memory](./docs/memory.md) | OKF v0.3 repository memory and shared knowledge |
 | [Cue & Recall](./docs/cue-retrieval.md) | How skills and memories are selected for a request, and recall receipts |
-| [Harness](./docs/harness.md) | Harness² guidance revisions and experiences |
+| [Harness](./docs/harness.md) | Harness² lessons from observed failures |
 | [Glossary](./docs/glossary.md) | One definition per term |
 | [Documentation index](./docs/README.md) | Every page and its job |
 

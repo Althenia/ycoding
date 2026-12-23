@@ -329,6 +329,8 @@ On matching peers, `meeting.snapshot` and `meeting.intelligence` accept the opti
 | `monitoring.get` | 1 | RPC: [prepared machine monitoring](./operational-monitoring.md). |
 | `integration.switches.get` | 1 | RPC: stored Plugins and MCP server switches. |
 | `integration.switches.set` | 1 | RPC: change either stored switch. |
+| `agent.settings.get` | 1 | RPC: the machine's global default agent, skills and memory switches and how this runtime was started. |
+| `agent.settings.set` | 1 | RPC: change the default agent, skills or memory switch in the global configuration; nothing else. |
 | `meeting.{capabilities,start,join,snapshot,control,prompt,speak,leave,intelligence,list,rename}` | 11 | RPC: [Meeting participant](#meeting-participant), authorized workspace only. |
 | `machine.update.get` | 1 | RPC: what this machine knows about a newer release. |
 
@@ -500,6 +502,8 @@ On matching peers, `meeting.snapshot` and `meeting.intelligence` accept the opti
 | monitoring.get                 | monitoring.get                  | 3058 | A          | S     | READ     |
 | integration.switches.get       | integration.switches.get        | 2110 | A          | S     | READ     |
 | integration.switches.set       | integration.switches.set        | 2111 | A          | S     | MUTATION |
+| agent.settings.get             | agent.settings.get              | 2112 | A          | S     | READ     |
+| agent.settings.set             | agent.settings.set              | 2113 | A          | S     | MUTATION |
 | machine.telemetry.consent.get  | telemetry.consent.get           | 3047 | A          | S     | READ     |
 | machine.telemetry.consent.set  | telemetry.consent.set           | 3048 | A          | S     | MUTATION |
 | machine.latency.append         | telemetry.append                | 3046 | B-reuse    | S     | MUTATION |

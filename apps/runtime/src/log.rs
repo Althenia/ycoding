@@ -558,6 +558,7 @@ pub fn record(
                     .map(payload::provider_cache)
                     .transpose()?,
                 snapshot: opt_text(data, "snapshot")?,
+                snapshot_unavailable: opt_text(data, "snapshotUnavailable")?,
                 files: data
                     .opt("files")
                     .map(payload::strings)
@@ -584,6 +585,7 @@ pub fn record(
                     .map(payload::provider_cache)
                     .transpose()?,
                 snapshot: opt_text(data, "snapshot")?,
+                snapshot_unavailable: opt_text(data, "snapshotUnavailable")?,
                 files: data
                     .opt("files")
                     .map(payload::strings)

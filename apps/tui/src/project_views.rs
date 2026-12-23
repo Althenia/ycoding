@@ -198,7 +198,7 @@ impl Projects {
                     let value = project
                         .concurrency
                         .map_or_else(|| "no limit".to_owned(), |value| value.to_string());
-                    Row::item("concurrency", "Concurrency")
+                    Row::item("concurrency", "Concurrent members")
                         .edit(value.clone())
                         .value(value)
                 },
@@ -267,7 +267,7 @@ impl Projects {
                 };
                 let switch = |on: bool| if on { "on" } else { "off" };
                 let mut rows = vec![
-                    Row::item("scope", "Delivery scope").value(if value["scope"] == "master" {
+                    Row::item("scope", "Notify").value(if value["scope"] == "master" {
                         "Master only"
                     } else {
                         NOTIFICATIONS
@@ -890,6 +890,25 @@ impl Projects {
         }
         match result {
             Err(error) => {
+                if let Write::Detach {
+                    project,
+                    session,
+                    stop: false,
+                } = write
+                    && error.contains("Stop and remove")
+                {
+                    let mut confirm =
+                        Confirm::new("Stop and remove Session?", "Stop and remove", &error);
+                    confirm.confirm = false;
+                    self.confirm = Some((
+                        confirm,
+                        Write::Detach {
+                            project: project.clone(),
+                            session: session.clone(),
+                            stop: true,
+                        },
+                    ));
+                }
                 let message = format!("Failed to {}: {error}", write.action());
                 match (origin, self.pane.as_mut()) {
                     (Some(Origin::Pane), Some(pane)) => pane.failure = Some(message),

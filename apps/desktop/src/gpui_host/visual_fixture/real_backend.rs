@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
 use url::Host;
 
+#[path = "script.rs"]
+mod script;
+
 const SPEC_VERSION: u32 = 1;
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 300;
@@ -27,6 +30,7 @@ enum JourneyKind {
     ContextUsage,
     ConversationTools,
     AllGrouped,
+    Script,
 }
 
 impl JourneyKind {
@@ -39,6 +43,7 @@ impl JourneyKind {
             Self::ContextUsage => "context-usage",
             Self::ConversationTools => "conversation-tools",
             Self::AllGrouped => "all-grouped",
+            Self::Script => "script",
         }
     }
 
@@ -85,6 +90,7 @@ impl JourneyKind {
                 StepId::Office,
             ],
             Self::ContextUsage => vec![StepId::Connect, StepId::Focus, StepId::Usage],
+            Self::Script => vec![StepId::Connect],
             Self::ConversationTools => vec![
                 StepId::Connect,
                 StepId::Focus,
@@ -161,6 +167,24 @@ enum StepId {
     SessionArchiveVanishedUndo,
     Changes,
     Review,
+    #[serde(skip)]
+    Script(usize),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SpecStep {
+    Named(StepId),
+    Action(script::Step),
+}
+
+impl std::fmt::Debug for SpecStep {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Named(step) => step.fmt(formatter),
+            Self::Action(step) => step.fmt(formatter),
+        }
+    }
 }
 
 impl StepId {
@@ -193,6 +217,7 @@ impl StepId {
             Self::SessionArchiveVanishedUndo => "session-archive-vanished-undo",
             Self::Changes => "changes",
             Self::Review => "review",
+            Self::Script(_) => "script",
         }
     }
 
@@ -221,6 +246,7 @@ impl StepId {
             Self::EditedAnswerHold => &["#18", "#19"],
             Self::Changes => &["#21"],
             Self::Review => &["#22"],
+            Self::Script(_) => &[],
         }
     }
 }
@@ -273,7 +299,7 @@ struct JourneySpec {
     #[serde(default)]
     expect_rollout: bool,
     #[serde(default)]
-    steps: Option<Vec<StepId>>,
+    steps: Option<Vec<SpecStep>>,
 }
 
 #[derive(Debug)]
@@ -300,6 +326,7 @@ struct ValidatedJourney {
     expect_intelligent: bool,
     expect_rollout: bool,
     steps: Vec<StepId>,
+    actions: Vec<script::Step>,
 }
 
 fn validate_loopback_origin(raw: &str) -> Result<preferences::SharedOrigin, String> {
@@ -374,7 +401,19 @@ fn parse_and_validate_spec(
         .map(parse_viewport)
         .transpose()?
         .unwrap_or(REFERENCE);
-    let mut steps = match spec.steps {
+    let mut actions = Vec::new();
+    let supplied = spec.steps.map(|list| {
+        list.into_iter()
+            .map(|step| match step {
+                SpecStep::Named(step) => step,
+                SpecStep::Action(action) => {
+                    actions.push(action);
+                    StepId::Script(actions.len() - 1)
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut steps = match supplied {
         Some(list) => {
             if list.is_empty() {
                 return Err("steps must not be empty when supplied".into());
@@ -429,6 +468,7 @@ fn parse_and_validate_spec(
         expect_intelligent: spec.expect_intelligent,
         expect_rollout: spec.expect_rollout,
         steps,
+        actions,
     })
 }
 
@@ -1961,6 +2001,30 @@ async fn run_step(
     let started = Instant::now();
     let result: Result<(&'static str, Value, CapturePlan), String> = async {
         match step {
+            StepId::Script(index) => {
+                let action = spec.actions.get(index).ok_or("missing script step")?;
+                let context = script::Context {
+                    origin: spec.origin.url(),
+                    project_dir: &spec.project_dir,
+                    output,
+                    deadline,
+                };
+                let (mut evidence, picture) = script::run(action, &context, window, cx).await?;
+                evidence["step"] = json!(format!("{action:?}"));
+                if matches!(action, script::Step::Reconnect) {
+                    *backend = wait_for_connection(window, cx, deadline).await?;
+                }
+                verify_non_activating(window, cx, "script")?;
+                let capture = match picture {
+                    Some(name) => {
+                        let (png, geometry, info) =
+                            capture_step_named(window, cx, output, &name, &[], spec.theme)?;
+                        CapturePlan::Captured(png, geometry, info)
+                    }
+                    None => CapturePlan::None,
+                };
+                Ok(("passed", evidence, capture))
+            }
             StepId::Connect => {
                 if let Some(target_session) = &spec.session_id {
                     let target = target_session.clone();

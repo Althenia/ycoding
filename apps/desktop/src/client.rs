@@ -231,6 +231,24 @@ pub trait Client: Send + Sync {
         Box::pin(async { Err(ClientError::Unavailable) })
     }
 
+    /// The rows at the end of the log, shown while the whole history is still being read.
+    fn transcript_newest<'a>(
+        &'a self,
+        _: &'a str,
+        _: Cancellation,
+    ) -> ClientFuture<'a, Result<Vec<serde_json::Value>, ClientError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn transcript_since<'a>(
+        &'a self,
+        _: &'a str,
+        _: u64,
+        _: Cancellation,
+    ) -> ClientFuture<'a, Result<Vec<serde_json::Value>, ClientError>> {
+        Box::pin(async { Err(ClientError::Unavailable) })
+    }
+
     fn next_event(
         &self,
         cancellation: Cancellation,
@@ -1254,6 +1272,22 @@ async fn next_session_event(
     .await
 }
 
+fn history_rows(history: ycoding_client::recall::History) -> Vec<serde_json::Value> {
+    let mut rows = history.rows;
+    if history.incomplete {
+        rows.push(serde_json::json!({"type":"session.recall.gap"}));
+    }
+    if history.older_left_out {
+        rows.push(serde_json::json!({"type":"session.recall.older_left_out"}));
+    }
+    if !history.incomplete
+        && let Some(seq) = history.watermark
+    {
+        rows.push(serde_json::json!({"type":"session.recall.read_through","seq":seq}));
+    }
+    rows
+}
+
 impl Client for NativeClient {
     fn has_matching_contract(&self) -> bool {
         self.client.has_matching_contract()
@@ -1331,6 +1365,56 @@ impl Client for NativeClient {
         )
     }
 
+    fn transcript_newest<'a>(
+        &'a self,
+        session: &'a str,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<Vec<serde_json::Value>, ClientError>> {
+        Box::pin(async move {
+            let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+            let mut lifetime = std::pin::pin!(self.lifetime.cancelled().fuse());
+            let mut output = std::pin::pin!(
+                async {
+                    ycoding_client::recall::read_newest(&self.client, session, true)
+                        .await
+                        .map_err(|_| ClientError::Protocol)
+                }
+                .fuse()
+            );
+            futures_util::select_biased! {
+                _ = cancelled => Err(ClientError::Cancelled),
+                _ = lifetime => Err(ClientError::Cancelled),
+                output = output => output,
+            }
+        })
+    }
+
+    fn transcript_since<'a>(
+        &'a self,
+        session: &'a str,
+        after: u64,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<Vec<serde_json::Value>, ClientError>> {
+        Box::pin(async move {
+            let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+            let mut lifetime = std::pin::pin!(self.lifetime.cancelled().fuse());
+            let mut output = std::pin::pin!(
+                async {
+                    ycoding_client::recall::read_since(&self.client, session, true, after)
+                        .await
+                        .map(history_rows)
+                        .map_err(|_| ClientError::Protocol)
+                }
+                .fuse()
+            );
+            futures_util::select_biased! {
+                _ = cancelled => Err(ClientError::Cancelled),
+                _ = lifetime => Err(ClientError::Cancelled),
+                output = output => output,
+            }
+        })
+    }
+
     fn transcript_events<'a>(
         &'a self,
         session: &'a str,
@@ -1343,6 +1427,7 @@ impl Client for NativeClient {
                 async {
                     ycoding_client::recall::read_history(&self.client, session, true)
                         .await
+                        .map(history_rows)
                         .map_err(|_| ClientError::Protocol)
                 }
                 .fuse()
@@ -2392,5 +2477,28 @@ mod tests {
                 other => panic!("expected typed error for {name}, got {other:?}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod history_rows_tests {
+    #[test]
+    fn a_partial_and_cut_history_carries_both_markers_after_its_rows() {
+        let rows = |incomplete, older_left_out| {
+            super::history_rows(ycoding_client::recall::History {
+                rows: vec![serde_json::json!({"type":"row"})],
+                older_left_out,
+                incomplete,
+                watermark: Some(9),
+            })
+            .iter()
+            .map(|row| row["type"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(false, false), ["row", "session.recall.read_through"]);
+        assert_eq!(
+            rows(true, true),
+            ["row", "session.recall.gap", "session.recall.older_left_out"]
+        );
     }
 }

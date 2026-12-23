@@ -31,6 +31,7 @@ pub(crate) enum Start {
     Machine,
     Privacy,
     Source,
+    Recaps,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +86,7 @@ enum Row {
     Live,
     Recaps,
     Recap(usize),
+    Close,
     Runtime,
     Awake,
     Remote,
@@ -155,6 +157,21 @@ fn meeting(app: &App) -> Meeting {
     }
 }
 
+pub(crate) fn capture_summary(app: &App) -> String {
+    let value = meeting(app);
+    let source = if value.source == "system-audio" {
+        "System audio"
+    } else {
+        "Meet tab"
+    };
+    let mic = if value.include_mic {
+        "mic on"
+    } else {
+        "mic off"
+    };
+    format!("{source} · {mic}")
+}
+
 pub(crate) fn follow_transcript(app: &App) -> bool {
     meeting(app).follow
 }
@@ -174,6 +191,7 @@ pub(crate) fn open(app: &mut App, start: Start) -> Next {
         Start::Machine => View::Machine,
         Start::Privacy => View::Privacy,
         Start::Source => View::Source,
+        Start::Recaps => View::Recaps,
     };
     show(app, view, pages::Frame::default())
 }
@@ -254,6 +272,18 @@ fn job(topic: Topic, operation: &'static str, scope: Scope, input: Value) -> (u6
         input,
     });
     (serial, request)
+}
+
+/// The recorded meetings listed under the side panel's Sessions page.
+pub(crate) fn side_meetings(app: &mut App) -> Request {
+    let (serial, request) = job(
+        Topic::Recaps,
+        "meeting.list",
+        Scope::Location(app.location.clone()),
+        json!({"query":{},"limit":5}),
+    );
+    app.side_meetings = Some((serial, None));
+    request
 }
 
 fn list_saved(app: &App, controls: &mut Controls) -> Request {
@@ -347,6 +377,21 @@ pub(crate) fn settle(
     topic: Topic,
     result: Result<Value, String>,
 ) -> Option<Request> {
+    if let Some((expected, rows)) = &mut app.side_meetings
+        && *expected == serial
+    {
+        *rows = Some(result.map(|value| {
+            items(&value, "meetings")
+                .iter()
+                .map(|entry| {
+                    let title = field(entry, "title").unwrap_or("Untitled meeting");
+                    let status = field(entry, "status").unwrap_or("unknown");
+                    (title.to_owned(), status.to_owned())
+                })
+                .collect()
+        }));
+        return None;
+    }
     if !matches!(app.modal, Modal::Service(_)) {
         return None;
     }
@@ -453,6 +498,7 @@ fn meetings_page(app: &App, controls: &Controls, page: &mut Page<'_>) {
     let value = meeting(app);
     let at = controls.selected;
     page.title = "Meeting defaults";
+    page.body.push(Body::Heading("Recording defaults"));
     page.choice(
         Row::Source,
         at,
@@ -486,6 +532,8 @@ fn meetings_page(app: &App, controls: &Controls, page: &mut Page<'_>) {
         if value.follow { "On" } else { "Off" },
     );
     page.choice(Row::Restore, at, "Restore defaults", "");
+    page.body.push(Body::Gap);
+    page.body.push(Body::Heading("History"));
     page.choice(Row::Live, at, "Open live meeting", "");
     page.choice(Row::Recaps, at, "Past meeting recaps", "");
     page.body.push(Body::Gap);
@@ -576,6 +624,7 @@ fn machine_page(app: &App, controls: &Controls, page: &mut Page<'_>) {
     let at = controls.selected;
     page.title = "Machine & pairing";
     page.hint = "↑↓ select · enter open or change · r refresh · esc close".into();
+    page.body.push(Body::Heading("Connection"));
     page.body.push(Body::Field(
         "Backend",
         app.services
@@ -595,7 +644,7 @@ fn machine_page(app: &App, controls: &Controls, page: &mut Page<'_>) {
     page.choice(
         Row::Runtime,
         at,
-        "Machine and runtime",
+        "Active machine",
         backend::saved(&app.settings).label().to_owned(),
     );
     if !app.online {
@@ -612,6 +661,16 @@ fn machine_page(app: &App, controls: &Controls, page: &mut Page<'_>) {
             None => "Unknown".into(),
         },
     );
+    if let Some(message) = app
+        .services
+        .keep_awake
+        .as_ref()
+        .and_then(|status| status["message"].as_str())
+    {
+        page.body.push(crate::account::note(message));
+    }
+    page.body.push(Body::Gap);
+    page.body.push(Body::Heading("Remote & pairing"));
     let status = app.services.remote.status();
     let remote = if let Some(failure) = app.services.remote.read_failure() {
         format!("Unknown · {failure}")
@@ -651,6 +710,7 @@ fn privacy_page(app: &App, controls: &Controls, page: &mut Page<'_>) {
     }
     let mut missing = Vec::new();
     let mut machine = None;
+    page.body.push(Body::Heading("On this Mac"));
     match &controls.grants {
         Read::Idle => page.body.push(Body::Field(
             "Device access",
@@ -690,6 +750,8 @@ fn privacy_page(app: &App, controls: &Controls, page: &mut Page<'_>) {
         "Microphone",
         "Unknown · the runtime does not report it".into(),
     ));
+    page.body.push(Body::Gap);
+    page.body.push(Body::Heading("Data"));
     let sample = app.services.monitor.latest();
     let number = |value: Option<f64>, unit: &str| {
         value.map_or_else(|| "unknown".into(), |value| format!("{value:.0} {unit}"))
@@ -756,6 +818,16 @@ fn privacy_page(app: &App, controls: &Controls, page: &mut Page<'_>) {
             }
         }
     }
+    page.body.push(Body::Gap);
+    page.body.push(Body::Heading("Related pages"));
+    page.choice(
+        Row::Run(Command::DecisionHistory),
+        at,
+        "Decision history",
+        "›",
+    );
+    page.choice(Row::Run(Command::Interaction), at, "Open Live Control", "›");
+    page.choice(Row::Page(PageId::App), at, "Diagnostics", "›");
 }
 
 fn source_page<'a>(app: &App, controls: &'a Controls, page: &mut Page<'a>) {
@@ -763,6 +835,12 @@ fn source_page<'a>(app: &App, controls: &'a Controls, page: &mut Page<'a>) {
     page.title = "Start YCoding";
     page.hint = "↑↓ select · enter use · a add · d forget · esc close".into();
     let current = backend::saved(&app.settings);
+    let chosen = |choice: &Choice| if *choice == current { "Chosen" } else { "" };
+    page.body.push(Body::Heading("Welcome back"));
+    page.body.push(say(
+        "Where are you working?".to_owned(),
+        style(TEXT, PANEL, true),
+    ));
     page.body.push(Body::Field(
         "Running now",
         app.services
@@ -771,19 +849,28 @@ fn source_page<'a>(app: &App, controls: &'a Controls, page: &mut Page<'a>) {
             .unwrap_or_else(|| "Unknown".into()),
     ));
     page.body.push(Body::Gap);
-    let mut choices = vec![Choice::Managed, Choice::Private];
-    choices.extend(
-        backend::machines(&app.settings)
-            .into_iter()
-            .map(Choice::Machine),
-    );
-    for choice in choices {
-        let chosen = if choice == current { "Chosen" } else { "" };
+    page.body.push(Body::Heading("This device"));
+    for choice in [Choice::Managed, Choice::Private] {
         page.choice(
             Row::Use(choice.clone()),
             at,
             choice.label().to_owned(),
-            chosen,
+            chosen(&choice),
+        );
+    }
+    page.body.push(Body::Gap);
+    page.body.push(Body::Heading("Remote"));
+    let machines = backend::machines(&app.settings);
+    if machines.is_empty() {
+        page.body.push(note("No saved machines."));
+    }
+    for machine in machines {
+        let choice = Choice::Machine(machine);
+        page.choice(
+            Row::Use(choice.clone()),
+            at,
+            choice.label().to_owned(),
+            chosen(&choice),
         );
     }
     match &controls.adding {
@@ -794,6 +881,9 @@ fn source_page<'a>(app: &App, controls: &'a Controls, page: &mut Page<'a>) {
         }
         None => page.choice(Row::Add, at, "Add a machine…", ""),
     }
+    page.body.push(Body::Gap);
+    page.choice(Row::Close, at, "Open workspace", "›");
+    page.choice(Row::Remote, at, "Sign in", "›");
     page.body.push(Body::Gap);
     page.body.push(note(
         "Used the next time YCoding starts. An unreachable machine is reported, never replaced. --server, --standalone or --managed override one run.",
@@ -834,7 +924,14 @@ fn page<'a>(app: &App, controls: &'a Controls) -> Page<'a> {
                 Body::Choice(_, _, true) | Body::Setting(_, _, _, true)
             )
         });
-        match selected.filter(|_| matches!(controls.view, View::Setting(_))) {
+        let input = page
+            .body
+            .iter()
+            .position(|item| matches!(item, Body::Input(..)));
+        match input
+            .filter(|_| matches!(controls.view, View::Source))
+            .or(selected.filter(|_| matches!(controls.view, View::Setting(_))))
+        {
             Some(at) => page.body.insert(at, line),
             None => {
                 page.body.push(Body::Gap);
@@ -1087,6 +1184,7 @@ fn activate(app: &mut App, controls: &mut Controls, row: Row) -> (bool, Next) {
             crate::meeting::open(app);
             return (false, Next::None);
         }
+        Row::Close => return (false, Next::None),
         Row::Recaps => return (true, Next::Requests(go(app, controls, View::Recaps))),
         Row::Recap(index) => {
             let Read::Ready(list) = &controls.recaps else {

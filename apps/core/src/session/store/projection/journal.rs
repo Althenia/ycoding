@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    cell::RefCell,
     ops::Bound,
+    rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use ycoding_schema::{LosslessString, domain};
@@ -121,6 +123,7 @@ pub struct ReplayReport {
     pub held_partitions: usize,
     pub build_epoch: u64,
     pub has_more: bool,
+    pub rebuild_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -149,6 +152,7 @@ pub struct ConsumerPlan {
     pub current_build_epoch: u64,
     pub next_build_epoch: u64,
     pub pending_partitions: Vec<u8>,
+    pub rebuild_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -157,6 +161,52 @@ pub struct BatchOutcome {
     pub duplicates_skipped: usize,
     pub held: bool,
     pub has_more: bool,
+}
+
+thread_local! {
+    static WRITE_OBSERVER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn observe_writes<T>(observer: Rc<dyn Fn()>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Rc<dyn Fn()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WRITE_OBSERVER.set(self.0.take());
+        }
+    }
+    let _restore = Restore(WRITE_OBSERVER.replace(Some(observer)));
+    run()
+}
+
+pub(crate) const PROGRESS_ROWS: usize = 256;
+
+thread_local! {
+    static READ_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn read_rows(rows: usize) {
+    let total = READ_ROWS.get() + rows;
+    READ_ROWS.set(total % PROGRESS_ROWS);
+    if total >= PROGRESS_ROWS {
+        wrote();
+    }
+}
+
+pub fn position(snapshot: &Snapshot) -> Result<i64, Error> {
+    Ok(read_meta(snapshot)?.map_or(0, |meta| meta.last_fact_seq))
+}
+
+static PROGRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn progress() -> u64 {
+    PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn wrote() {
+    PROGRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(observer) = WRITE_OBSERVER.with_borrow(Clone::clone) {
+        observer();
+    }
 }
 
 pub fn supported(client: &Client) -> bool {
@@ -610,13 +660,14 @@ pub fn ingest_business_facts(
     if !facts_supported(client) {
         return Ok((0, PublishResult::default(), false));
     }
-    let (batch, retained_floor, meta_seq) = {
+    let (batch, retained_floor, meta_seq, high_water) = {
         let snapshot = client.snapshot()?;
         let meta = read_meta(&snapshot)?;
         let last_seq = meta.as_ref().map_or(0, |m| m.last_fact_seq);
         let floor = analytics::facts::retained_floor(&snapshot)?;
         let facts = analytics::facts::page(&snapshot, last_seq, DEFAULT_BATCH_LIMIT)?;
-        (facts, floor, last_seq)
+        let high_water = analytics::facts::position(&snapshot, FACT_POSITION_KEY)?.high_water;
+        (facts, floor, last_seq, high_water)
     };
     let has_source_gap = retained_floor > meta_seq;
     if batch.is_empty() && !has_source_gap {
@@ -651,11 +702,16 @@ pub fn ingest_business_facts(
                 })
                 .collect();
             let count = changes.len();
-            let advance = max_seq.max(retained_floor);
+            let advance = if has_source_gap {
+                high_water.max(retained_floor)
+            } else {
+                max_seq
+            };
             let res = publish_changes_in_tx(tx, changes, limits, Some(advance), source_gap)?;
             Ok((count, res))
         })?
         .wait()?;
+    wrote();
     Ok((ingested, published, has_more))
 }
 
@@ -671,6 +727,7 @@ pub fn inspect_consumer(
     let mut rebuild_partitions = 0usize;
     let mut max_epoch = 0u64;
     let mut pending_partitions = Vec::new();
+    let mut rebuild_reason = None;
     for p in 0..PARTITIONS {
         let partition = p as u8;
         let head = meta.partition_heads[p];
@@ -678,6 +735,7 @@ pub fn inspect_consumer(
         match read_checkpoint(snapshot, consumer, schema_version, partition)? {
             None => {
                 rebuild_partitions += 1;
+                rebuild_reason.get_or_insert("no_checkpoint");
             }
             Some(chk) => {
                 max_epoch = max_epoch.max(chk.build_epoch);
@@ -688,6 +746,13 @@ pub fn inspect_consumer(
                 let source_gap = meta.source_gap_floor > chk.last_fact_seq;
                 if chk.rebuild_required || identity_mismatch || truncated_past || source_gap {
                     rebuild_partitions += 1;
+                    rebuild_reason.get_or_insert(if identity_mismatch {
+                        "database_changed"
+                    } else if source_gap {
+                        "journal_behind_retirement"
+                    } else {
+                        "journal_entries_dropped"
+                    });
                 } else if chk.applied_offset < head {
                     pending_partitions.push(partition);
                 }
@@ -700,6 +765,7 @@ pub fn inspect_consumer(
         current_build_epoch: max_epoch,
         next_build_epoch: max_epoch.saturating_add(1),
         pending_partitions,
+        rebuild_reason,
     })
 }
 
@@ -801,7 +867,9 @@ pub fn record_rebuild_checkpoints(
             }
             Ok(())
         })?
-        .wait()
+        .wait()?;
+    wrote();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -897,6 +965,7 @@ where
         client
             .submit(move |tx| write_checkpoint_tx(tx, &updated, now_ms()))?
             .wait()?;
+        wrote();
     }
 
     Ok(BatchOutcome {
@@ -965,6 +1034,47 @@ mod tests {
             })
             .collect();
         publish_changes(client, changes, JournalLimits::default()).unwrap();
+    }
+
+    #[test]
+    fn each_committed_write_reports_progress_to_the_thread_that_made_it() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([56; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let writes = Rc::new(std::cell::Cell::new(0));
+        let counted = writes.clone();
+        let observer: Rc<dyn Fn()> = Rc::new(move || counted.set(counted.get() + 1));
+
+        observe_writes(observer.clone(), || {
+            record_rebuild_checkpoints(&client, "beat", 1, 1, &empty_meta(client.metadata()))
+        })
+        .unwrap();
+        assert_eq!(writes.get(), 1);
+
+        publish(&client, &owner_in(0), 1);
+        publish(&client, &owner_in(1), 1);
+        observe_writes(observer.clone(), || {
+            let other = client.clone();
+            std::thread::spawn(move || {
+                record_rebuild_checkpoints(&other, "other", 1, 1, &empty_meta(other.metadata()))
+            })
+            .join()
+            .unwrap()
+            .unwrap();
+            assert_eq!(writes.get(), 1, "another thread's write counted");
+            let mut report = ReplayReport::default();
+            apply_pending(&client, "beat", 1, &[0, 1, 2], &mut report, |_| Ok(()))
+        })
+        .unwrap();
+        assert_eq!(writes.get(), 3, "one report for each checkpoint write");
+
+        record_rebuild_checkpoints(&client, "beat", 1, 2, &empty_meta(client.metadata())).unwrap();
+        assert_eq!(writes.get(), 3, "reported after observation ended");
+        store.shutdown().unwrap();
     }
 
     #[test]

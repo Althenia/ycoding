@@ -1166,6 +1166,7 @@ pub(crate) enum Write {
     Detach {
         project: String,
         session: String,
+        stop: bool,
     },
     DeleteSession {
         command: Option<String>,
@@ -1799,12 +1800,20 @@ pub(crate) async fn execute(client: &Client, write: &mut Write) -> Result<Option
             .await?;
             Ok(None)
         }
-        Write::Detach { project, session } => {
+        Write::Detach {
+            project,
+            session,
+            stop,
+        } => {
             read(
                 client,
                 "coordination.detach",
                 Scope::Machine,
-                json!({"params":{"groupID":project,"sessionID":session}}),
+                if *stop {
+                    json!({"params":{"groupID":project,"sessionID":session,"stop":true}})
+                } else {
+                    json!({"params":{"groupID":project,"sessionID":session}})
+                },
             )
             .await?;
             Ok(None)
@@ -2400,6 +2409,26 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_refused_for_running_work_offers_stop_and_remove() {
+        let mut projects = Projects::default();
+        let write = Write::Detach {
+            project: "cgrp_release0001".into(),
+            session: "ses_docsworker001".into(),
+            stop: false,
+        };
+        let refusal = "Session ses_docsworker001 was not removed from the Project because work is running now. Use Stop and remove, or interrupt and cancel it first: job shl_1 (make) is running in Session ses_docsworker001.";
+        projects.settle(&write, Err(refusal.into()));
+        let (confirm, offered) = projects.confirm.as_ref().unwrap();
+        assert_eq!(confirm.label, "Stop and remove");
+        assert_eq!(confirm.message, refusal);
+        assert!(!confirm.confirm);
+        assert!(matches!(offered, Write::Detach { stop: true, .. }));
+        projects.confirm = None;
+        projects.settle(&write, Err("Project not found".into()));
+        assert!(projects.confirm.is_none());
+    }
+
+    #[test]
     fn project_deletion_confirms_before_writing_and_reports_failures() {
         let mut projects = state(Some(Ok(ready())), "");
         assert!(written(&mut projects, "D up enter").is_none());
@@ -2511,7 +2540,7 @@ mod tests {
         let mut release = state(Some(Ok(ready())), "");
         let write = written(&mut release, "down m down x down enter").unwrap();
         assert!(
-            matches!(&write, Write::Detach { project, session } if project == "cgrp_release0001" && session == "ses_docsworker001")
+            matches!(&write, Write::Detach { project, session, stop: false } if project == "cgrp_release0001" && session == "ses_docsworker001")
         );
         let mut master = state(Some(Ok(ready())), "");
         assert!(written(&mut master, "m x").is_none());

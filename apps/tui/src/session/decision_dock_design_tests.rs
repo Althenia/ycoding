@@ -1225,7 +1225,7 @@ fn decision_block_parity_hints_placeholders_and_monochrome() {
     );
     list_app.modal = Modal::Decisions(0);
     let list_screen = rows(&draw(&list_app, (100, 28))).join("\n");
-    assert!(list_screen.contains("Pending decisions"), "{list_screen}");
+    assert!(list_screen.contains("Notifications inbox"), "{list_screen}");
     assert!(list_screen.contains("Guardrail review"), "{list_screen}");
     assert!(list_screen.contains("echo preview-cmd"), "{list_screen}");
 }
@@ -1972,7 +1972,11 @@ fn decision_gallery_capture() {
         (100, 28),
         Some(c),
         false,
-        &["Pending decisions", "echo preview-target", "Target branch"],
+        &[
+            "Notifications inbox",
+            "echo preview-target",
+            "Target branch",
+        ],
     );
     b1.decisions.clear();
     b1.settle_location_forms(Ok(Vec::new()));
@@ -2362,7 +2366,7 @@ fn decision_gallery_capture() {
         (100, 28),
         None,
         false,
-        &["Switch session", "Design fixture", "Deploy checklist"],
+        &["Session library", "Design fixture", "Deploy checklist"],
     );
     let _ = crate::switcher::key(&mut c1, Key::Paste("remote".into()), (100, 28));
     record(

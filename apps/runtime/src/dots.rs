@@ -1219,6 +1219,7 @@ impl native::Backend for Backend {
         Box::pin(async move {
             admission
                 .validate(&self.sessions, Some(&root))
+                .await
                 .map_err(|_| access::Error::Unavailable)?;
             let mut members = std::collections::BTreeSet::new();
             let mut transitions = Vec::new();
@@ -1274,6 +1275,7 @@ impl native::Backend for Backend {
             }
             admission
                 .validate(&self.sessions, Some(&root))
+                .await
                 .map_err(|_| access::Error::Unavailable)?;
             Ok(Box::new(Removal {
                 members: members.into_iter().collect(),

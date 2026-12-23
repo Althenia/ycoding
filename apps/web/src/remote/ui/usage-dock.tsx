@@ -1,9 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
-import { carryDockPeriod, readDockRange, writeDockRange } from "./usage-period"
+import { middlePath } from "./middle-path"
+import { carryDockPeriod, readDockRange, rememberDockReturn, writeDockRange, takeDockReturn } from "./usage-period"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import { usageRead } from "../queries"
 import { createRemoteQuery } from "../query"
+import { keepUsageCurrent } from "./usage-reread"
 import { compactTokens } from "./focus-context-model"
 import { buildUsageDockSeries, dockCost, usageDockProjectRows, type UsageDockBar, type UsageDockMetric, type UsageDockRange } from "./usage-dock-model"
 import { money, providerHeading, quotaWindow, relativeFreshness, visibleProviders, sortProvidersActiveFirst, usageBounds, usageProviderKey, type UsageProvider, type UsageReport, type UsageWindow } from "./usage-model"
@@ -22,6 +24,7 @@ export type UsageDockProps = {
   readonly timeZone?: string
   readonly now?: number
   readonly onRefreshQuotas?: () => void
+  readonly returnScreen?: 16 | 17
   readonly onOpenProject?: (projectKey: string) => void
   readonly onOpenReports?: () => void
   readonly onOpenContext?: () => void
@@ -62,9 +65,14 @@ function quotaResetLabel(window: UsageWindow, timeZone: string | undefined): str
 export function UsageDock(props: UsageDockProps): JSX.Element {
   const remote = useRemote()
   let entry: UsageDockRange = props.initialRange ?? "7d"
-  const [range, setRange] = createSignal<UsageDockRange>(readDockRange(entry) ?? entry)
-  const [metric, setMetric] = createSignal<UsageDockMetric>(props.initialMetric ?? "tokens")
-  const [quotasOpen, setQuotasOpen] = createSignal(props.initialOpenQuota ?? false)
+  let restored = takeDockReturn(props.returnScreen)
+  const returned = () => restored?.screen === props.returnScreen ? restored : undefined
+  const [range, setRange] = createSignal<UsageDockRange>(returned()?.range ?? readDockRange(entry) ?? entry)
+  const [metric, setMetric] = createSignal<UsageDockMetric>(returned()?.metric ?? props.initialMetric ?? "tokens")
+  const [quotasOpen, setQuotasOpen] = createSignal(returned()?.quotasOpen ?? props.initialOpenQuota ?? false)
+  const [tick, setTick] = createSignal(0)
+  const freshnessNow = () => (tick(), props.now ?? Date.now())
+  const remember = () => { if (props.returnScreen) rememberDockReturn({ screen: props.returnScreen, range: range(), metric: metric(), quotasOpen: quotasOpen() }) }
   const [quotaOverrides, setQuotaOverrides] = createSignal<Readonly<Record<string, boolean>>>({})
   const [selectedIndex, setSelectedIndex] = createSignal<number>()
   let trackEl: HTMLDivElement | undefined
@@ -136,9 +144,9 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
     const preset = resolveUsageDockScreen(detail)
     if (!preset) return
     entry = preset.range
-    setRange(readDockRange(entry) ?? entry)
-    setMetric(preset.metric)
-    setQuotasOpen(preset.quotasOpen)
+    setRange(returned()?.range ?? readDockRange(entry) ?? entry)
+    setMetric(returned()?.metric ?? preset.metric)
+    setQuotasOpen(returned()?.quotasOpen ?? preset.quotasOpen)
     setQuotaOverrides({})
     setSelectedIndex(undefined)
   }
@@ -151,8 +159,25 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
     applyPreset(next)
   })
 
+  let keeper: ReturnType<typeof keepUsageCurrent> | undefined
+  const rereadQuotas = () => {
+    const scope = remote.scope()
+    return scope && connected() ? remote.queries.rereadUsage(scope) : undefined
+  }
+  createEffect((previous: boolean) => {
+    const open = connected()
+    if (open && !previous) keeper?.reread()
+    return open
+  }, true)
+
   onMount(() => {
     if (typeof window === "undefined") return
+    if (typeof document !== "undefined") {
+      keeper = keepUsageCurrent(rereadQuotas)
+      onCleanup(() => keeper?.stop())
+    }
+    const clock = setInterval(() => setTick((value) => value + 1), 15_000)
+    onCleanup(() => clearInterval(clock))
     if (typeof window.location?.hash === "string") {
       applyPreset(parseScreenHash(window.location.hash))
     }
@@ -165,7 +190,13 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
     onCleanup(() => window.removeEventListener("ycoding-screen", onScreen))
   })
 
+  const selectMetric = (next: UsageDockMetric) => {
+    restored = undefined
+    setMetric(next)
+  }
+
   const selectRange = (next: UsageDockRange) => {
+    restored = undefined
     writeDockRange(entry, next)
     setRange(next)
     setSelectedIndex(undefined)
@@ -215,15 +246,12 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
 
   return <section id="usage-dock" class="usage-dock" aria-label="Usage summary">
     <div class="usage-dock__top">
-      <div class="usage-dock__seg" role="group" aria-label="Usage period">
-        <button type="button" aria-pressed={range() === "7d"} onClick={() => selectRange("7d")}>7 days</button>
-        <button type="button" aria-pressed={range() === "4w"} onClick={() => selectRange("4w")}>4 weeks</button>
-      </div>
       <button
         type="button"
         class="usage-dock__all-reports"
         onClick={() => {
           if (props.onOpenReports) {
+            remember()
             props.onOpenReports()
             return
           }
@@ -235,6 +263,10 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
         <span>All reports</span>
         <Icon name="chevron-right" size={14} />
       </button>
+      <div class="usage-dock__seg" role="group" aria-label="Usage period">
+        <button type="button" aria-pressed={range() === "7d"} onClick={() => selectRange("7d")}>7 days</button>
+        <button type="button" aria-pressed={range() === "4w"} onClick={() => selectRange("4w")}>4 weeks</button>
+      </div>
     </div>
 
     <div class="usage-dock__head">
@@ -243,8 +275,8 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
         <strong>{headline()}</strong>
       </div>
       <div class="usage-dock__seg" role="group" aria-label="Usage metric">
-        <button type="button" aria-pressed={metric() === "tokens"} onClick={() => setMetric("tokens")}>Tokens</button>
-        <button type="button" aria-pressed={metric() === "cost"} onClick={() => setMetric("cost")}>Cost</button>
+        <button type="button" aria-pressed={metric() === "tokens"} onClick={() => selectMetric("tokens")}>Tokens</button>
+        <button type="button" aria-pressed={metric() === "cost"} onClick={() => selectMetric("cost")}>Cost</button>
       </div>
     </div>
 
@@ -296,7 +328,7 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
         <div class="usage-dock__section-actions">
           <small>{providers().length > 0 ? `${providers().length} reported` : connected() ? "No accounts" : "Connect machine"}</small>
           <Show when={props.onRefreshQuotas}>
-            <button type="button" class="usage-dock__refresh" onClick={() => props.onRefreshQuotas?.()}>Refresh quotas</button>
+            <button type="button" class="usage-dock__refresh" onClick={() => { props.onRefreshQuotas?.(); keeper?.afterCheck() }}>Refresh quotas</button>
           </Show>
         </div>
       </div>
@@ -333,7 +365,7 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
             ]
             return <p>{[window.group, quotaResetLabel(window, zone()), ...values].filter(Boolean).join(" · ")}</p>
           }}</For>
-          <p>{[provider.status, provider.message, `${provider.status === "stale" ? "Last success" : provider.status === "available" ? "Synced" : "Checked"} ${relativeFreshness(provider.updatedAt, now())}`].filter(Boolean).join(" · ")}</p>
+          <p>{[provider.status, provider.message, `${provider.status === "stale" ? "Last success" : provider.status === "available" ? "Synced" : "Checked"} ${relativeFreshness(provider.updatedAt, freshnessNow())}`].filter(Boolean).join(" · ")}</p>
         </details>
       }}</For>
     </div>
@@ -344,9 +376,9 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
         <small>{metric() === "cost" ? "Spend" : "Tokens"}</small>
       </div>
       <For each={projects()} fallback={<p class="focus-meta">{projectError() ?? "No project usage rows for this period."}</p>}>{row =>
-        <button type="button" class="usage-dock__project-btn" onClick={() => { carryDockPeriod(range(), bounds()); props.onOpenProject?.(row.key) }}>
-          <span>{row.label}</span>
-          <span>{row.valueText} <Icon name="chevron-right" size={14} /></span>
+        <button type="button" class="usage-dock__project-btn" title={row.label} aria-label={`${row.label} ${row.valueText}`} onClick={() => { carryDockPeriod(range(), bounds()); remember(); props.onOpenProject?.(row.key) }}>
+          <span class="usage-dock__project-path">{middlePath(row.label)}</span>
+          <span class="usage-dock__project-value">{row.valueText} <Icon name="chevron-right" size={14} /></span>
         </button>
       }</For>
       <button

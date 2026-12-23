@@ -465,7 +465,7 @@ async fn subscribe_session(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use compio::{
         BufResult,
@@ -494,13 +494,13 @@ mod tests {
     const EPOCH: &str = "connection-fixture";
     const GUARD: Duration = Duration::from_secs(5);
 
-    struct Runtime {
+    pub(crate) struct Runtime {
         socket: Option<Carrier>,
         connection: Connection,
         now: u64,
     }
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         listener: Listener,
         origin: String,
         health: Arc<AtomicUsize>,
@@ -725,7 +725,7 @@ mod tests {
             }
         }
 
-        async fn bind() -> Self {
+        pub(crate) async fn bind() -> Self {
             Self::bind_with(Options::new(limits::CLIENT_FRAME_BYTES)).await
         }
 
@@ -733,7 +733,7 @@ mod tests {
             Self::bind_with(Options::legacy(limits::CLIENT_FRAME_BYTES)).await
         }
 
-        async fn connect(&mut self) -> (Client, Runtime) {
+        pub(crate) async fn connect(&mut self) -> (Client, Runtime) {
             let options = self.options;
             let (client, runtime) = futures_util::join!(
                 timeout(

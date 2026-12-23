@@ -193,6 +193,8 @@ const EXCLUDED: &[&str] = &[
     "mcp.disconnect",
     "integration.switches.get",
     "integration.switches.set",
+    "agent.settings.get",
+    "agent.settings.set",
     "update.get",
     "session.skills",
     "session.resolveSkillConflict",

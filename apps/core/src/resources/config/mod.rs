@@ -6,6 +6,7 @@ use std::{
 use ycoding_schema::{JsonValue, config::Diagnostic};
 
 mod account_connectors;
+mod agent_settings;
 mod autonomy;
 pub mod capabilities;
 mod coordination;
@@ -18,6 +19,7 @@ pub mod standalone;
 mod validation;
 mod variable;
 mod voice;
+pub use agent_settings::{AgentSettings, AgentSettingsChange, AgentSettingsRefusal};
 pub use operations::{
     Endpoint, EndpointApi, EndpointModel, Mutation, MutationPolicy, ProviderConfiguration, Scope,
     Target, WriteError, native_package_declaration,

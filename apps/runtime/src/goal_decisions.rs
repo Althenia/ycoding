@@ -145,7 +145,7 @@ fn locate(locations: WeakLocations, execution: &'static Execution, client: Clien
             let client = client.clone();
             Box::pin(async move {
                 let current = locations.upgrade()?;
-                let (_, held) = current.session(&id).ok()?;
+                let (_, held) = current.session_async(&id).await.ok()?;
                 if !current.is_current(&held) {
                     return None;
                 }

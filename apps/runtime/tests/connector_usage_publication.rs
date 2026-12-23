@@ -193,6 +193,7 @@ fn terminal_dashboard_quota_publications_push_inventory_invalidation() {
                 "proactively published quota must be immediately ready on refresh=false"
             );
             let ready = settlement(&mut relay, &opening, false, || visible(false)).await;
+            let (burst, windows) = publication_burst(&mut relay, &opening, 40).await;
             core.credentials.shutdown().await.unwrap();
             let failed = settlement(&mut relay, &opening, true, || visible(true)).await;
             let connected = control.status().state;
@@ -201,6 +202,10 @@ fn terminal_dashboard_quota_publications_push_inventory_invalidation() {
             relay.shutdown().await;
             assert_eq!(connected, State::On);
             assert_eq!(upgrades, 1, "the connector must not have reconnected");
+            assert!(
+                (1..=windows + 1).contains(&burst),
+                "40 quota publications must reach the relay at most once per 250 ms: {burst} invalidations in {windows} windows"
+            );
             assert_eq!(
                 (ready, failed),
                 ((true, 1, 0), (true, 1, 0)),
@@ -208,6 +213,33 @@ fn terminal_dashboard_quota_publications_push_inventory_invalidation() {
             );
         })
     });
+}
+
+async fn publication_burst(relay: &mut Relay, opening: &Opening, rounds: usize) -> (usize, usize) {
+    let started = std::time::Instant::now();
+    let pushed = std::cell::Cell::new(0);
+    for _ in 0..rounds {
+        let request = dashboard_request(opening, true).await;
+        relay
+            .matching(opening.generation, |frame| {
+                pushed.set(pushed.get() + usize::from(inventory(frame)));
+                matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == request)
+            })
+            .await;
+    }
+    while ycoding_core::exec::timeout(
+        Duration::from_millis(600),
+        relay.matching(opening.generation, inventory),
+    )
+    .await
+    .is_ok()
+    {
+        pushed.set(pushed.get() + 1);
+    }
+    let windows = (started.elapsed().as_millis() as usize)
+        .saturating_sub(600)
+        .div_ceil(250);
+    (pushed.get(), windows)
 }
 
 async fn dashboard_request(opening: &Opening, refresh: bool) -> String {

@@ -14,86 +14,105 @@ use ycoding_schema::{
     session, session_message,
 };
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, KeyPart,
+    Error, IndexOrder, IndexQuery, KeyPart, Snapshot,
     session::{NewEvent, Pending, TaskTable},
     tuple_key,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum StepInput {
-    None,
-    Observations,
-    Completions,
-    Work,
-}
-
-impl StepInput {
-    pub(super) fn promote(&mut self, input: &Pending) {
-        *self = (*self).max(Self::of(input));
+pub(super) fn is_notice(input: &Pending) -> bool {
+    if input.type_.as_str() != Some("synthetic") {
+        return false;
     }
-
-    fn of(input: &Pending) -> Self {
-        if input.type_.as_str() != Some("synthetic") {
-            return Self::Work;
+    let metadata = field(&input.data, "metadata");
+    match metadata.and_then(|value| field(value, "source")) {
+        Some(JsonValue::String(source)) if source.as_str() == Some("subagent_notification") => {
+            matches!(
+                metadata.and_then(|value| field(value, "type")),
+                Some(JsonValue::String(kind))
+                    if matches!(kind.as_str(), Some("handback" | "progress" | "completed"))
+            )
         }
-        let metadata = field(&input.data, "metadata");
-        match metadata.and_then(|value| field(value, "source")) {
-            Some(JsonValue::String(source)) if source.as_str() == Some("subagent_notification") => {
-                match metadata.and_then(|value| field(value, "type")) {
-                    Some(JsonValue::String(kind)) => match kind.as_str() {
-                        Some("handback" | "progress") => Self::Observations,
-                        Some("completed") => Self::Completions,
-                        _ => Self::Work,
-                    },
-                    _ => Self::Work,
-                }
-            }
-            None if matches!(field(&input.data, "description"), Some(JsonValue::String(description))
-                if description.as_str() == Some("TeamView update")) =>
-            {
-                Self::Observations
-            }
-            _ => Self::Work,
-        }
+        None => matches!(
+            field(&input.data, "description"),
+            Some(JsonValue::String(description)) if description.as_str() == Some("TeamView update")
+        ),
+        _ => false,
     }
 }
 
-impl super::Local {
-    pub(super) async fn waiting_for_work(&self, id: &session::Id) -> Result<bool, super::Error> {
-        let jobs = self.0.shell_jobs.clone();
-        self.read_session(id, move |store, id| {
-            let snapshot = store.client.snapshot()?;
-            if let Some(jobs) = &jobs
-                && crate::session::completion::waiting_on_shells(&snapshot, jobs, id)?
-            {
-                return Ok(true);
-            }
-            for state in crate::session::completion::ACTIVE_TASKS {
-                let prefix = tuple_key(&[
-                    KeyPart::String(id.as_lossless()),
-                    KeyPart::String(&state.into()),
-                ]);
-                if !snapshot
-                    .index_range::<TaskTable>(
-                        "session_task_parent_state_updated_idx",
-                        IndexQuery {
-                            lower: Bound::Unbounded,
-                            upper: Bound::Unbounded,
-                            prefix: Some(&prefix),
-                            order: IndexOrder::Ascending,
-                            after: None,
-                            limit: 1,
-                        },
-                    )?
-                    .is_empty()
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+pub(super) fn is_wake_notice(input: &Pending) -> bool {
+    fn text<'a>(metadata: Option<&'a JsonValue>, name: &str) -> Option<&'a str> {
+        match metadata.and_then(|value| field(value, name)) {
+            Some(JsonValue::String(value)) => value.as_str(),
+            _ => None,
+        }
+    }
+    if is_notice(input) {
+        return true;
+    }
+    if input.type_.as_str() != Some("synthetic") {
+        return false;
+    }
+    let metadata = field(&input.data, "metadata");
+    match text(metadata, "source") {
+        Some("shell") => true,
+        Some("subagent_notification") => matches!(
+            text(metadata, "type"),
+            Some("failed" | "cancelled" | "lost" | "resumed")
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn work_running(
+    snapshot: &Snapshot,
+    jobs: Option<&crate::job::Jobs>,
+    session: &session::Id,
+) -> Result<bool, Error> {
+    for state in ["starting", "running", "supervising", "cancelling"] {
+        let prefix = tuple_key(&[
+            KeyPart::String(session.as_lossless()),
+            KeyPart::String(&state.into()),
+        ]);
+        let children = snapshot.index_range::<TaskTable>(
+            "session_task_parent_state_updated_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Ascending,
+                after: None,
+                limit: 1,
+            },
+        )?;
+        if !children.is_empty() {
+            return Ok(true);
+        }
+    }
+    let Some(jobs) = jobs else {
+        return Ok(false);
+    };
+    let running = jobs
+        .list()
+        .into_iter()
+        .filter(|job| job.status == crate::job::Status::Running)
+        .filter_map(|job| {
+            job.metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("sessionID")?.as_str())
+                .map(LosslessString::from)
         })
-        .await
+        .collect::<Vec<_>>();
+    if running.is_empty() {
+        return Ok(false);
     }
+    let family = crate::session::family::members(
+        &mut crate::session::family::Reader::Snapshot(snapshot),
+        session.as_lossless(),
+    )?;
+    Ok(running
+        .iter()
+        .any(|owner| owner == session.as_lossless() || family.contains(owner)))
 }
 
 pub const MAX_RECOVERY_ATTEMPTS: u8 = super::unfinished_ending::MAX_RECOVERY_ATTEMPTS;
@@ -102,6 +121,8 @@ pub const MAX_RECOVERY_ATTEMPTS: u8 = super::unfinished_ending::MAX_RECOVERY_ATT
 pub struct Observation {
     pub finish: Option<FinishReason>,
     pub assistant_text: bool,
+    pub turn_open: bool,
+    pub quiet: bool,
     pub continuation: bool,
     pub recovery_attempts: u8,
 }
@@ -148,7 +169,7 @@ impl Verdict {
     }
 }
 
-pub fn evaluate(observation: &Observation, recovery_blocked: bool) -> Verdict {
+pub fn evaluate(observation: &Observation) -> Verdict {
     if observation.continuation {
         return Verdict {
             decision: Decision::Continue,
@@ -157,16 +178,20 @@ pub fn evaluate(observation: &Observation, recovery_blocked: bool) -> Verdict {
     }
     let can_recover = observation.recovery_attempts < MAX_RECOVERY_ATTEMPTS;
     let (basis, recoverable) = match observation.finish {
+        _ if observation.quiet => (Basis::Silent, false),
         None | Some(FinishReason::Incomplete) => (Basis::Unsettled, can_recover),
         Some(FinishReason::Length) => (Basis::Truncated, can_recover),
         Some(FinishReason::Unknown) if observation.assistant_text => {
             (Basis::Unsettled, can_recover)
         }
+        Some(FinishReason::Stop) if observation.turn_open && can_recover => {
+            (Basis::Unsettled, true)
+        }
         Some(_) if observation.assistant_text => (Basis::Answered, false),
         Some(_) => (Basis::Silent, can_recover),
     };
     Verdict {
-        decision: if recoverable && !recovery_blocked {
+        decision: if recoverable {
             Decision::Recover
         } else {
             Decision::Complete

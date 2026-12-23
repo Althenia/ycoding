@@ -9,6 +9,7 @@ import { createRemoteStore } from "../store"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "../transport"
 import type { RemoteConnectionState } from "../view-model"
 import { createAppUpdate } from "../../pwa/update"
+import { deviceLine, providerLine, skillLine, workloadRows } from "./management-pages-model"
 import { remoteKeys } from "../queries"
 import { createManagementNavigation, createReadOnlyProviderAuthController, formatCpuPercent, formatMemoryBytes, ManagementPage, roundTripSeries } from "./management-pages"
 
@@ -37,7 +38,7 @@ const readyCatalog: CatalogView = {
 }
 
 function renderManagementPage(
-  pageID: 101 | 105 | 106 | 109 | 110 | 111,
+  pageID: 101 | 102 | 105 | 106 | 109 | 110 | 111,
   configure?: (navigation: ReturnType<typeof createManagementNavigation>) => void,
   catalogOverride: CatalogView = readyCatalog,
   targetOverride: CatalogTarget | undefined = target,
@@ -89,10 +90,10 @@ function renderManagementPage(
 }
 
 describe("management pages layout (#101/#105/#106/#109)", () => {
-  test("system overview renders pixel landscape band and compact Manage list without stats grid or status footer", () => {
+  test("system overview renders its text over the scene and compact Manage list without stats grid or status footer", () => {
     const html = renderManagementPage(101)
     expect(html).toContain('data-management-page="101"')
-    expect(html).toContain("mg-band--landscape")
+    expect(html).toContain("mg-band focus-scenery")
     expect(html).not.toContain("mg-stats")
     expect(html).not.toContain("mg-grid")
     expect(html).not.toContain("mg-split")
@@ -106,7 +107,7 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
     expect(html).toContain("unhandled")
   })
 
-  test("skills page renders full-width search, roomy scrollable rows, source/scope/autoinvoke metadata, and truthful session state", () => {
+  test("skills page renders full-width search, unboxed rows, a v3 card and its full metadata under More", () => {
     const html = renderManagementPage(105)
     expect(html).toContain('data-management-page="105"')
     expect(html).not.toContain("mg-split")
@@ -114,8 +115,8 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
     expect(html).not.toContain("<footer")
     expect(html).toContain("mg-toolbar--stacked")
     expect(html).toContain("mg-search--full")
-    expect(html).toContain("mg-list--roomy")
-    expect(html).toContain("mg-row__icon")
+    expect(html).not.toContain("mg-list--roomy")
+    expect(html).toContain("mg-row__glyph")
     expect(html).toContain("mg-row__check")
     expect(html).toContain("mg-row__chevron")
     expect(html).toContain('aria-pressed="true"')
@@ -130,12 +131,21 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
     const listMarkup = html.slice(listStart, detailStart)
     const detailMarkup = html.slice(detailStart)
     expect(listMarkup).toContain("Alpha skill")
-    expect(listMarkup).toContain("sk_alpha")
+    expect(listMarkup).toContain("Auto · Project")
+    expect(listMarkup).toContain("Manual · Built-in")
     expect(listMarkup).not.toContain(longSkillDescription)
     expect(detailMarkup).toContain(longSkillDescription)
     expect(detailMarkup).toContain("Project")
     expect(detailMarkup).toContain("Auto-invoke")
     expect(detailMarkup).toContain("No active Session")
+    const card = detailMarkup.slice(0, detailMarkup.indexOf("<summary"))
+    expect(card).toContain("Source · Project · Project scope")
+    expect(card).toContain("Enabled for this project")
+    expect(card).toContain("Status not reported")
+    expect(card).toContain("Active in this Session")
+    expect(card).not.toContain("<dt>")
+    expect(card).not.toContain('role="switch"')
+    expect(card).not.toContain("Skill conflict")
     expect(html).toContain("installed skills")
     expect(html).toContain("connected machine")
 
@@ -148,6 +158,60 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
     expect(noTargetSkills).toContain("installed skills")
     expect(noTargetSkills).toContain("connected machine")
     expect(noTargetSkills).not.toContain("<footer")
+  })
+
+  test("provider registry opens on the v3 card with the field table under More and a long list capped", () => {
+    const models = ["anthropic", "cerebras", "deepseek", "google", "groq", "mistral", "openai", "xai"].map((providerID) => ({ providerID, id: `${providerID}-model`, name: `${providerID} model`, variants: [] }))
+    const html = renderManagementPage(102, undefined, { ...readyCatalog, models })
+    const card = html.slice(html.indexOf('aria-label="Selected provider details"'), html.indexOf("<summary", html.indexOf('aria-label="Selected provider details"')))
+    expect(card).toContain("Not connected")
+    expect(card).toContain(">Manage accounts<")
+    expect(card).toContain(">Choose model<")
+    expect(card).toContain('role="switch"')
+    expect(card).toContain('aria-checked="false"')
+    expect(card).toContain("Add provider")
+    expect(card).not.toContain("<dt>")
+    expect(html).toContain("<dt>Provider ID</dt>")
+    expect(html.split('class="mg-row mg-row--pick"').length - 1).toBe(7)
+    expect(html).toContain("Show all 8 providers")
+  })
+
+  test("rows name what the machine reported and nothing else", () => {
+    const provider = { id: "openai", name: "OpenAI", connected: true, modelCount: 3, profileCount: 1, methods: ["API key"] }
+    const profile = (status: "connected" | "expired") => ({ id: "openai", name: "OpenAI", providers: ["openai"], methods: [], profiles: [{ name: "Personal", active: true, kind: "oauth" as const, status }] })
+    expect(providerLine({ ...provider, integration: profile("connected") })).toBe("Personal · 3 models")
+    expect(providerLine({ ...provider, connected: false, integration: profile("expired") })).toBe("Sign-in expired · Personal")
+    expect(providerLine({ ...provider, modelCount: 0 })).toBe("Connected · models not reported")
+    expect(providerLine({ ...provider, connected: false, methods: [] })).toBe("Not connected")
+    const skill = { id: "sk", name: "Skill", slash: false, active: false, conflict: false, conflictingWith: [] }
+    expect(skillLine(skill)).toBe("Skill · source not reported")
+    expect(skillLine({ ...skill, conflict: true, conflictingWith: ["release"], source: "project" as const })).toBe("Conflict · release")
+    const device = { id: "d", name: "studio", status: "active" as const, online: false, createdAt: 0 }
+    expect(deviceLine(device, undefined)).toBe("Offline · never seen")
+    expect(deviceLine({ ...device, online: true }, "d")).toBe("Selected machine · Online")
+    expect(deviceLine({ ...device, status: "revoked" as const }, undefined)).toBe("Revoked")
+  })
+
+  test("machine manager opens on the device list and its v3 card, with monitoring under More", () => {
+    const html = renderManagementPage(109)
+    const shown = html.slice(0, html.indexOf("<details"))
+    expect(shown).toContain("Selected machine · Online")
+    expect(shown).toContain("Offline · last seen")
+    expect(shown).toContain("platform not reported")
+    expect(shown).toContain(">Pair a device<")
+    expect(shown).toContain(">Machine settings<")
+    expect(shown).toContain("Paired device")
+    expect(shown).toContain('aria-checked="true"')
+    expect(shown).toContain(">Rename device<")
+    expect(shown).not.toContain(">Connect<")
+    expect(shown).not.toContain("Machine monitoring")
+    expect(html.slice(html.indexOf("<details"))).toContain("Machine monitoring")
+
+    const other = renderManagementPage(109, (navigation) => navigation.set("machine", "dev_beta"))
+    const card = other.slice(other.indexOf('aria-label="Selected device"'), other.indexOf("<details"))
+    expect(card).toContain("studio-beta")
+    expect(card).not.toContain("Selected machine")
+    expect(card).not.toContain(">Connect<")
   })
 
   test("plugins page renders real installed plugin inventory and read-only details without substituting commands or agents", () => {
@@ -179,7 +243,7 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
     expect(detailMarkup).toContain("read_file")
     expect(detailMarkup).toContain("search_glob")
     expect(detailMarkup).toContain("Read-only (managed on connected machine)")
-    expect(detailMarkup).not.toContain("<button")
+    expect(detailMarkup.slice(0, detailMarkup.indexOf("</section>"))).not.toContain("<button")
 
     const unadvertised = renderManagementPage(106, undefined, { ...readyCatalog, plugins: undefined })
     expect(unadvertised).toContain("did not advertise a plugin inventory")
@@ -230,7 +294,7 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
   test("management-console.css scopes 375px first-fold rules for #105/#106 without touching other routes", async () => {
     const css = await Bun.file(new URL("./management-console.css", import.meta.url)).text()
     expect(css).toContain('.app--settings:has([data-management-page="105"], [data-management-page="106"]) .status-footer--standalone')
-    expect(css).toContain(':is([data-management-page="105"], [data-management-page="106"]) .mg-list--roomy')
+    expect(css).toContain(':is([data-management-page="105"], [data-management-page="106"]) .mg-row--roomy')
   })
 
   test("management-console.css gives non-roomy row copy full width before wrapping meta on narrow screens (#102)", async () => {
@@ -299,6 +363,8 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
     })
     expect(unreportedHtml).toContain("<dt>Memory</dt><dd>Memory not reported</dd>")
     expect(unreportedHtml).toContain("<dt>CPU</dt><dd>CPU not reported</dd>")
+    expect(emptyHtml).toContain("<dt>Active workload</dt><dd>not read yet</dd>")
+    expect(emptyHtml).toContain("<dt>Monitoring reading</dt><dd>not reported</dd>")
   })
 
   test("machine manager renders KPIs, full-width device search, status filter, refresh, pair, settings, and compact rows", () => {
@@ -592,4 +658,31 @@ describe("provider registry read-only load controller (#102)", () => {
 
     controller.dispose()
   })
+})
+
+test("a running Session without its own model reads the default it uses, and says when that is loading or failed", () => {
+  const sessions = ["own", "default", "pending", "broken"].map((id) => ({ id, title: id, ...(id === "own" ? { model: { providerID: "openai", id: "gpt" } } : {}) }))
+  const reading = { at: 1_000, running: sessions.map((session) => session.id), waiting: 0,
+    defaults: { default: { agents: [], defaultModel: { providerID: "anthropic", id: "sonnet" } }, broken: "failed" as const } }
+  expect(workloadRows({ reading, sessions, connected: true, now: 1_000 }).routing.slice(0, 4).map((row) => row.value)).toEqual([
+    "openai/gpt", "anthropic/sonnet · default", "loading default model", "default model failed to load",
+  ])
+})
+
+test("diagnostics workload names up to six running routes without account data and marks old or disconnected readings stale", () => {
+  const sessions = Array.from({ length: 7 }, (_, index) => ({ id: `ses_${index}`, title: `Run ${index}`,
+    model: { providerID: "openai", id: "gpt", variant: "high", profile: "work" } }))
+  const reading = { at: 1_000, running: sessions.map((session) => session.id), waiting: 2, open: { subagents: 3 } }
+  const fresh = workloadRows({ reading, sessions, connected: true, now: 16_000 })
+  expect(fresh.workload).toEqual([
+    { label: "Active workload", value: "7 running · 2 waiting", note: `read ${new Date(1_000).toLocaleString()}` },
+    { label: "This Session", value: "not reported shells running · 3 subagents", note: `read ${new Date(1_000).toLocaleString()}` },
+  ])
+  expect(fresh.routing.map((row) => row.label)).toEqual(["Run 0", "Run 1", "Run 2", "Run 3", "Run 4", "Run 5", "1 more running Sessions", "This browser"])
+  expect(fresh.routing[0]!.value).toBe("openai/gpt · high · work")
+  expect(workloadRows({ reading, sessions, connected: true, now: 16_001 }).workload[0]!.note).toEndWith("stale")
+  const offline = workloadRows({ reading, sessions: [], connected: false, now: 1_000 })
+  expect(offline.workload[0]!.note).toEndWith("stale")
+  expect(offline.routing[0]).toEqual({ label: "ses_0", value: "loading model" })
+  expect(offline.routing.at(-1)).toEqual({ label: "This browser", value: "reconnecting" })
 })

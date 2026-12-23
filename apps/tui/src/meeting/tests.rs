@@ -257,10 +257,11 @@ fn room_notes_and_transcript_render_host_evidence_without_speaker_inference_or_f
     let mut notes = json!({"meeting_id":"meet_1","summary":"Sprint review","findings":[{"id":"f","status":"open","text":"Check the rollout"}],"proposals":[{"id":"p","status":"draft","text":"Write the report"}],"segments":[{"id":"a","text":"First\u{1b}[0m","source":"microphone"}]});
     reply(&mut app, job, notes.clone());
     let text = frame(&app);
+    assert!(text.contains("Sprint review"), "{text}");
+    app.press(Key::Right, SIZE);
+    let text = frame(&app);
     assert!(
-        text.contains("Sprint review")
-            && text.contains("Check the rollout")
-            && text.contains("draft · Write the report"),
+        text.contains("Check the rollout") && text.contains("draft · Write the report"),
         "{text}"
     );
     app.press(Key::Escape, SIZE);
@@ -367,7 +368,8 @@ fn workspace_returns_to_evidence_and_shows_recorded_sources() {
         read,
         json!({"meeting_id":"meet_1","findings":[{"id":"decision","text":"Ship Friday","status":"confirmed","segment_ids":["turn-3"]}]}),
     );
-    assert!(capture(&app, "notes", SIZE).contains("turn-3"));
+    app.press(Key::Right, SIZE);
+    assert!(capture(&app, "actions", SIZE).contains("turn-3"));
     app.press(Key::Escape, SIZE);
     assert!(presentation::items(&app.meeting)[app.meeting.selected] == Item::Notes);
     assert_eq!(app.draft.text(), "private code review");
@@ -1300,4 +1302,67 @@ fn saved_transcript_language_changes_the_visible_transcript() {
     assert!(!english.contains("Translated ·"), "{english}");
     let thai = shown(json!({"language":"th"}));
     assert!(!thai.contains("Launch on Monday"), "{thai}");
+}
+
+#[test]
+fn an_ended_meeting_without_speech_says_so_and_keeps_its_notes() {
+    let mut app = live();
+    app.meeting.room = room("left", 2);
+    app.meeting.notes = json!({"meeting_id":"meet_1","summary":"Notes kept","segments":[]});
+    app.meeting.screen = Screen::Notes;
+    let shown = frame(&app);
+    assert!(shown.contains("No speech detected"), "{shown}");
+    assert!(shown.contains("Notes kept"), "{shown}");
+    app.meeting.notes["segments"] = json!([{"id":"a","text":"Hello","source":"microphone"}]);
+    assert!(!frame(&app).contains("No speech detected"));
+}
+
+#[test]
+fn a_wide_transcript_shows_the_live_notes_beside_it() {
+    let mut app = live();
+    app.meeting.screen = Screen::Transcript;
+    app.meeting.notes = json!({
+        "meeting_id": "meet_1",
+        "summary": "Wait for the crash report",
+        "segments": [{"id": "s1", "source": "remote", "text": "The Mac build passed"}],
+        "findings": [],
+        "proposals": []
+    });
+    let wide = crate::testing::grid(&crate::view::frame(&app, (140, 42)))
+        .rows()
+        .join("\n");
+    assert!(wide.contains("The Mac build passed"), "{wide}");
+    assert!(
+        wide.contains("LIVE NOTES") && wide.contains("Wait for the crash report"),
+        "{wide}"
+    );
+    let narrow = crate::testing::grid(&crate::view::frame(&app, (60, 30)))
+        .rows()
+        .join("\n");
+    assert!(
+        narrow.contains("The Mac build passed") && !narrow.contains("LIVE NOTES"),
+        "{narrow}"
+    );
+}
+
+#[test]
+fn an_idle_meeting_names_its_source_and_offers_past_meetings() {
+    let mut app = idle();
+    let shown = frame(&app);
+    for expected in ["New meeting", "Meet tab · mic off", "Recent meetings"] {
+        assert!(shown.contains(expected), "{expected}: {shown}");
+    }
+    press(&mut app, Item::Recent);
+    assert!(frame(&app).contains("Meeting recaps"));
+}
+
+#[test]
+fn pause_and_the_microphone_choice_act_from_the_meeting_page() {
+    let mut app = live();
+    press(&mut app, Item::Pause);
+    let job = take(&mut app, "meeting.control");
+    assert_eq!(job.call.request["action"], "pause");
+    let mut app = idle();
+    press(&mut app, Item::Mic);
+    assert!(frame(&app).contains("mic on"));
 }

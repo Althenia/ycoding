@@ -2,6 +2,8 @@ pub mod analysis;
 pub mod candidate;
 pub mod document;
 pub mod error;
+pub mod event;
+pub mod evidence;
 pub mod hybrid;
 pub mod index;
 pub mod markdown;

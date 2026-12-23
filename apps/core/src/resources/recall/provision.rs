@@ -75,8 +75,12 @@ fn verified_marker(dir: &Path) -> PathBuf {
     dir.join(".verified")
 }
 
-pub fn is_provisioned(dir: &Path, pin: &Pin) -> bool {
+pub fn is_marked(dir: &Path, pin: &Pin) -> bool {
     fs::read_to_string(verified_marker(dir)).is_ok_and(|revision| revision == pin.revision)
+}
+
+pub fn is_provisioned(dir: &Path, pin: &Pin) -> bool {
+    is_marked(dir, pin)
         && pin.artifacts.iter().all(|a| {
             let path = dir.join(a.name);
             fs::metadata(&path).is_ok_and(|m| m.len() == a.size)

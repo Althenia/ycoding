@@ -75,7 +75,7 @@ for (const viewport of [{ width: 390, height: 844, inset: 424 }, { width: 390, h
           await wait(page, `document.querySelectorAll('.composer-resident .composer__attachment').length === 2`)
         } else if (state !== "plain" && state !== "jump") {
           await page.evaluate(`window.remoteComposerState(${JSON.stringify(state)})`)
-          const selector = state === "prediction" ? ".composer__use-prediction" : state === "upload" ? ".composer__upload" : ".composer__catalog-status"
+          const selector = state === "prediction" ? ".composer__use-prediction" : state === "upload" ? ".composer__upload" : ".composer__catalog-retry"
           await wait(page, `document.querySelector('.composer-resident ${selector}') !== null`)
         }
         await page.evaluate(`(() => {

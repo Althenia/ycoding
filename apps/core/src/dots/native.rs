@@ -869,7 +869,8 @@ impl Channel {
         let gate = self.gate(root, None)?;
         let admitted = Admission { gate: gate.clone() };
         if admitted
-            .validate(&self.host().0.options.sessions, root)
+            .validation_receipt(&self.host().0.options.sessions, root)
+            .and_then(ycoding_store::Receipt::wait)
             .is_err()
         {
             if let Some(root) = root {

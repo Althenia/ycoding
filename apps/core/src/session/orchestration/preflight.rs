@@ -125,8 +125,13 @@ impl Preflight {
             .all()
             .map_err(|_| invalid("Credentials could not be read".into()))?;
         let selection = explicit
-            .or(parent.model.as_ref())
             .cloned()
+            .or_else(|| {
+                parent
+                    .model
+                    .clone()
+                    .map(crate::session::persistent::automatic)
+            })
             .or_else(|| self.models.catalog().default_selection(&saved))
             .ok_or_else(|| {
                 invalid(format!(

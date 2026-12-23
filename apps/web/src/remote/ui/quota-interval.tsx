@@ -19,6 +19,7 @@ export const QUOTA_INTERVAL_PRESETS: readonly QuotaIntervalPreset[] = [
 ]
 
 export type QuotaIntervalProps = {
+  readonly children?: JSX.Element
   readonly variant?: "settings" | "limits"
   readonly intervalSeconds?: number
   readonly configured?: boolean
@@ -79,17 +80,19 @@ export function QuotaInterval(props: QuotaIntervalProps): JSX.Element {
   }
 
   return (
-    <section class="quota-interval" aria-label={heading()}>
-      <div class="quota-interval__head">
-        <h3 class="quota-interval__title">{heading()}</h3>
-        <span class="quota-interval__meta">{intervalStatus()}</span>
-      </div>
+    <section class={props.variant === "limits" ? "quota-interval quota-interval--limits" : "quota-interval"} aria-label={heading()}>
+      <Show when={props.variant !== "limits"}>
+        <div class="quota-interval__head">
+          <h3 class="quota-interval__title">{heading()}</h3>
+          <span class="quota-interval__meta">{intervalStatus()}</span>
+        </div>
+      </Show>
 
       <Show when={props.variant === "limits"}>
         <div class="quota-interval__metrics">
           <div class="quota-interval__metric">
             <small>Quota checks</small>
-            <strong>{formatQuotaInterval(effective())}</strong>
+            <strong>{reported() === undefined ? "Interval not reported" : formatQuotaInterval(effective())}</strong>
           </div>
           <div class="quota-interval__metric">
             <small>Providers</small>
@@ -98,6 +101,9 @@ export function QuotaInterval(props: QuotaIntervalProps): JSX.Element {
         </div>
       </Show>
 
+      {props.children}
+
+      <Show when={props.variant !== "limits"}>
       <div class="quota-interval__presets" role="group" aria-label="Quota refresh interval">
         <For each={QUOTA_INTERVAL_PRESETS}>
           {(preset) => (
@@ -113,17 +119,17 @@ export function QuotaInterval(props: QuotaIntervalProps): JSX.Element {
           )}
         </For>
       </div>
+      </Show>
 
       <div class="quota-interval__actions">
         <Show when={props.onRefresh !== undefined}>
-          <button type="button" class="quota-interval__action" onClick={() => props.onRefresh?.()}>
+          <button type="button" class="button button--secondary quota-interval__action" onClick={() => props.onRefresh?.()}>
             <Icon name="refresh" />
             <span>Refresh quotas</span>
           </button>
         </Show>
         <Show when={props.onOpenSettings !== undefined}>
-          <button type="button" class="quota-interval__action" onClick={() => props.onOpenSettings?.()}>
-            <Icon name="settings" />
+          <button type="button" class="button button--secondary quota-interval__action" onClick={() => props.onOpenSettings?.()}>
             <span>Refresh interval</span>
           </button>
         </Show>
@@ -144,7 +150,8 @@ export function QuotaInterval(props: QuotaIntervalProps): JSX.Element {
         </div>
       </Show>
 
-      <p class="quota-interval__note">
+      <Show when={props.variant === "limits"} fallback={
+        <p class="quota-interval__note">
         <Show when={props.lastCheckedLabel}>
           {(label) => <span>{label()} · </span>}
         </Show>
@@ -154,6 +161,9 @@ export function QuotaInterval(props: QuotaIntervalProps): JSX.Element {
           <span> Live editing requires a typed local configuration operation.</span>
         </Show>
       </p>
+      }>
+        <Show when={props.lastCheckedLabel}>{(label) => <p class="quota-interval__note">{label()}</p>}</Show>
+      </Show>
     </section>
   )
 }

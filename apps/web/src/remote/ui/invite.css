@@ -10,9 +10,24 @@
   color: var(--yc-ink);
 }
 
+.invite-head {
+  display: grid;
+  gap: var(--yc-space-1);
+  inline-size: min(100%, 475px);
+}
+
+.invite-head__title {
+  margin: 0;
+  font: var(--yc-weight-semibold) var(--yc-size-xl)/var(--yc-leading-xl) var(--yc-font-sans);
+  letter-spacing: var(--yc-tracking-tight);
+  color: var(--yc-ink);
+}
+
 .invite-stage {
   display: grid;
   place-items: center;
+  align-content: center;
+  gap: var(--yc-space-4);
   padding: clamp(var(--yc-space-6), 4vw, var(--yc-space-12)) clamp(var(--yc-space-4), 5vw, var(--yc-space-16)) var(--yc-space-12);
 }
 
@@ -180,3 +195,7 @@
     animation: none;
   }
 }
+
+[data-invite-card].sign-in__panel { text-align: center; justify-items: center; }
+
+.invite__more { inline-size: 100%; text-align: start; }

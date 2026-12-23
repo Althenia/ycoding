@@ -1,3 +1,5 @@
+mod current;
+
 use crate::keymap::{Keymap, WorkspaceAction};
 use crate::{
     projects::{
@@ -577,11 +579,13 @@ impl Workspaces {
         };
         let clip = if details { row_width } else { width };
         let bottom = height - 1;
-        let track = self.track.get().update(self.rows(), bottom - 3);
+        current::draw(&mut canvas, size, current, home, &add);
+        let top = 3 + current::rows(height);
+        let track = self.track.get().update(self.rows(), bottom - top);
         self.track.set(track);
-        track.draw(&mut canvas, clip - 1, 3, (BORDER, BACKGROUND));
+        track.draw(&mut canvas, clip - 1, top, (BORDER, BACKGROUND));
         let clip = clip - usize::from(track.visible());
-        let mut row = 3;
+        let mut row = top;
         canvas.sheet((2, row, clip.saturating_sub(2), bottom - row), ("", TEXT));
         let line = |canvas: &mut Canvas,
                     row: &mut usize,
@@ -861,10 +865,11 @@ impl Workspaces {
         now: u64,
         home: Option<&str>,
     ) {
-        canvas.sheet((x + 1, 3, width - x - 3, bottom - 3), ("", TEXT));
+        let top = 3 + current::rows(bottom + 1);
+        canvas.sheet((x + 1, top, width - x - 3, bottom - top), ("", TEXT));
         let left = x + 3;
         let right = width - 3;
-        let mut row = 3;
+        let mut row = top;
         let Some(entry) = self.entries.get(self.selected) else {
             canvas.text(left, row, right, "Select a workspace", QUIET, false);
             return;

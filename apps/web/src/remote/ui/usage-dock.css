@@ -10,16 +10,14 @@
 }
 
 .usage-dock__top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+  display: grid;
   gap: var(--yc-space-2);
-  flex-wrap: wrap;
 }
 
 .usage-dock__all-reports {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: var(--yc-space-1);
   min-block-size: 28px;
   padding-inline: var(--yc-space-2);
@@ -357,3 +355,6 @@
     transition: none;
   }
 }
+
+.usage-dock__project-path { flex: 1 1 auto; min-inline-size: 0; }
+.usage-dock__project-value { flex: none; white-space: nowrap; }

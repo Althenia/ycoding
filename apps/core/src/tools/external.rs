@@ -505,6 +505,7 @@ impl Service {
                 current().await?;
                 admission
                     .validate(&sessions, Some(&target))
+                    .await
                     .map_err(|_| Failure::Cancelled)
             })
         })

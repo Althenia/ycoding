@@ -15,7 +15,7 @@ import { remotePayloadCodecs, type DeviceAliasResponse } from "@ycoding-ai/remot
 import { startVoice, VoiceStartError, type VoiceOptions, type VoiceStream } from "@ycoding-ai/remote"
 import { inventory, materializePage, type TranscriptPage } from "./transcript-segments"
 import { displayDeviceName } from "./device-alias"
-import { boardUpdateGroup, recordSwarmEvents, swarmLedgerKey, externalDelivery, readFilter, writeFilter, normalizeFilter, type ExternalKind, type NotificationFilter } from "./coordination"
+import { boardUpdateGroup, recordSwarmEvents, swarmLedgerKey, projectDelivery, readFilter, readProjectFilters, writeFilter, writeProjectFilter, normalizeFilter, type ExternalKind, type NotificationFilter, type ProjectFilters } from "./coordination"
 import { readSessionUsageResult, readTaskCosts, type SessionUsageFailure, type SessionUsageReadResult, type SessionUsageTotal } from "./usage-read"
 import { isConversationRoot } from "./session-collection"
 import { restartMessage, readTeamShell, readTeamTask, type TeamShellView, type TeamTaskView } from "./team-read"
@@ -50,8 +50,7 @@ import {
   readAggregateID,
   readAutonomy,
   readCompactionHistory,
-  applyRecallEvent,
-  applyLifecycleEvent,
+  applyLogEvents,
   readCapturedChangesPage,
   readEventSequence,
   readModelRef,
@@ -283,6 +282,7 @@ export type RemoteStoreState = {
   readonly transport: RemoteTransportStatus
   readonly latencySync: "idle" | "saving" | "saved" | "waiting" | "unsupported" | "unknown" | "failed"
   readonly notificationFilter: NotificationFilter
+  readonly projectNotificationFilters?: ProjectFilters
   readonly telemetryConsent: { readonly status: "loading" | "undecided" | "enabled" | "disabled" | "unsupported" | "failed"; readonly consent?: RemoteTelemetryConsent; readonly error?: string }
   readonly lastRelayDrop?: { readonly code: number; readonly reason: string }
   readonly mutations: readonly PendingMutation[]
@@ -395,6 +395,7 @@ export type RemoteStore = {
   readonly killTeamShell: (shellID: string, expectedPid?: number) => Promise<TeamResult>
   readonly teamShellOutput: (ownerID: string, shellID: string, cursor?: number) => Promise<{ readonly command?: string; readonly status?: string; readonly text: string; readonly cursor: number; readonly size: number; readonly truncated: boolean }>
   readonly createSideChat: () => Promise<{ readonly status: "ok"; readonly sessionID: string } | { readonly status: "failed" | "unknown"; readonly message: string }>
+  readonly replyInSession: (sessionID: string, text: string) => Promise<string | undefined>
   readonly selectWorkspace: (workspaceID: string) => void
   readonly refreshSessions: () => void
   readonly searchSessions: (query: string, filter?: "all" | "waiting" | "running" | "idle") => void
@@ -402,7 +403,7 @@ export type RemoteStore = {
   readonly previousSessionsPage: () => Promise<void>
   readonly setSessionListAnchor: (sessionID: string | undefined) => void
   readonly setDraft: (sessionID: string, text: string) => void
-  readonly loadCatalog: (target: CatalogTarget, options?: { readonly refresh?: boolean }) => Promise<void>
+  readonly loadCatalog: (target: CatalogTarget, options?: { readonly refresh?: boolean; readonly quiet?: boolean }) => Promise<void>
   readonly findFiles: (target: CatalogTarget, query: string, limit?: number) => Promise<FileFindResult>
   readonly repositoryRequired?: boolean
   readonly createSession: (input: { readonly workspaceID?: string; readonly agent?: string; readonly model?: ModelRefView; readonly prompt?: SessionCreation["prompt"] }) => Promise<string | undefined>
@@ -492,7 +493,7 @@ export type RemoteStore = {
   readonly setAutonomous: (change: Partial<AutonomyModes>) => Promise<boolean>
   readonly setExecution: (execution: ExecutionMode) => Promise<boolean>
   readonly setDefer: (defer: boolean) => Promise<boolean>
-  readonly setNotificationFilter: (filter: NotificationFilter) => boolean
+  readonly setNotificationFilter: (filter: NotificationFilter, projectID?: string) => boolean
   readonly reloadNotificationFilter: () => void
   readonly externalAllowed: (sessionID: string | undefined, kind: ExternalKind | undefined) => boolean
   readonly decideReview: (itemID: string, decision: ReviewDecision) => Promise<boolean>
@@ -511,12 +512,15 @@ const inventoryCooldownMs = 5_000
 const retainedSessionPages = 3
 const maxStatusReadRetries = 5
 const maxFormReadRetries = 5
+const catalogRetryDelaysMs = [1_000, 2_000, 4_000, 8_000, 15_000] as const
+const catalogRetryLimit = 12
 const transientModelSwitchFailures: ReadonlySet<string> = new Set(["internal_error", "service_unavailable", "agent_unavailable", "rate_limited", "timeout", "not_subscribed"])
 const permanentFormReadFailures: ReadonlySet<string> = new Set(["unknown_operation", "invalid_message", "session_not_allowed", "not_found", "unauthorized", "forbidden"])
 const historyPageSize = 100
 const conditionalHeadSupported = remotePayloadCodecs.get("session.snapshot")?.request.schema.fields.some((field) =>
   field.name === "query" && field.fieldKind === "message" && field.message.fields.some((parameter) => parameter.name === "knownHead")) === true
 const selectedLogRowLimit = 20_000
+const newestLogSpan = 512
 const noticeTitleReads = 8
 const noticeUnavailableMessage = "Some notifications could not be saved. Stored unread notifications remain available."
 const noticeUnreadableMessage = "Notifications could not be read from the relay."
@@ -567,6 +571,17 @@ const publicDurableVersions = new Map<string, number>(Object.entries(durableVers
 function isLoggedExecution(event: unknown) {
   const type = typeof event === "object" && event !== null ? Reflect.get(event, "type") : undefined
   return typeof type === "string" && type.startsWith("session.execution.")
+}
+
+function isLoggedRecall(event: unknown) {
+  const type = typeof event === "object" && event !== null ? Reflect.get(event, "type") : undefined
+  return type === "session.cue.detected" || type === "session.recall.recorded"
+}
+
+function loggedSequence(event: unknown): number {
+  const durable = typeof event === "object" && event !== null ? Reflect.get(event, "durable") : undefined
+  const seq = typeof durable === "object" && durable !== null ? Reflect.get(durable, "seq") : undefined
+  return typeof seq === "number" ? seq : 0
 }
 
 function pendingTranscriptMessage(message: RemoteMessageView): boolean {
@@ -734,6 +749,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     transport: { kind: "idle" },
     latencySync: "idle",
     notificationFilter: readFilter(storage),
+    projectNotificationFilters: readProjectFilters(storage),
     telemetryConsent: { status: "loading" },
     unhandledEvents: 0,
   })
@@ -879,6 +895,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const recoveryWaiters = new Set<{ readonly dashboard: boolean; readonly settle: (recovered: boolean) => void }>()
   const catalogSources = new Map<string, { epoch?: string; location?: string }>()
   const catalogReads = new Map<string, Promise<void>>()
+  const catalogRetries = new Map<string, { attempt: number; cancel?: () => void }>()
   const fileReads = new Map<string, Promise<FileFindResult>>()
   const fileTokens = new Map<string, number>()
   let statusFrameRevision = 0
@@ -1135,7 +1152,26 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     scheduleLatencyUpload()
   })
 
+  const cancelCatalogRetries = () => {
+    for (const retry of catalogRetries.values()) retry.cancel?.()
+    catalogRetries.clear()
+  }
+
+  const scheduleCatalogRetry = (target: CatalogTarget, key: string) => {
+    const retry = catalogRetries.get(key) ?? { attempt: 0 }
+    retry.cancel?.()
+    retry.cancel = undefined
+    catalogRetries.set(key, retry)
+    if (retry.attempt >= catalogRetryLimit) return
+    retry.cancel = schedule(() => {
+      retry.cancel = undefined
+      if (container.state.catalogs[key]?.status === "error") void api.loadCatalog(target, { refresh: true, quiet: true })
+    }, catalogRetryDelaysMs[Math.min(retry.attempt, catalogRetryDelaysMs.length - 1)]!)
+    retry.attempt += 1
+  }
+
   const invalidateCatalogReads = () => {
+    cancelCatalogRetries()
     catalogGeneration += 1
     catalogReads.clear()
     fileReads.clear()
@@ -1148,11 +1184,28 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     setState({ catalogs: {} })
   }
 
+  const catalogTarget = (key: string): CatalogTarget | undefined =>
+    key.startsWith("session:") ? { sessionID: key.slice("session:".length) }
+      : key.startsWith("workspace:") ? { workspaceID: key.slice("workspace:".length) } : undefined
+
+  const forgetCatalogRetry = (key: string) => {
+    catalogRetries.get(key)?.cancel?.()
+    catalogRetries.delete(key)
+  }
+
   const refreshCatalogs = () => {
     for (const key of Object.keys(container.state.catalogs)) {
-      const target: CatalogTarget | undefined = key.startsWith("session:") ? { sessionID: key.slice("session:".length) }
-        : key.startsWith("workspace:") ? { workspaceID: key.slice("workspace:".length) } : undefined
+      const target = catalogTarget(key)
       if (target !== undefined) void api.loadCatalog(target, { refresh: true })
+    }
+  }
+
+  const resumeCatalogRetries = () => {
+    for (const [key, retry] of catalogRetries) {
+      const target = catalogTarget(key)
+      if (target === undefined || retry.attempt < catalogRetryLimit || container.state.catalogs[key]?.status !== "error") continue
+      forgetCatalogRetry(key)
+      void api.loadCatalog(target, { refresh: true, quiet: true })
     }
   }
 
@@ -1192,21 +1245,24 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     },
   }
 
-  const masterIDs = (): ReadonlySet<string> | undefined => {
+  const projectGroups = () => {
     const scope = currentScope()
-    const overview = scope === undefined ? undefined : queryClient.getQueryData<CoordinationOverview>(remoteKeys.coordination(scope))
-    return overview === undefined ? undefined : new Set(overview.groups.map((group) => group.detail.master.sessionID))
+    return scope === undefined ? undefined : queryClient.getQueryData<CoordinationOverview>(remoteKeys.coordination(scope))?.groups
   }
 
   const ensureMasters = () => {
     const scope = currentScope()
-    if (scope !== undefined && masterIDs() === undefined) void queryClient.fetchQuery(createRemoteQueries(link, queryClient).coordination(scope, true)).catch(() => undefined)
+    if (scope !== undefined && projectGroups() === undefined) void queryClient.fetchQuery(createRemoteQueries(link, queryClient).coordination(scope, true)).catch(() => undefined)
   }
 
   const externalAllowed = (sessionID: string | undefined, kind: ExternalKind | undefined) => {
-    const filter = container.state.notificationFilter
-    if (filter.scope !== "all") ensureMasters()
-    return externalDelivery(filter, masterIDs(), sessionID, kind)
+    const fallback = container.state.notificationFilter
+    const projects = container.state.projectNotificationFilters ?? {}
+    if (fallback.scope !== "all" || Object.keys(projects).length > 0) ensureMasters()
+    return projectDelivery({ fallback, projects, groups: projectGroups(), sessionID, kind, parentOf: (id) =>
+      container.state.sessions.find((row) => row.id === id)?.parentID ??
+      (container.state.selectedSessionInfo?.id === id ? container.state.selectedSessionInfo.parentID : undefined) ??
+      container.state.team?.tasks.find((task) => task.sessionID === id)?.parentID })
   }
 
   const signalRecovery = () => {
@@ -2093,7 +2149,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         setState({ team: { ...currentTeam, pageLoading: false, refreshing: false } })
         void loadTeamEconomics(owner, token, rootID, currentTeam.tasks.map((task) => task.sessionID), "accounting")
       } else if (outcome.status !== "ok") {
-        setState({ team: { ...currentTeam, status: "error", pageLoading: false, refreshing: false } })
+        const status = outcome.status === "failed" && outcome.error.code === "unknown_operation" ? "unsupported" : "error"
+        setState({ team: { ...currentTeam, status, pageLoading: false, refreshing: false } })
       } else {
         const value = outcome.value
         const page = typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined
@@ -2561,11 +2618,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const request = async (
     mutation: PendingMutation,
-    options: { readonly sessionID?: string; readonly operation?: RemoteOperation; readonly input?: Readonly<Record<string, unknown>>; readonly retain?: boolean } = {},
+    options: { readonly sessionID?: string; readonly operation?: RemoteOperation; readonly input?: Readonly<Record<string, unknown>>; readonly retain?: boolean; readonly placement?: string } = {},
   ): Promise<RemoteRequestOutcome> => {
     const operation = options.operation ?? mutation.operation
     const trackedSend = sends.has(mutation.id)
-    if (operation === "session.prompt" && !placementReady(options.sessionID)) {
+    if (operation === "session.prompt" && !placementReady(options.placement ?? options.sessionID)) {
       const message = "Session placement is not available for sending."
       if (!trackedSend) finishMutation(mutation.id, "failed", message)
       return { status: "failed", error: { code: "invalid_message", message } }
@@ -3946,6 +4003,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     invalidateSessionInventoryQueries()
     invalidateCoordination(owner)
     invalidateUsage()
+    resumeCatalogRetries()
     const team = container.state.team
     if (teamWatching && team) {
       if (activityWatching && team.status !== "unsupported" && selectionReadyToken === selectionToken)
@@ -4299,53 +4357,89 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     setState({ view: applySessionEvent(view, newest.event, now()) })
   }
 
-  /** Reads the selected durable log views after a cursor, following `next` until the page chain ends. Items keep Session sequence order and the watermark is the log position when the last page was read. */
+  /** Reads one page of the selected durable log views after a cursor. Items keep Session sequence order and the watermark is the log position when the page was read. */
+  const readLogPage = async (
+    stream: LiveStream,
+    views: { readonly recall?: boolean; readonly lifecycle?: boolean; readonly execution?: boolean },
+    after: number | undefined,
+    signal: AbortSignal,
+  ): Promise<Exclude<RemoteRequestOutcome, { status: "ok" }> | { readonly status: "ok"; readonly items: readonly unknown[]; readonly next?: number; readonly watermark?: number }> => {
+    const { owner, sessionID } = stream
+    const sourceEpoch = container.state.view?.sourceEpoch
+    const owns = () => !signal.aborted && ownsStream(stream) && container.state.view?.sourceEpoch === sourceEpoch
+    if (!owns()) return { status: "unavailable", reason: "cancelled" }
+    const outcome = await owner.request("session.log.read", { sessionID, signal, input: { ...views, ...(after === undefined ? {} : { after }) } })
+    if (!owns()) return { status: "unavailable", reason: "cancelled" }
+    if (outcome.status !== "ok") return outcome
+    const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+    const items = typeof data === "object" && data !== null ? Reflect.get(data, "items") : undefined
+    if (!Array.isArray(items)) return { status: "failed", error: { code: "invalid_message", message: "The log read returned no items" } }
+    const next = Reflect.get(data as object, "next")
+    const watermark = Reflect.get(data as object, "watermark")
+    if (typeof next === "number" && after !== undefined && next <= after) return { status: "failed", error: { code: "invalid_message", message: "The log read cursor did not advance" } }
+    return { status: "ok", items, ...(typeof next === "number" ? { next } : {}), ...(typeof watermark === "number" ? { watermark } : {}) }
+  }
+
+  /** Follows `next` after a cursor until the page chain ends or passes `through`. */
   const readLog = async (
     stream: LiveStream,
     views: { readonly recall?: boolean; readonly lifecycle?: boolean; readonly execution?: boolean },
     after?: number,
     signal = selectionReads.signal,
-  ): Promise<Exclude<RemoteRequestOutcome, { status: "ok" }> | { readonly status: "ok"; readonly items: readonly unknown[]; readonly watermark?: number }> => {
+    through = Number.POSITIVE_INFINITY,
+  ): Promise<(Exclude<RemoteRequestOutcome, { status: "ok" }> & { readonly items: readonly unknown[] }) | { readonly status: "ok"; readonly items: readonly unknown[]; readonly watermark?: number }> => {
     const items: unknown[] = []
     let cursor = after
-    const { owner, sessionID } = stream
-    const sourceEpoch = container.state.view?.sourceEpoch
-    const owns = () => !signal.aborted && ownsStream(stream) && container.state.view?.sourceEpoch === sourceEpoch
-    if (!owns()) return { status: "unavailable", reason: "cancelled" }
     for (;;) {
-      const outcome = await owner.request("session.log.read", { sessionID, signal, input: { ...views, ...(cursor === undefined ? {} : { after: cursor }) } })
-      if (!owns()) return { status: "unavailable", reason: "cancelled" }
-      if (outcome.status !== "ok") return outcome
-      const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
-      const page = typeof data === "object" && data !== null ? Reflect.get(data, "items") : undefined
-      if (!Array.isArray(page)) return { status: "failed", error: { code: "invalid_message", message: "The log read returned no items" } }
-      if (items.length + page.length > selectedLogRowLimit) return { status: "failed", error: { code: "message_too_large", message: "The selected Session log exceeds the client limit." } }
-      items.push(...page)
-      const next = Reflect.get(data, "next")
-      if (typeof next !== "number") {
-        const watermark = Reflect.get(data, "watermark")
-        return { status: "ok", items, ...(typeof watermark === "number" ? { watermark } : {}) }
-      }
-      if (cursor !== undefined && next <= cursor) return { status: "failed", error: { code: "invalid_message", message: "The log read cursor did not advance" } }
-      cursor = next
+      const page = await readLogPage(stream, views, cursor, signal)
+      if (page.status !== "ok") return { ...page, items }
+      for (const item of page.items) if (through === Number.POSITIVE_INFINITY || loggedSequence(item) <= through) items.push(item)
+      if (page.next === undefined || page.next >= through) return { status: "ok", items, ...(page.watermark === undefined ? {} : { watermark: page.watermark }) }
+      cursor = page.next
     }
   }
 
   const loadRecall = async (stream: LiveStream) => {
     const { sessionID } = stream
-    const outcome = await readLog(stream, { recall: true, lifecycle: true })
-    if (!ownsStream(stream)) return
-    if (outcome.status !== "ok") {
-      if (outcome.status === "failed" && outcome.error.code === "message_too_large") setState({ notice: outcome.error.message })
-      return
+    const views = { recall: true, lifecycle: true }
+    let recall = 0
+    let other = 0
+    const show = (items: readonly unknown[]) => {
+      const receipts = items.filter(isLoggedRecall).length
+      recall += receipts
+      other += items.length - receipts
+      if (!ownsStream(stream)) return
+      const view = container.state.view
+      if (view?.id !== sessionID) return
+      const folded = applyLogEvents(view, items)
+      if (folded !== view) setState({ view: folded })
     }
-    const view = container.state.view
-    if (view?.id !== sessionID) return
-    const folded = outcome.items.reduce<SessionView>((next, event) => {
-      const type = typeof event === "object" && event !== null ? Reflect.get(event, "type") : undefined
-      return type === "session.cue.detected" || type === "session.recall.recorded" ? applyRecallEvent(next, event) : applyLifecycleEvent(next, event)
-    }, view)
-    if (folded !== view) setState({ view: folded })
+    const complete = () => show([{ type: "session.recall.older_read" }])
+    const missing = (outcome: RemoteRequestOutcome) => {
+      if (outcome.status === "unavailable" && outcome.reason === "cancelled") return
+      show([{ type: "session.recall.older_missing" }])
+    }
+    const first = await readLogPage(stream, views, undefined, selectionReads.signal)
+    if (first.status !== "ok") return missing(first)
+    show(first.items)
+    if (first.next === undefined) return complete()
+    if (first.watermark === undefined) {
+      const rest = await readLog(stream, views, first.next)
+      show(rest.items)
+      return rest.status === "ok" ? complete() : missing(rest)
+    }
+    let high = first.watermark
+    let span = newestLogSpan
+    while (high > first.next) {
+      if (recall >= selectedLogRowLimit && other >= selectedLogRowLimit) return show([{ type: "session.recall.older_left_out" }, { type: "session.recall.older_read" }])
+      const low = Math.max(first.next, high - span)
+      const window = await readLog(stream, views, low, selectionReads.signal, high === first.watermark ? Number.POSITIVE_INFINITY : high)
+      show(window.items)
+      if (window.status !== "ok") return missing(window)
+      high = low
+      span = Math.min(span * 2, selectedLogRowLimit)
+    }
+    complete()
   }
 
   const reconcileLogAfter = async (stream: LiveStream, after: number) => {
@@ -6107,6 +6201,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (!page) throw new Error(unreadablePage)
       return page
     },
+    replyInSession: async (sessionID, text) => {
+      if (!text.trim() || !container.state.team?.sideChats.some((chat) => chat.id === sessionID)) return "Choose a side chat of this Session."
+      const messageID = createMessageID()
+      const outcome = await request({ id: messageID, kind: "prompt", label: "Side chat reply", state: "sending", sessionID, operation: "session.prompt", input: { id: messageID, text: text.trim(), delivery: "steer" } }, { sessionID, placement: container.state.activeSessionID })
+      return outcome.status === "ok" ? undefined : container.state.mutations.find((mutation) => mutation.id === messageID)?.detail ?? "The reply was not sent."
+    },
     createSideChat: async () => {
       const owner = transport
       const team = container.state.team
@@ -6174,6 +6274,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const cached = container.state.catalogs[key]
       if (!options.refresh && cached && cached.status !== "error" && cached.commandStatus !== "error") return catalogReads.get(key)
       if (!isCurrentConnection(owner)) return
+      if (!options.quiet) forgetCatalogRetry(key)
       if ("sessionID" in target && !catalogSources.has(key)) {
         const selected = container.state.selectedSessionInfo
         const view = container.state.view
@@ -6198,6 +6299,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           }
           if (value) {
             catalogReads.delete(commandKey)
+            forgetCatalogRetry(key)
             publish(value)
             return
           }
@@ -6206,6 +6308,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           publish({ ...previous, status: unsupported ? "unsupported" : "error",
             message: outcome.status === "ok" ? "The device returned an unreadable catalog." : describeOutcome(outcome, "Catalog"),
           })
+          if (outcome.status !== "ok" && (outcome.status !== "failed" || transientModelSwitchFailures.has(outcome.error.code))) scheduleCatalogRetry(target, key)
+          else forgetCatalogRetry(key)
         }).finally(() => {
           if (catalogReads.get(lane) === read) catalogReads.delete(lane)
         })
@@ -6221,7 +6325,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       void start(true)
       const full = start(false)
-      if (cached?.status !== "ready") {
+      if (cached?.status !== "ready" && !(options.quiet && cached)) {
         const partial: CatalogView = { status: "loading", agents: [], models: [], commands: [], skills: [], references: [], resources: [],
           ...(cached?.commandStatus === "ready" ? { commandStatus: "ready", commands: cached.commands } : {}) }
         setState({ catalogs: { ...container.state.catalogs, [key]: partial } })
@@ -6935,14 +7039,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const sessionID = container.state.activeSessionID
       if (sessionID !== undefined && transport !== undefined) await Promise.all([loadReview(transport, sessionID, selectionToken), loadFamilyRequests(transport, sessionID, selectionToken)])
     },
-    setNotificationFilter: (filter) => {
+    setNotificationFilter: (filter, projectID) => {
       const next = normalizeFilter(filter)
-      const saved = writeFilter(storage, next)
-      setState({ notificationFilter: next })
+      const saved = projectID === undefined ? writeFilter(storage, next) : writeProjectFilter(storage, projectID, next)
+      setState(projectID === undefined ? { notificationFilter: next } : { projectNotificationFilters: { ...container.state.projectNotificationFilters, [projectID]: next } })
       if (next.scope !== "all") ensureMasters()
       return saved
     },
-    reloadNotificationFilter: () => setState({ notificationFilter: readFilter(storage) }),
+    reloadNotificationFilter: () => setState({ notificationFilter: readFilter(storage), projectNotificationFilters: readProjectFilters(storage) }),
     externalAllowed,
     setExecution: (execution) => queueSettings({ execution }),
     setDefer: (defer) => queueSettings({ defer }),
@@ -6985,6 +7089,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     },
     dispose: () => {
       selectionReads.abort()
+      cancelCatalogRetries()
       cancelOpenRootReconcile()
       cancelSnapshotWork()
       endOfflineEpisode()

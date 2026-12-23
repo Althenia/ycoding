@@ -22,6 +22,38 @@ const SOURCES: [(&str, &str, &str); 4] = [
         "Show the changes captured in this Session",
     ),
 ];
+const TITLE: &str = "Compare revisions";
+const TAB_START: usize = TITLE.len() + 4;
+
+#[derive(Clone, Copy)]
+enum Tab {
+    Source(&'static str),
+    View(bool),
+}
+
+fn tab_places(mode: &str) -> Vec<(usize, String, Tab)> {
+    let mut column = TAB_START;
+    [
+        ("Captured", Tab::Source("captured")),
+        ("Working", Tab::Source("working")),
+        ("Branch", Tab::Source("branch")),
+        ("Split", Tab::View(true)),
+        ("Unified", Tab::View(false)),
+    ]
+    .into_iter()
+    .filter(|_| mode != "turn")
+    .map(|(name, tab)| {
+        if matches!(tab, Tab::View(true)) {
+            column += 3;
+        }
+        let text = format!(" {name} ");
+        let at = column;
+        column += text.len() + 1;
+        (at, text, tab)
+    })
+    .collect()
+}
+
 const HELP: [(&str, &str, &str); 18] = [
     ("diff_close", "Close viewer", "Quit the diff viewer"),
     (
@@ -639,6 +671,11 @@ impl Diff {
         .centered(size)
     }
 
+    /// Whether the help or the source picker covers the patches.
+    pub(crate) fn overlay_open(&self) -> bool {
+        self.source_choice.is_some() || self.help_offset.is_some()
+    }
+
     pub(crate) fn bound_key(
         &mut self,
         key: &Key,
@@ -670,6 +707,36 @@ impl Diff {
     pub(crate) fn key(&mut self, key: &Key, size: (usize, usize)) -> Outcome {
         if let Some(selected) = self.source_choice {
             return self.source_key(key, size, selected);
+        }
+        let tab = match key {
+            Key::Char('1') => Some(Tab::Source("captured")),
+            Key::Char('2') => Some(Tab::Source("working")),
+            Key::Char('3') => Some(Tab::Source("branch")),
+            Key::Click { row: 0, col } if self.mode != "turn" && size.0 >= 90 => {
+                tab_places(self.mode)
+                    .into_iter()
+                    .find(|(column, text, _)| {
+                        (*column..*column + terminal::cell_width(text)).contains(col)
+                    })
+                    .map(|(_, _, tab)| tab)
+            }
+            _ => None,
+        };
+        match tab {
+            Some(Tab::Source(mode)) if mode != self.mode => {
+                self.mode = mode;
+                self.load = Load::Loading;
+                return Outcome::Reload;
+            }
+            Some(Tab::View(split))
+                if self.split_available(size.0) && split != self.split(size.0) =>
+            {
+                self.view_override = Some(split);
+                self.scroll = 0;
+                return Outcome::Preference("view", if split { "split" } else { "unified" }.into());
+            }
+            Some(_) => return Outcome::None,
+            None => {}
         }
         let rows = self.rows(size.0);
         let visible = self.visual_rows(&rows, size.0);
@@ -1119,14 +1186,29 @@ impl Diff {
             ),
             _ => "working tree".to_owned(),
         };
-        let mut header = vec![
-            (1, "Diff".to_owned(), style(TEXT, BACKGROUND, false)),
-            (
-                6,
-                terminal::trim_cells(&label, width.saturating_sub(18)),
+        let mut header = vec![(1, TITLE.to_owned(), style(TEXT, BACKGROUND, true))];
+        let tabs = tab_places(self.mode);
+        if self.mode == "turn" || width < 90 {
+            header.push((
+                TAB_START,
+                terminal::trim_cells(&label, width.saturating_sub(TAB_START + 10)),
                 style(SUBDUED, BACKGROUND, false),
-            ),
-        ];
+            ));
+        } else {
+            let split = self.split(width);
+            for (column, text, tab) in tabs {
+                let selected = match tab {
+                    Tab::Source(mode) => mode == self.mode,
+                    Tab::View(wanted) => wanted == split,
+                };
+                let ink = if selected {
+                    style(TEXT, BORDER, true)
+                } else {
+                    style(SUBDUED, BACKGROUND, false)
+                };
+                header.push((column, text, ink));
+            }
+        }
         if let Load::Ready(files) = &self.load {
             let count = format!(
                 "{} file{}",
@@ -1332,73 +1414,48 @@ impl Diff {
             vec![(0, rule("┴"), style(BORDER, BACKGROUND, false))],
         ));
         let display = |name| keymap.display(name);
+        let pair = |first, second| {
+            [display(first), display(second)]
+                .into_iter()
+                .filter(|key| !key.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         let hints = [
             if !self.tree_visible {
-                (display("diff_toggle_file_tree"), "show file tree")
+                (display("diff_toggle_file_tree"), "show file tree", "tree")
+            } else if tree && self.tree_focused {
+                (display("diff_switch_focus"), "focus patches", "patches")
             } else {
-                (
-                    display("diff_switch_focus"),
-                    if tree && self.tree_focused {
-                        "focus patches"
-                    } else {
-                        "focus file tree"
-                    },
-                )
+                (display("diff_switch_focus"), "focus file tree", "tree")
             },
-            ("m".into(), "mark reviewed"),
-            ("w".into(), "needs work"),
-            ("u".into(), "undo"),
-            (display("diff_next_file"), "next file"),
-            (display("diff_next_hunk"), "next hunk"),
-            (display("diff_previous_hunk"), "previous hunk"),
-            (display("diff_previous_file"), "previous file"),
-            (display("diff_switch_source"), "switch source"),
-            (display("diff_help"), "all"),
+            ("m".into(), "mark reviewed", "reviewed"),
+            ("w".into(), "needs work", "rework"),
+            ("u".into(), "undo", "undo"),
+            (pair("diff_next_file", "diff_previous_file"), "file", "file"),
+            (pair("diff_next_hunk", "diff_previous_hunk"), "hunk", "hunk"),
+            (display("diff_switch_source"), "switch source", "source"),
+            (display("diff_help"), "all", "all"),
         ];
-        let mut cells = Vec::new();
-        let mut at = 1;
-        for (key, title) in hints {
-            if key.is_empty() {
-                continue;
+        lines.push(key_row(width, &hints));
+        let own = |letter: char, key: &str| {
+            if keymap.user_bound(&crate::terminal::Key::Char(letter)) {
+                String::new()
+            } else {
+                key.to_owned()
             }
-            let key_width = crate::terminal::cell_width(&key);
-            let span = key_width + 1 + title.len();
-            if at + span > width {
-                break;
-            }
-            cells.push((at, key, style(TEXT, BACKGROUND, false)));
-            cells.push((
-                at + key_width + 1,
-                title.to_owned(),
-                style(SUBDUED, BACKGROUND, false),
-            ));
-            at += span + 2;
-        }
-        lines.push(row(width, cells));
+        };
         let mut actions = vec![
-            ("y", "copy patch"),
-            ("o", "open file"),
-            ("c", "open conversation"),
+            ("y".into(), "copy patch", "copy"),
+            ("o".into(), "open file", "open"),
+            ("c".into(), "open conversation", "chat"),
+            (own('r', "r"), "restore changes", "restore"),
+            (own('g', "g"), "open review", "review"),
         ];
         if self.mode == "turn" {
-            actions.push(("< >", "turn"));
+            actions.push(("< >".into(), "turn", "turn"));
         }
-        let mut cells = Vec::new();
-        let mut at = 1;
-        for (key, title) in actions {
-            let span = key.len() + 1 + title.len();
-            if at + span > width {
-                break;
-            }
-            cells.push((at, key.to_owned(), style(TEXT, BACKGROUND, false)));
-            cells.push((
-                at + key.len() + 1,
-                title.to_owned(),
-                style(SUBDUED, BACKGROUND, false),
-            ));
-            at += span + 2;
-        }
-        lines.push(row(width, cells));
+        lines.push(key_row(width, &actions));
         while lines.len() < height {
             lines.push(row(width, Vec::new()));
         }
@@ -1418,6 +1475,33 @@ impl Diff {
         }
         frame
     }
+}
+
+/// One row of key hints, in the short wording when the long one would drop a key.
+fn key_row(width: usize, hints: &[(String, &str, &str)]) -> Line {
+    let shown = || hints.iter().filter(|(key, ..)| !key.is_empty());
+    let long = shown()
+        .map(|(key, long, _)| crate::terminal::cell_width(key) + long.len() + 3)
+        .sum::<usize>()
+        <= width + 1;
+    let mut cells = Vec::new();
+    let mut at = 1;
+    for (key, full, short) in shown() {
+        let title = if long { full } else { short };
+        let key_width = crate::terminal::cell_width(key);
+        let span = key_width + 1 + title.len();
+        if at + span > width {
+            break;
+        }
+        cells.push((at, key.clone(), style(TEXT, BACKGROUND, false)));
+        cells.push((
+            at + key_width + 1,
+            (*title).to_owned(),
+            style(SUBDUED, BACKGROUND, false),
+        ));
+        at += span + 2;
+    }
+    row(width, cells)
 }
 
 enum Row {
@@ -1830,8 +1914,11 @@ mod tests {
 
         diff.key(&Key::Char('d'), size);
         let picker = shown(&diff);
-        let order = ["This turn", "Working tree", "Main branch", "Captured"]
-            .map(|label| picker.find(label).unwrap());
+        let order = ["This turn", "Working tree", "Main branch", "Captured"].map(|label| {
+            picker[picker.find("Switch source").unwrap()..]
+                .find(label)
+                .unwrap()
+        });
         assert!(order.is_sorted(), "{picker}");
         diff.key(&Key::Up, size);
         assert!(matches!(diff.key(&Key::Enter, size), Outcome::Reload));
@@ -1839,7 +1926,7 @@ mod tests {
         diff.loaded(Ok(captured_groups()));
         let turn = shown(&diff);
         assert!(
-            turn.contains("Diff turn 2/3 · Change two")
+            turn.contains("turn 2/3 · Change two")
                 && turn.contains("two.txt")
                 && !turn.contains("one.txt"),
             "{turn}"
@@ -1870,7 +1957,8 @@ mod tests {
         diff.loaded(Ok(captured_groups()));
         let captured = shown(&diff);
         assert!(
-            captured.contains("Diff captured")
+            captured.contains("Compare revisions")
+                && captured.contains("Captured")
                 && captured.contains("2 files")
                 && captured.contains("one.txt")
                 && captured.contains("two.txt"),
@@ -1885,6 +1973,18 @@ mod tests {
     }
 
     #[test]
+    fn number_keys_switch_the_compared_source() {
+        let size = (110, 50);
+        let mut diff = Diff::configured(false, false, Some(false));
+        diff.mode = "captured";
+        assert!(matches!(diff.key(&Key::Char('1'), size), Outcome::None));
+        assert!(matches!(diff.key(&Key::Char('2'), size), Outcome::Reload));
+        assert_eq!(diff.mode, "working");
+        assert!(matches!(diff.key(&Key::Char('3'), size), Outcome::Reload));
+        assert_eq!(diff.mode, "branch");
+    }
+
+    #[test]
     fn diff_actions_copy_open_and_trace_the_selected_file() {
         let size = (110, 50);
         let mut diff = Diff::configured(false, false, Some(false));
@@ -1892,7 +1992,7 @@ mod tests {
         diff.loaded(Ok(json!({"data": [captured_groups()["data"][1]]})));
         let footer = text(&diff.render(size, DEFAULT)).join("\n");
         assert!(
-            footer.contains("y copy patch  o open file  c open conversation"),
+            footer.contains("y copy patch  o open file  c open conversation  r restore changes"),
             "{footer}"
         );
         assert!(matches!(
@@ -1920,7 +2020,7 @@ mod tests {
         assert_eq!(text(&diff.render((110, 50), DEFAULT))[2], " Loading diff…");
         diff.loaded(Ok(json!({"data": []})));
         let lines = text(&diff.render((110, 50), DEFAULT));
-        assert!(lines[0].starts_with(" Diff working tree"));
+        assert!(lines[0].starts_with(" Compare revisions"), "{}", lines[0]);
         assert!(lines[0].ends_with("0 files"));
         assert_eq!(lines[2], " No changes to show");
         let fixture = |name: &str| {
@@ -1970,7 +2070,7 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             let actual = text(&diff.render(size, DEFAULT));
-            let body = if size.0 < 100 { 13 } else { size.1 - 2 };
+            let body = size.1;
             assert_eq!(expected[..body], actual[..body], "{name}");
             let failure = crate::testing::compare(
                 name,
@@ -1978,6 +2078,13 @@ mod tests {
                 &panel(&diff, size, body).join("\n"),
             );
             assert!(failure.is_none(), "{}", failure.unwrap_or_default());
+            let footer = actual[size.1 - 2..].join("\n");
+            for hint in [
+                "tab ", "m ", "w ", "u ", "n p ", "] [ ", "d ", "? all", "y ", "o ", "c ", "r ",
+                "g ",
+            ] {
+                assert!(footer.contains(hint), "{name} {hint}:\n{footer}");
+            }
         }
         assert!(lines[47].starts_with("────────────────────────────────┴"));
         assert!(lines[48].starts_with(" tab focus file tree"));

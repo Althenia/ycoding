@@ -72,7 +72,7 @@ test("push subscriptions validate keys/endpoints, upsert with an account cap, an
   const test = await setup(true)
   const key = await test.call("GET", "/api/push/key", test.owner.token)
   expect(key.status).toBe(200)
-  expect(await key.json()).toEqual({ publicKey: test.publicKey })
+  expect(await key.json()).toEqual({ publicKey: test.publicKey, projectFilters: true })
   const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])
   if (!(pair instanceof Object) || !("publicKey" in pair)) throw new Error("ECDH pair unavailable")
   const p256dh = base64UrlEncode(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)))

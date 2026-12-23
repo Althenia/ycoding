@@ -6,12 +6,13 @@
  * guessed. Nothing here invents content the agent did not send.
  */
 
+import type { SkippedFile } from "./presentation/revert-report"
 import { applyScenarioEvent, type ScenarioIndex } from "./scenario-sync"
 import { ToolInvocation } from "./presentation/tool-invocation"
 import type { FormAnswer, FormAssessment, FormField, FormFieldAssessment, FormInfo, FormOptionGrade, FormWhen } from "./presentation/contracts"
 import { browserScriptPermission, escapeDisplayText, toolDisplayName } from "./presentation/tool-display"
-import { emptyRecall, foldRecallEvent, recallVisible, type RecallEntry, type RecallState } from "./presentation/cue-recall"
-import { emptyLifecycle, foldLifecycleEvent, lifecycleVisible, type LifecycleEntry, type LifecycleState } from "../../../shared/src/client/lifecycle"
+import { emptyRecall, foldRecallEvents, recallVisible, type RecallEntry, type RecallState } from "./presentation/cue-recall"
+import { emptyLifecycle, foldLifecycleEvents, lifecycleVisible, type LifecycleEntry, type LifecycleState } from "../../../shared/src/client/lifecycle"
 import { isInternalTranscriptEnvelope } from "./presentation/transcript-visibility"
 import { liveControlNotice, type LiveControlNotice } from "./live-control"
 import { RemoteLimits, isSessionID, isWellFormedBase64, type RemoteCapturedChangesPage, type RemoteCompactionHistory } from "@ycoding-ai/remote"
@@ -86,7 +87,7 @@ export const contextBreakdownCategories = [
 
 export type StepDiagnosticsView = { readonly uncachedInput: number; readonly output: number; readonly reasoning: number; readonly cacheRead?: number; readonly cacheWrite?: number; readonly hitRatio?: number }
 type ContextWindowView = { readonly model: ModelRefView; readonly used: number; readonly limit: number; readonly estimated?: true; readonly breakdown?: ContextBreakdownView; readonly stepDiagnostics?: StepDiagnosticsView }
-export type ContextPoint = { readonly at: number; readonly used?: number; readonly limit?: number; readonly model?: string; readonly compaction?: true; readonly jobID?: string; readonly metrics?: RemoteCompactionHistory["data"][number]["metrics"] }
+export type ContextPoint = { readonly at: number; readonly used?: number; readonly limit?: number; readonly model?: string; readonly unlimited?: true; readonly compaction?: true; readonly jobID?: string; readonly metrics?: RemoteCompactionHistory["data"][number]["metrics"] }
 
 function compactionPoint(at: number, data: Readonly<Record<string, unknown>>): ContextPoint {
   const jobID = stringField(data.jobID)
@@ -97,8 +98,9 @@ function compactionPoint(at: number, data: Readonly<Record<string, unknown>>): C
 export const contextHistoryLimit = 240
 const modelKey = (model: ModelRefView | undefined) => model === undefined ? undefined : `${model.providerID}/${model.id}`
 
-function contextPoint(at: number, model: ModelRefView | undefined, window: ContextWindowView | undefined): ContextPoint {
-  return window === undefined ? { at, model: modelKey(model) } : { at, used: window.used, limit: window.limit, model: modelKey(window.model) }
+function contextPoint(at: number, model: ModelRefView | undefined, window: ContextWindowView | undefined, diagnostics: unknown): ContextPoint {
+  if (window !== undefined) return { at, used: window.used, limit: window.limit, model: modelKey(window.model) }
+  return { at, model: modelKey(model), ...(isRecord(diagnostics) && diagnostics.contextLimit === undefined ? { unlimited: true as const } : {}) }
 }
 
 export function boundContextHistory(points: readonly ContextPoint[]): readonly ContextPoint[] {
@@ -344,6 +346,8 @@ export type RemoteMessageView =
       readonly created: number
       readonly completed?: number
       readonly error?: string
+      readonly finish?: string
+      readonly snapshotUnavailable?: string
       readonly retry?: { readonly attempt: number; readonly at: number; readonly code: string; readonly message?: string }
       readonly rating?: ReplyRating
     }
@@ -508,13 +512,18 @@ export function autonomyModeParts(autonomy: Pick<SessionAutonomyView, "permissio
   ]
 }
 
-export type StagedRevert = { readonly messageID: string; readonly files: readonly string[] }
+export type StagedRevert = { readonly messageID: string; readonly files: readonly string[]; readonly skipped?: readonly SkippedFile[] }
 
 export function readStagedRevert(value: unknown): StagedRevert | undefined {
   if (!isRecord(value) || typeof value.messageID !== "string" || !value.messageID.startsWith("msg_")) return undefined
+  const skipped = Array.isArray(value.skipped)
+    ? value.skipped.flatMap((entry: unknown) =>
+        isRecord(entry) && typeof entry.file === "string" && typeof entry.reason === "string" ? [{ file: entry.file, reason: entry.reason }] : [])
+    : []
   return {
     messageID: value.messageID,
     files: Array.isArray(value.files) ? value.files.flatMap((file: unknown) => isRecord(file) && typeof file.file === "string" ? [file.file] : []) : [],
+    ...(skipped.length === 0 ? {} : { skipped }),
   }
 }
 
@@ -1336,7 +1345,9 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         ...message,
         completed: now,
         retry: undefined,
+        ...(stringField(data.finish) === undefined ? {} : { finish: stringField(data.finish) }),
         ...(event.type === "session.step.failed" ? { error: readError(data.error)?.message ?? "The step failed" } : {}),
+        ...(stringField(data.snapshotUnavailable) === undefined ? {} : { snapshotUnavailable: stringField(data.snapshotUnavailable) }),
       }))
       const id = stringField(data.assistantMessageID)
       const assistant = next.messages.find((item) => item.id === id && item.kind === "assistant")
@@ -1344,7 +1355,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       const contextWindow = readAssistantContext({ model, tokens: data.tokens, metadata: event.metadata, diagnostics: {
         contextLimit: data.contextLimit, contextBreakdown: data.contextBreakdown, providerCache: data.providerCache } })
       const subscription = model?.providerID === "antigravity" || claudeContextEstimate(model, data.providerCache)
-      const contextHistory = boundContextHistory([...next.contextHistory ?? [], contextPoint(event.created ?? now, model, contextWindow)])
+      const contextHistory = boundContextHistory([...next.contextHistory ?? [], contextPoint(event.created ?? now, model, contextWindow, data)])
       return { ...next, ...(contextWindow === undefined && !subscription ? {} : { contextWindow }), contextHistory, activeAt }
     }
     case "session.text.started":
@@ -2195,28 +2206,42 @@ function pushMessage(view: SessionView, message: RemoteMessageView): SessionView
   return { ...view, messages: [...view.messages, message] }
 }
 
+export function applyLogEvents(view: SessionView, payloads: readonly unknown[]): SessionView {
+  const recallBefore = view.recall ?? emptyRecall
+  const recall = foldRecallEvents(payloads, recallBefore)
+  const lifecycleBefore = view.lifecycle ?? emptyLifecycle
+  const lifecycle = foldLifecycleEvents(payloads, lifecycleBefore)
+  if (recall === recallBefore && lifecycle === lifecycleBefore) return view
+  const known = new Set<object>([...recallBefore.entries, ...lifecycleBefore.entries])
+  const added = [
+    ...recall.entries.filter((entry) => !known.has(entry)).map((entry) => ({ kind: "recall" as const, id: entry.id, entry, created: entry.created })),
+    ...lifecycle.entries.filter((entry) => !known.has(entry)).map((entry) => ({ kind: "lifecycle" as const, id: entry.id, entry, created: entry.created })),
+  ].sort((a, b) => a.created - b.created)
+  const present = new Set([...recall.entries, ...lifecycle.entries].map((entry) => entry.id))
+  const ids = new Set([...added.map((message) => message.id), ...[...recallBefore.entries, ...lifecycleBefore.entries].flatMap((entry) => (present.has(entry.id) ? [] : [entry.id]))])
+  const keys = new Set(added.flatMap((message) => (message.kind === "recall" ? [message.entry.key] : [])))
+  const messages: RemoteMessageView[] = []
+  let next = 0
+  for (const existing of view.messages) {
+    if (ids.has(existing.id) || (existing.kind === "recall" && keys.has(existing.entry.key))) continue
+    while (next < added.length && "created" in existing && existing.created !== undefined && existing.created > added[next]!.created) messages.push(added[next++]!)
+    messages.push(existing)
+  }
+  for (const message of added.slice(next)) messages.push(message)
+  return {
+    ...view,
+    ...(recall === recallBefore ? {} : { recall }),
+    ...(lifecycle === lifecycleBefore ? {} : { lifecycle }),
+    messages: added.length === 0 && messages.length === view.messages.length ? view.messages : messages,
+  }
+}
+
 export function applyRecallEvent(view: SessionView, payload: unknown): SessionView {
-  const before = view.recall ?? emptyRecall
-  const recall = foldRecallEvent(before, payload)
-  if (recall === before) return view
-  const entry = recall.entries.find((item) => !before.entries.includes(item))
-  if (entry === undefined) return { ...view, recall }
-  const message: RemoteMessageView = { kind: "recall", id: entry.id, entry, created: entry.created }
-  const others = view.messages.filter((existing) => existing.id !== entry.id && !(existing.kind === "recall" && existing.entry.key === entry.key))
-  const later = others.findIndex((existing) => "created" in existing && existing.created !== undefined && existing.created > entry.created)
-  return { ...view, recall, messages: later < 0 ? [...others, message] : [...others.slice(0, later), message, ...others.slice(later)] }
+  return applyLogEvents(view, [payload])
 }
 
 export function applyLifecycleEvent(view: SessionView, payload: unknown): SessionView {
-  const before = view.lifecycle ?? emptyLifecycle
-  const lifecycle = foldLifecycleEvent(before, payload)
-  if (lifecycle === before) return view
-  const entry = lifecycle.entries.find((item) => !before.entries.includes(item))
-  if (entry === undefined) return { ...view, lifecycle }
-  const message: RemoteMessageView = { kind: "lifecycle", id: entry.id, entry, created: entry.created }
-  const others = view.messages.filter((existing) => existing.id !== entry.id)
-  const later = others.findIndex((existing) => "created" in existing && existing.created !== undefined && existing.created > entry.created)
-  return { ...view, lifecycle, messages: later < 0 ? [...others, message] : [...others.slice(0, later), message, ...others.slice(later)] }
+  return applyLogEvents(view, [payload])
 }
 
 function replaceMessage(view: SessionView, message: RemoteMessageView): SessionView {
@@ -2335,15 +2360,18 @@ export function readProjectedMessage(value: unknown): RemoteMessageView | undefi
     const assistantModel = readModelRef(value.model)
     const retry = readAssistantRetry(value.retry)
     const rating = readRating(value.rating)
+    const snapshotUnavailable = isRecord(value.snapshot) ? stringField(value.snapshot.unavailable) : undefined
     return {
       kind: "assistant",
       id,
       ...(stringField(value.agent) === undefined ? {} : { agent: stringField(value.agent) }),
       ...(assistantModel === undefined ? {} : { model: assistantModel }),
       parts: readSnapshotParts(value.content),
+      ...(stringField(value.finish) === undefined ? {} : { finish: stringField(value.finish) }),
       created,
       ...(completed === undefined ? {} : { completed }),
       ...(error === undefined ? {} : { error: error.message }),
+      ...(snapshotUnavailable === undefined ? {} : { snapshotUnavailable }),
       ...(retry === undefined ? {} : { retry }),
       ...(rating === undefined ? {} : { rating }),
     }
@@ -2520,7 +2548,7 @@ export function readSnapshot(payload: unknown, verifiedRows?: WeakMap<object, Re
       return item.status === "completed" && created !== undefined ? [compactionPoint(created, item)] : []
     }
     const completed = numberField(item.time.completed)
-    return item.type === "assistant" && completed !== undefined ? [contextPoint(completed, readModelRef(item.model), readAssistantContext(item))] : []
+    return item.type === "assistant" && completed !== undefined ? [contextPoint(completed, readModelRef(item.model), readAssistantContext(item), item.diagnostics)] : []
   }))
   const generationSpeed = readGenerationSpeed(payload.generationSpeed)
   const rawPrediction = isRecord(payload.prediction) ? payload.prediction : undefined

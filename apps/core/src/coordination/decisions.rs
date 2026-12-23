@@ -1133,20 +1133,27 @@ impl Inner {
             handoff,
             current: services.is_current.clone(),
         };
-        let native = match input.kind {
-            c::RequestKind::Permission => match permission::Id::decode(&id) {
-                Ok(id) => services.permissions.escalate(&id, request)?,
-                Err(_) => Escalated::stale(),
-            },
-            c::RequestKind::Review => match guardrail::RequestId::decode(&id) {
-                Ok(id) => services.guardrails.escalate(&id, request)?,
-                Err(_) => Escalated::stale(),
-            },
-            c::RequestKind::Question => match form::Id::decode(&id) {
-                Ok(id) => services.forms.escalate(&id, request)?,
-                Err(_) => Escalated::stale(),
-            },
-        };
+        let owners = services.clone();
+        let kind = input.kind;
+        let request_id = id.clone();
+        let native = crate::exec::spawn_blocking(move || {
+            Ok::<_, Error>(match kind {
+                c::RequestKind::Permission => match permission::Id::decode(&request_id) {
+                    Ok(id) => owners.permissions.escalate(&id, request)?,
+                    Err(_) => Escalated::stale(),
+                },
+                c::RequestKind::Review => match guardrail::RequestId::decode(&request_id) {
+                    Ok(id) => owners.guardrails.escalate(&id, request)?,
+                    Err(_) => Escalated::stale(),
+                },
+                c::RequestKind::Question => match form::Id::decode(&request_id) {
+                    Ok(id) => owners.forms.escalate(&id, request)?,
+                    Err(_) => Escalated::stale(),
+                },
+            })
+        })
+        .await
+        .map_err(|_| Error::Store(ycoding_store::Error::Closed))??;
         if native.stale {
             return Ok(base(EscalateOutcome::Stale, None));
         }

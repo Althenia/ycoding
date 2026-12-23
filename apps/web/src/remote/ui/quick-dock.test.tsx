@@ -5,7 +5,9 @@ import { createRemoteHttp } from "../http"
 import { createRemoteStore, type RemoteStoreState } from "../store"
 import { createAtelierView } from "./atelier-view"
 import { createReadingRoom } from "./reading-room"
-import { QuickActivity, QuickDock, QuickSettings, QuickSessions, macAccessStatusLabel } from "./quick-dock"
+import { QuickActivity, QuickDock, QuickSettings, QuickSessions, macAccessStatusLabel, quickRemovals } from "./quick-dock"
+import { createRemoteTransport } from "../transport"
+import { startRelayDouble, waitFor, type RelayHandlerOutcome } from "../../../test/relay-double"
 
 function renderQuickSessions(patch: Partial<RemoteStoreState> = {}): string {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
@@ -117,7 +119,6 @@ test("QuickSettings preserves existing controls and exposes scope, preferences, 
   const html = renderToString(() => (
     <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>
     <QuickSettings
-      scopeLabel="Release planning"
       goalLabel="Off"
       agentLabel="Default agent"
       reasoningLabel="High"
@@ -132,7 +133,7 @@ test("QuickSettings preserves existing controls and exposes scope, preferences, 
   if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
   else Reflect.deleteProperty(globalThis, "window")
   expect(html).toContain("All settings")
-  expect(html).toContain("Release planning")
+  expect(html).not.toContain("apply to")
   expect(html.match(/role="switch"/g)).toHaveLength(2)
   expect(html).toContain('aria-label="Autonomy"')
   expect(html).toContain('aria-label="Sandbox"')
@@ -326,4 +327,99 @@ test("QuickDock renders Flip control beside Close with accessible side feedback 
   expect(withoutFlip).not.toContain("Move panel to")
   expect(withoutFlip).not.toContain("Panel side set to")
   expect(withoutFlip).toContain('aria-label="Close Sessions"')
+})
+
+async function removalWorld() {
+  const archive = Promise.withResolvers<RelayHandlerOutcome>()
+  const unarchive: RelayHandlerOutcome[] = []
+  const relay = await startRelayDouble({ handler: (request) => {
+    if (request.operation === "session.archive") return archive.promise
+    if (request.operation === "session.unarchive") return unarchive.shift() ?? { ok: true, value: null }
+    return "default"
+  } })
+  const store = createRemoteStore({ http: createRemoteHttp({ baseURL: relay.httpURL }),
+    createTransport: (deviceID, handlers, fence) => createRemoteTransport({ ...fence, url: relay.wsURL(deviceID), handlers }), batchMs: 0 })
+  await store.load()
+  await waitFor(() => store.state().sessions.some((session) => session.id === "ses_a"))
+  const removals = quickRemovals(store)
+  const count = (operation: string) => relay.requests.filter((request) => request.operation === operation).length
+  const removing = removals.remove("ses_a")
+  await waitFor(() => count("session.archive") === 1)
+  return {
+    store, removals, removing, unarchive, count,
+    confirm: () => archive.resolve({ ok: true, value: null }),
+    refuse: () => archive.resolve({ ok: false, code: "invalid_message", message: "Removal refused" }),
+    close: async () => {
+      archive.resolve("default")
+      store.dispose()
+      await relay.stop()
+    },
+  }
+}
+
+test("Undo pressed twice before the removal is confirmed restores the Session once, after confirmation", async () => {
+  const world = await removalWorld()
+  try {
+    expect(world.removals.removal()).toMatchObject({ id: "ses_a", phase: "removing" })
+    await world.removals.undo()
+    await world.removals.undo()
+    expect(world.count("session.unarchive")).toBe(0)
+    world.confirm()
+    await world.removing
+    expect(world.count("session.unarchive")).toBe(1)
+    expect(world.removals.removal()).toBeUndefined()
+    expect(world.removals.error()).toBe("")
+  } finally { await world.close() }
+})
+
+test("a refused removal returns the row with its error and withdraws Undo, even when Undo was pressed", async () => {
+  const world = await removalWorld()
+  try {
+    await world.removals.undo()
+    world.refuse()
+    await world.removing
+    expect(world.removals.removal()).toBeUndefined()
+    expect(world.removals.error()).not.toBe("")
+    expect(world.count("session.unarchive")).toBe(0)
+  } finally { await world.close() }
+})
+
+test("a refused undo keeps Undo with its error, and a second attempt restores the Session", async () => {
+  const world = await removalWorld()
+  try {
+    world.confirm()
+    await world.removing
+    world.unarchive.push({ ok: false, code: "invalid_message", message: "Restore refused" })
+    await world.removals.undo()
+    expect(world.removals.removal()).toMatchObject({ id: "ses_a", phase: "removed" })
+    expect(world.removals.error()).not.toBe("")
+    await world.removals.undo()
+    expect(world.removals.removal()).toBeUndefined()
+    expect(world.count("session.unarchive")).toBe(2)
+  } finally { await world.close() }
+})
+
+test("reconnecting to the same device keeps Undo; switching device drops it", async () => {
+  const world = await removalWorld()
+  try {
+    world.confirm()
+    await world.removing
+    const generation = world.store.state().generation
+    world.store.connect("dev_1")
+    expect(world.store.state().generation).toBeGreaterThan(generation)
+    expect(world.removals.removal()).toMatchObject({ id: "ses_a", phase: "removed" })
+    world.store.connect("dev_2")
+    expect(world.removals.removal()).toBeUndefined()
+  } finally { await world.close() }
+})
+
+test("signing out before the removal is confirmed drops the queued Undo", async () => {
+  const world = await removalWorld()
+  try {
+    await world.removals.undo()
+    await world.store.logout()
+    expect(world.removals.removal()).toBeUndefined()
+    await world.removing
+    expect(world.count("session.unarchive")).toBe(0)
+  } finally { await world.close() }
 })

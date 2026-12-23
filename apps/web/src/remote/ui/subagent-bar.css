@@ -55,3 +55,4 @@
 .team-answer textarea { min-inline-size: 0; max-inline-size: 100%; padding: var(--yc-space-2); border: var(--yc-border-width) solid var(--yc-line-field); border-radius: var(--yc-radius-card); background: var(--yc-plane-recess); color: var(--yc-ink); }
 .team-answer button { justify-self: start; }
 .team-answer [role="alert"] { margin: 0; color: var(--yc-danger-ink); }
+.overlay--subagent-details .overlay__body { padding: 0; }

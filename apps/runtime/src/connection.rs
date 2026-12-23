@@ -318,7 +318,7 @@ pub(crate) async fn run(
     let Ok(mut connection) = Connection::new(config, shared.dispatcher.descriptors(), 0) else {
         return;
     };
-    connection.set_pong_timeout_ms(2_000);
+    connection.set_pong_timeout_ms(ycoding_protocol::connection::PONG_TIMEOUT_MS);
     let (completions, mut results) = completion_channels(limits::PENDING_REQUESTS as usize * 2);
     let (track_stop, _) = watch::channel(false);
     let wake = Arc::new(WaitQueue::new());
@@ -353,122 +353,137 @@ pub(crate) async fn run(
         dynamic_tracks,
         bound_tracks: HashMap::new(),
     };
-    loop {
-        let capacity = carrier.send_capacity().min(32);
-        let (frames, has_more) = driver.pump_up_to(capacity, 32);
-        for frame in frames {
-            let stopped = if stop.pending() {
-                v5::Frame::decode(frame.as_slice())
-                    .ok()
-                    .and_then(|frame| match frame.body {
-                        Some(v5::frame::Body::Result(result)) if result.operation_id == 3017 => {
-                            Some(result.request_id)
-                        }
-                        _ => None,
-                    })
-            } else {
-                None
-            };
-            if !carrier.send(frame) {
-                driver.transport(Outcome::Failed);
-                return;
-            }
-            if let Some(request) = stopped {
-                stop.sent(&request);
-            }
-        }
-        if let Some(close) = driver.close.take() {
-            if close.code != 1012 {
-                driver.transport(Outcome::Failed);
-            }
-            tracing::info!(
-                connection = %driver.epoch,
-                initiator = "local",
-                code = close.code,
-                reason = %close.reason(),
-                cause = driver.connection.close_cause().unwrap_or("none"),
-                uptime_ms = driver.started.elapsed().as_millis() as u64,
-                streams = driver.subs.len() + driver.streams.len(),
-                "closing v5 connection"
-            );
-            carrier.close(close.code, close.reason().as_ref()).await;
-            break;
-        }
-        let deadline = driver
+    enum Event {
+        Incoming(Incoming),
+        Completed(Result<(String, Option<Settled>), async_channel::RecvError>),
+        Track(Result<TrackRequest, async_channel::RecvError>),
+        StreamRead,
+        Wake,
+        Timer,
+        Shutdown,
+    }
+    'drive: loop {
+        let queued = driver
             .connection
-            .next_deadline()
-            .and_then(|ms| driver.started.checked_add(Duration::from_millis(ms)));
-        enum Event {
-            Incoming(Incoming),
-            Completed(Result<(String, Option<Settled>), async_channel::RecvError>),
-            Track(Result<TrackRequest, async_channel::RecvError>),
-            StreamRead,
-            Wake,
-            Timer,
-            Shutdown,
-        }
-        let wait_event = async {
-            let mut resumed = std::pin::pin!(carrier.send_resumed().fuse());
-            let mut incoming = std::pin::pin!(carrier.recv().fuse());
-            let pending = driver.pending_completions.len();
-            let pending_writes = driver
-                .pending_completions
-                .iter()
-                .filter(|(_, _, mutation)| *mutation)
-                .count();
-            let mut completed = std::pin::pin!(
-                results
-                    .recv_available(
-                        pending - pending_writes < limits::PENDING_REQUESTS as usize,
-                        pending_writes < limits::PENDING_REQUESTS as usize,
-                    )
+            .pong_overdue(driver.now())
+            .then(|| carrier.try_recv())
+            .flatten();
+        let event = 'event: {
+            if let Some(incoming) = queued {
+                break 'event Event::Incoming(incoming);
+            }
+            let capacity = carrier.send_capacity().min(32);
+            let (frames, has_more) = driver.pump_up_to(capacity, 32);
+            for frame in frames {
+                let stopped = if stop.pending() {
+                    v5::Frame::decode(frame.as_slice())
+                        .ok()
+                        .and_then(|frame| match frame.body {
+                            Some(v5::frame::Body::Result(result))
+                                if result.operation_id == 3017 =>
+                            {
+                                Some(result.request_id)
+                            }
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
+                if !carrier.send(frame) {
+                    driver.transport(Outcome::Failed);
+                    return;
+                }
+                if let Some(request) = stopped {
+                    stop.sent(&request);
+                }
+            }
+            if let Some(close) = driver.close.take() {
+                if close.code != 1012 {
+                    driver.transport(Outcome::Failed);
+                }
+                tracing::info!(
+                    connection = %driver.epoch,
+                    initiator = "local",
+                    code = close.code,
+                    reason = %close.reason(),
+                    cause = driver.connection.close_cause().unwrap_or("none"),
+                    uptime_ms = driver.started.elapsed().as_millis() as u64,
+                    streams = driver.subs.len() + driver.streams.len(),
+                    silent_ms = ?driver.connection.silent_ms(driver.now()),
+                    waiting_frames = std::iter::from_fn(|| carrier.try_recv()).count(),
+                    queued_bytes = driver.connection.ping_timeout_backlog().map(|at| at.queued_bytes), unacknowledged_bytes = driver.connection.ping_timeout_backlog().map(|at| at.unacknowledged_bytes),
+                    "closing v5 connection"
+                );
+                carrier.close(close.code, close.reason().as_ref()).await;
+                break 'drive;
+            }
+            let deadline = driver
+                .connection
+                .next_deadline()
+                .and_then(|ms| driver.started.checked_add(Duration::from_millis(ms)));
+            let wait_event = async {
+                let mut resumed = std::pin::pin!(carrier.send_resumed().fuse());
+                let mut incoming = std::pin::pin!(carrier.recv().fuse());
+                let pending = driver.pending_completions.len();
+                let pending_writes = driver
+                    .pending_completions
+                    .iter()
+                    .filter(|(_, _, mutation)| *mutation)
+                    .count();
+                let mut completed = std::pin::pin!(
+                    results
+                        .recv_available(
+                            pending - pending_writes < limits::PENDING_REQUESTS as usize,
+                            pending_writes < limits::PENDING_REQUESTS as usize,
+                        )
+                        .fuse()
+                );
+                let established = driver.connection.is_established();
+                let mut track = std::pin::pin!(
+                    async {
+                        match track_requests.as_ref().filter(|_| established) {
+                            Some(receiver) => receiver.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }
                     .fuse()
-            );
-            let established = driver.connection.is_established();
-            let mut track = std::pin::pin!(
-                async {
-                    match track_requests.as_ref().filter(|_| established) {
-                        Some(receiver) => receiver.recv().await,
-                        None => std::future::pending().await,
+                );
+                let mut woke = std::pin::pin!(wake.wait().fuse());
+                let mut timer = std::pin::pin!(
+                    async {
+                        match deadline {
+                            Some(due) => ycoding_core::exec::sleep_until(due).await,
+                            None => std::future::pending().await,
+                        }
                     }
+                    .fuse()
+                );
+                let mut halted = std::pin::pin!(shutdown.changed().fuse());
+                let mut page = std::pin::pin!(driver.stream_read_ready().fuse());
+                futures_util::select! {
+                    incoming = incoming => Event::Incoming(incoming),
+                    completed = completed => Event::Completed(completed),
+                    request = track => Event::Track(request),
+                    _ = page => Event::StreamRead,
+                    _ = woke => Event::Wake,
+                    _ = resumed => Event::Wake,
+                    _ = timer => Event::Timer,
+                    _ = halted => Event::Shutdown,
                 }
-                .fuse()
-            );
-            let mut woke = std::pin::pin!(wake.wait().fuse());
-            let mut timer = std::pin::pin!(
-                async {
-                    match deadline {
-                        Some(due) => ycoding_core::exec::sleep_until(due).await,
-                        None => std::future::pending().await,
-                    }
+            };
+            if has_more {
+                match futures_util::future::select(
+                    std::pin::pin!(wait_event),
+                    std::pin::pin!(ycoding_core::exec::yield_now()),
+                )
+                .await
+                {
+                    futures_util::future::Either::Left((event, _)) => event,
+                    futures_util::future::Either::Right(_) => continue 'drive,
                 }
-                .fuse()
-            );
-            let mut halted = std::pin::pin!(shutdown.changed().fuse());
-            let mut page = std::pin::pin!(driver.stream_read_ready().fuse());
-            futures_util::select! {
-                incoming = incoming => Event::Incoming(incoming),
-                completed = completed => Event::Completed(completed),
-                request = track => Event::Track(request),
-                _ = page => Event::StreamRead,
-                _ = woke => Event::Wake,
-                _ = resumed => Event::Wake,
-                _ = timer => Event::Timer,
-                _ = halted => Event::Shutdown,
+            } else {
+                wait_event.await
             }
-        };
-        let event = if has_more {
-            match futures_util::future::select(
-                std::pin::pin!(wait_event),
-                std::pin::pin!(ycoding_core::exec::yield_now()),
-            )
-            .await
-            {
-                futures_util::future::Either::Left((event, _)) => event,
-                futures_util::future::Either::Right(_) => continue,
-            }
-        } else {
-            wait_event.await
         };
         match event {
             Event::Incoming(incoming) => {

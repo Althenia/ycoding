@@ -325,6 +325,43 @@ fn points(messages: &[Value]) -> Vec<Point> {
     result
 }
 
+type Compacted = (usize, String, String);
+
+/// Each turn's window as bars, and the latest compaction with its turn and sizes.
+pub(crate) fn turn_bars(messages: &[Value], width: usize) -> Option<(String, Option<Compacted>)> {
+    let (mut values, mut compacted) = (Vec::new(), None);
+    for message in messages {
+        match message["type"].as_str() {
+            Some("compaction") if message["status"] == "completed" => {
+                compacted = Some((
+                    values.len() + 1,
+                    recorded(message["metrics"]["inputTokens"].as_u64()),
+                    recorded(message["metrics"]["retainedTokens"].as_u64()),
+                ));
+            }
+            Some("assistant") if used(message).0.is_some() || message["finish"].is_string() => {
+                values.push(used(message).0);
+            }
+            _ => {}
+        }
+    }
+    let peak = values.iter().copied().flatten().max();
+    if peak.is_none() && compacted.is_none() {
+        return None;
+    }
+    let peak = peak.unwrap_or(1).max(1);
+    let bars = values
+        .iter()
+        .skip(values.len().saturating_sub(width))
+        .map(|value| {
+            value.map_or('·', |value| {
+                BARS[(value * 7).div_ceil(peak).min(7) as usize]
+            })
+        })
+        .collect();
+    Some((bars, compacted))
+}
+
 fn used(message: &Value) -> (Option<u64>, &'static str) {
     if let Some(value) = message["diagnostics"]["contextUsed"].as_u64() {
         return (Some(value), "");
@@ -903,4 +940,27 @@ pub(crate) fn lines(
         ));
     }
     lines
+}
+
+#[cfg(test)]
+mod history_tests {
+    use serde_json::json;
+
+    #[test]
+    fn the_latest_compaction_is_reported_with_its_turn_and_both_sizes() {
+        let turn = |used: u64| json!({"type":"assistant","diagnostics":{"contextUsed":used}});
+        let messages = vec![
+            turn(100),
+            turn(200),
+            json!({"type":"compaction","status":"completed","metrics":{"inputTokens":200}}),
+            turn(50),
+        ];
+        let (bars, compacted) = super::turn_bars(&messages, 32).unwrap();
+        assert_eq!(bars.chars().count(), 3);
+        let (number, before, after) = compacted.unwrap();
+        assert_eq!(number, 3);
+        assert_ne!(before, "not reported");
+        assert_eq!(after, "not reported");
+        assert!(super::turn_bars(&[], 32).is_none());
+    }
 }

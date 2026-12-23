@@ -404,3 +404,59 @@ fn paired_report_refuses_dry_run_verification_and_keeps_actual_cost_separate() {
     assert!(!run(&mismatched).status.success());
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn status_and_restore_cover_every_repository_store() {
+    let root = std::env::temp_dir().join(format!("ycoding-harness-status-{}", now_ms()));
+    let data = root.join("data");
+    let harness = data.join("ycoding/repositories/repo_fixture/harness");
+    let lesson = harness.join("experience/repository/repo_fixture/experiences/one.md");
+    std::fs::create_dir_all(lesson.parent().unwrap()).unwrap();
+    std::fs::write(
+        &lesson,
+        "---\ntype: Experience\nx-ycoding-cue: \"cue\"\nx-ycoding-lesson: \"text\"\n---\n",
+    )
+    .unwrap();
+    let run = |action: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ycoding-runtime"))
+            .args(["harness", action])
+            .env_clear()
+            .env("HOME", &root)
+            .env("TMPDIR", &root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_DATA_HOME", &data)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let waiting = run("status");
+    assert!(
+        waiting.contains("repo_fixture") && waiting.contains("waiting: 1 earlier lesson files"),
+        "{waiting}"
+    );
+    ycoding_core::harness::Ledger::new(&harness)
+        .import()
+        .unwrap();
+    assert!(!lesson.exists());
+    let imported = run("status");
+    for line in [
+        "lessons: 0 active, 1 candidate, 0 retired",
+        "delivered: 0 matches",
+        "withheld: 0 matches",
+        "no claim before 30 matches in each group",
+        "cost: 0 reflection requests",
+        "last save: never",
+        "last error: none",
+    ] {
+        assert!(imported.contains(line), "{line}: {imported}");
+    }
+    assert!(run("restore").contains("1 earlier lesson files restored"));
+    assert!(lesson.is_file());
+    std::fs::remove_dir_all(root).unwrap();
+}

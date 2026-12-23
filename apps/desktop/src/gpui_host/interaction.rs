@@ -493,11 +493,7 @@ fn panel(
             palette,
         ));
     }
-    if let Read::Ready(
-        Status::Active { generation, .. }
-        | Status::Paused { generation, .. }
-        | Status::Pending { generation, .. },
-    ) = &view.status
+    if let Some(generation) = view.stoppable()
         && view.busy != Some(Mutation::Stop)
         && takeover.is_none()
     {
@@ -810,6 +806,7 @@ mod tests {
             live: None,
             report: None,
             pill_action: None,
+            last_engaged: None,
         };
         let (control, cx) = cx.add_window_view(move |window, cx| {
             let focus = cx.focus_handle();
@@ -976,6 +973,7 @@ mod tests {
             live: None,
             report: Some(report),
             pill_action: None,
+            last_engaged: None,
         };
         assert!(allowed_settings_url(
             &view,

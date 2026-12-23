@@ -17,6 +17,8 @@ fn observation(
     Observation {
         finish,
         assistant_text: text,
+        turn_open: false,
+        quiet: false,
         continuation: tools,
         recovery_attempts,
     }
@@ -24,19 +26,14 @@ fn observation(
 
 #[test]
 fn tool_results_continue_the_loop_even_when_the_step_was_silent() {
-    for recovery_blocked in [false, true] {
-        for text in [false, true] {
-            assert_eq!(
-                evaluate(
-                    &observation(Some(FinishReason::ToolCalls), text, true, 0),
-                    recovery_blocked
-                ),
-                verdict(Decision::Continue, Basis::ToolResults)
-            );
-        }
+    for text in [false, true] {
+        assert_eq!(
+            evaluate(&observation(Some(FinishReason::ToolCalls), text, true, 0)),
+            verdict(Decision::Continue, Basis::ToolResults)
+        );
     }
     assert_eq!(
-        evaluate(&observation(None, false, true, 1), false),
+        evaluate(&observation(None, false, true, 1)),
         verdict(Decision::Continue, Basis::ToolResults)
     );
 }
@@ -45,63 +42,58 @@ fn tool_results_continue_the_loop_even_when_the_step_was_silent() {
 fn a_silent_settled_step_recovers_three_times_then_completes() {
     for attempts in 0..MAX_RECOVERY_ATTEMPTS {
         assert_eq!(
-            evaluate(
-                &observation(Some(FinishReason::Stop), false, false, attempts),
-                false
-            ),
+            evaluate(&observation(
+                Some(FinishReason::Stop),
+                false,
+                false,
+                attempts
+            )),
             verdict(Decision::Recover, Basis::Silent)
         );
     }
     assert_eq!(
-        evaluate(
-            &observation(
-                Some(FinishReason::Stop),
-                false,
-                false,
-                MAX_RECOVERY_ATTEMPTS
-            ),
-            false
-        ),
+        evaluate(&observation(
+            Some(FinishReason::Stop),
+            false,
+            false,
+            MAX_RECOVERY_ATTEMPTS
+        )),
         verdict(Decision::Complete, Basis::Silent)
     );
     assert_eq!(
-        evaluate(
-            &observation(Some(FinishReason::Stop), false, false, 0),
-            true
-        ),
-        verdict(Decision::Complete, Basis::Silent)
+        evaluate(&Observation {
+            turn_open: true,
+            ..observation(Some(FinishReason::Stop), true, false, 0)
+        }),
+        verdict(Decision::Recover, Basis::Unsettled)
     );
 }
 
 #[test]
 fn truncation_recovers_three_times_even_after_visible_text() {
     assert_eq!(
-        evaluate(
-            &observation(Some(FinishReason::Stop), true, false, 0),
-            false
-        ),
+        evaluate(&observation(Some(FinishReason::Stop), true, false, 0)),
         verdict(Decision::Complete, Basis::Answered)
     );
     for text in [false, true] {
         for attempts in 0..MAX_RECOVERY_ATTEMPTS {
             assert_eq!(
-                evaluate(
-                    &observation(Some(FinishReason::Length), text, false, attempts),
-                    false
-                ),
+                evaluate(&observation(
+                    Some(FinishReason::Length),
+                    text,
+                    false,
+                    attempts
+                )),
                 verdict(Decision::Recover, Basis::Truncated)
             );
         }
         assert_eq!(
-            evaluate(
-                &observation(
-                    Some(FinishReason::Length),
-                    text,
-                    false,
-                    MAX_RECOVERY_ATTEMPTS
-                ),
-                false
-            ),
+            evaluate(&observation(
+                Some(FinishReason::Length),
+                text,
+                false,
+                MAX_RECOVERY_ATTEMPTS
+            )),
             verdict(Decision::Complete, Basis::Truncated)
         );
     }
@@ -116,19 +108,12 @@ fn an_unsettled_step_recovers_three_times_then_completes() {
     ] {
         for attempts in 0..MAX_RECOVERY_ATTEMPTS {
             assert_eq!(
-                evaluate(&observation(finish, true, false, attempts), false),
+                evaluate(&observation(finish, true, false, attempts)),
                 verdict(Decision::Recover, Basis::Unsettled)
             );
         }
         assert_eq!(
-            evaluate(
-                &observation(finish, true, false, MAX_RECOVERY_ATTEMPTS),
-                false
-            ),
-            verdict(Decision::Complete, Basis::Unsettled)
-        );
-        assert_eq!(
-            evaluate(&observation(finish, true, false, 0), true),
+            evaluate(&observation(finish, true, false, MAX_RECOVERY_ATTEMPTS)),
             verdict(Decision::Complete, Basis::Unsettled)
         );
     }

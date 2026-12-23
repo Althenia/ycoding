@@ -682,3 +682,10 @@
 .preferences__link small { display: block; margin-block-start: 4px; color: var(--pref-soft); font: 430 14px/1.45 var(--yc-font-sans); letter-spacing: 0; }
 .preferences button.preferences__link { border-radius: 0; margin-block-end: 0; }
 .preferences .settings > .settings__section + .settings__section { margin-block-start: 30px; }
+
+.preferences #latency-settings .defs__row { flex-direction: column; align-items: stretch; gap: 6px; }
+@media (max-width: 767px) {
+  .preferences .settings .office-settings .list__row:has(.filters) > .list__label,
+  .preferences .settings .office-settings .list__row:has(.custom-select) > .list__label { flex: 1 0 100%; }
+  .preferences__row:has(> .preferences__value) > .preferences__copy { min-inline-size: 220px; }
+}

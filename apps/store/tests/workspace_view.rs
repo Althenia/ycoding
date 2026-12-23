@@ -599,13 +599,13 @@ fn retirement_uses_both_durable_cursors_and_respects_snapshots_and_backup() {
     assert_eq!(high, 173);
     while usage_cells::consume(&store).unwrap().position.behind() > 0 {}
     assert_eq!(
-        facts::retire_batch(&store, 1, |_| panic!("missing cursor")).unwrap(),
+        facts::retire_batch(&store, 1, None, |_| panic!("missing cursor")).unwrap(),
         facts::Retirement::Idle
     );
     assert!(!backup::path(&root.file()).exists());
     assert_eq!(workspace_view::consume(&store).unwrap().position.cursor, 64);
     assert!(matches!(
-        facts::retire_batch(&store, 2, |_| Ok(0)).unwrap(),
+        facts::retire_batch(&store, 2, None, |_| Ok(0)).unwrap(),
         facts::Retirement::Blocked { .. }
     ));
     assert_eq!(
@@ -614,7 +614,7 @@ fn retirement_uses_both_durable_cursors_and_respects_snapshots_and_backup() {
     );
     let client = store.client();
     assert_eq!(
-        facts::retire_batch(&store, 3, |_| {
+        facts::retire_batch(&store, 3, None, |_| {
             client
                 .submit(|tx| facts::rewind(tx, workspace_view::CONSUMER))?
                 .wait()?;
@@ -634,7 +634,7 @@ fn retirement_uses_both_durable_cursors_and_respects_snapshots_and_backup() {
         .wait()
         .unwrap();
     assert_eq!(
-        facts::retire_batch(&store, 3, |_| panic!("seeding")).unwrap(),
+        facts::retire_batch(&store, 3, None, |_| panic!("seeding")).unwrap(),
         facts::Retirement::Idle
     );
     assert_eq!(
@@ -647,7 +647,7 @@ fn retirement_uses_both_durable_cursors_and_respects_snapshots_and_backup() {
         .wait()
         .unwrap();
     assert_eq!(
-        facts::retire_batch(&store, 3, |_| panic!("sealed")).unwrap(),
+        facts::retire_batch(&store, 3, None, |_| panic!("sealed")).unwrap(),
         facts::Retirement::Retired(64)
     );
     assert_eq!(
@@ -673,11 +673,11 @@ fn retirement_uses_both_durable_cursors_and_respects_snapshots_and_backup() {
     catch_up(&store);
     assert_matches_sources(&store);
     assert_eq!(
-        facts::retire_batch(&store, 4, |_| panic!("sealed")).unwrap(),
+        facts::retire_batch(&store, 4, None, |_| panic!("sealed")).unwrap(),
         facts::Retirement::Retired(100)
     );
     assert_eq!(
-        facts::retire_batch(&store, 5, |_| panic!("sealed")).unwrap(),
+        facts::retire_batch(&store, 5, None, |_| panic!("sealed")).unwrap(),
         facts::Retirement::Retired(9)
     );
     assert!(
@@ -713,12 +713,12 @@ fn retirement_uses_both_durable_cursors_and_respects_snapshots_and_backup() {
     assert_eq!(usage_cells::position(&snap).unwrap().behind(), 1);
     drop(snap);
     assert_eq!(
-        facts::retire_batch(&store, 6, |_| panic!("lagging Usage")).unwrap(),
+        facts::retire_batch(&store, 6, None, |_| panic!("lagging Usage")).unwrap(),
         facts::Retirement::Idle
     );
     while usage_cells::consume(&store).unwrap().position.behind() != 0 {}
     assert_eq!(
-        facts::retire_batch(&store, 7, |_| panic!("sealed")).unwrap(),
+        facts::retire_batch(&store, 7, None, |_| panic!("sealed")).unwrap(),
         facts::Retirement::Retired(1)
     );
     store.shutdown().unwrap();

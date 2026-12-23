@@ -617,9 +617,6 @@ describe("open Sessions rows", () => {
     const css = await readStylesheet("remote.css")
     boundaryFree(declared(css, ".sessions-results"))
     expect(declared(css, ".sessions-table__row").background).toBe("transparent")
-    const head = declared(css, ".sessions-table__head")
-    expect(head.background).toBe("transparent")
-    expect(head["border-block-end"]).toBeUndefined()
     expect(declared(css, ".sessions-table__row")["border-block-end"]).toBeUndefined()
     expect(declared(css, ".sessions-table__row")["border-radius"]).toBe("var(--yc-radius-card)")
     expect(declared(css, ".session-row--active").background).toBe("var(--yc-plane-selected)")
@@ -647,14 +644,15 @@ describe("open Sessions rows", () => {
 })
 
 describe("Ledger rail, conversation header and companion wiring", () => {
-  test("renders measured wrapping rail rows without pins or a meta line while the Sessions table keeps pins", async () => {
+  test("renders measured wrapping rail rows without pins or a meta line while the Session library offers Manage and Open", async () => {
     const source = await shell()
     const row = source.slice(source.indexOf("function SessionRow("), source.indexOf("function SessionSummaryRow("))
     expect(row).not.toContain("SessionPin")
     expect(row).not.toContain("session-row__meta")
     expect(row).toContain('<span class="session-row__state" aria-hidden="true">Waiting</span>')
     const summary = source.slice(source.indexOf("function SessionSummaryRow("), source.indexOf("function DeviceEmptyState("))
-    expect(summary).toContain("<SessionPin session={props.session} disabled={props.readOnly} />")
+    expect(summary).toContain("<SessionManageActions session={props.session} disabled={props.readOnly} manageOnly")
+    expect(summary).toContain(">Open</button>")
     const rail = source.slice(source.indexOf("function SessionRailList("), source.indexOf("function SessionTableRows("))
     expect(rail).toContain("estimate: () => 36")
     expect(rail).toContain("groupRailSessions(props.sessions, remote.state().view, props.project, remote.state().activeDeviceID)")

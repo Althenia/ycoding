@@ -541,7 +541,14 @@ impl Service {
             git_directory: git_directory.into(),
             common_directory: git_directory.into(),
         };
-        self.repository("create", &repository, &["init"], None, None)?;
+        let format = seed
+            .map(|seed| self.object_format(seed))
+            .transpose()?
+            .map(|format| format!("--object-format={format}"));
+        let init = std::iter::once("init")
+            .chain(format.as_deref())
+            .collect::<Vec<_>>();
+        self.repository("create", &repository, &init, None, None)?;
         for (key, value) in [
             ("core.autocrlf", "false"),
             ("core.longpaths", "true"),
@@ -718,6 +725,20 @@ impl Service {
         Ok(split_nul(&output.text()))
     }
 
+    pub fn object_format(&self, repository: &Repository) -> Result<String, Error> {
+        Ok(self
+            .repository(
+                "object_format",
+                repository,
+                &["rev-parse", "--show-object-format"],
+                None,
+                None,
+            )?
+            .text()
+            .trim()
+            .into())
+    }
+
     pub fn write_tree(&self, repository: &Repository) -> Result<String, Error> {
         Ok(self
             .repository("write_tree", repository, &["write-tree"], None, None)?
@@ -732,11 +753,23 @@ impl Service {
         ignores: Option<&Repository>,
         maximum: Option<u64>,
     ) -> Result<String, Error> {
+        self.capture_tree_reporting(repository, scopes, ignores, maximum)
+            .map(|(tree, _)| tree)
+    }
+
+    pub fn capture_tree_reporting(
+        &self,
+        repository: &Repository,
+        scopes: &[&str],
+        ignores: Option<&Repository>,
+        maximum: Option<u64>,
+    ) -> Result<(String, Vec<String>), Error> {
         self.locked(repository, || {
+            let mut skipped = Vec::new();
             for scope in scopes {
-                self.refresh_index(repository, scope, ignores, maximum)?;
+                skipped.extend(self.refresh_index(repository, scope, ignores, maximum)?);
             }
-            self.write_tree(repository)
+            Ok((self.write_tree(repository)?, skipped))
         })
     }
     pub fn tree_files(
@@ -852,7 +885,7 @@ impl Service {
             .collect()
     }
 
-    fn entry(
+    pub(crate) fn entry(
         &self,
         repository: &Repository,
         tree: &str,

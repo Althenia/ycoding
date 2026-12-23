@@ -574,3 +574,14 @@ fn each_antigravity_build_identity_applies_its_own_window_rule_to_the_same_trans
         }
     }
 }
+
+#[test]
+fn an_unknown_window_has_no_input_cap_and_no_pressure_level() {
+    let policy = policy("{}");
+    let unknown = live(0);
+    assert_eq!(hard_input_cap_tokens(&unknown), i64::MAX);
+    assert_eq!(level(&unknown, &policy, 1_000_000), Level::Normal);
+    let tiny = live(1_000);
+    assert_eq!(hard_input_cap_tokens(&tiny), -9_000);
+    assert_eq!(level(&tiny, &policy, 1), Level::Mandatory);
+}

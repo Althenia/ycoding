@@ -23,6 +23,18 @@ pub struct Target {
     pub external: Option<(String, String)>,
 }
 impl Paths {
+    pub async fn resolve_off_core(
+        self: &Arc<Self>,
+        input: &str,
+        directory: bool,
+    ) -> io::Result<Target> {
+        let paths = self.clone();
+        let input = input.to_owned();
+        crate::exec::spawn_blocking(move || paths.resolve(&input, directory))
+            .await
+            .map_err(|_| io::Error::other("Path resolution worker failed"))?
+    }
+
     pub fn resolve(&self, input: &str, directory: bool) -> io::Result<Target> {
         let absolute = filesystem::normalize(&self.directory.join(input));
         let internal = filesystem::contains(&self.directory, &absolute);

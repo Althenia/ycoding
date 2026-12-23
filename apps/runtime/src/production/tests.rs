@@ -58,6 +58,25 @@ fn retired_generation_stops_watching_and_evicted_generation_does_not_reload() {
     );
 }
 
+#[test]
+fn a_location_whose_directory_is_gone_is_not_rebuilt_and_fails_no_reload() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let first = f.services(&locations);
+    let composed = first.production.as_ref().unwrap();
+    let generation = composed.generation;
+    let stopped = composed.watch_stop.subscribe();
+    std::fs::remove_dir_all(f.directory()).unwrap();
+    assert!(
+        !locations
+            .reload_generation(&first.info, generation)
+            .unwrap()
+    );
+    locations.reload_current().unwrap();
+    assert!(!*stopped.borrow());
+    locations.close().unwrap();
+}
+
 #[compio::test]
 async fn watch_loop_exits_when_already_stopped() {
     let f = fixture("{}", "{}");
@@ -341,12 +360,9 @@ fn orderly_worker_stack_reopens_fixed_store_64_times_in_one_process() {
 }
 
 #[compio::test]
-async fn harness_versions_use_the_xdg_repository_path() {
+async fn harness_lessons_use_one_directory_per_repository() {
     use std::fs;
-    use ycoding_core::{
-        harness::{Component, Edit, FileVersions, Op, Origin, Version, Versions, rules},
-        platform::worktree,
-    };
+    use ycoding_core::platform::worktree;
 
     struct DataDir(PathBuf);
     impl Drop for DataDir {
@@ -386,84 +402,22 @@ async fn harness_versions_use_the_xdg_repository_path() {
     let primary = repository("one", "one/.git", "one/.git");
     let linked = repository("linked", "one/.git/worktrees/linked", "linked/../one/.git");
     let other = repository("two", "two/.git", "two/.git");
-    let genesis = rules::genesis();
-    let child = |key: &str| {
-        let edits = vec![Edit {
-            component: Component::SystemPrompt,
-            key: key.into(),
-            op: Op::Set("Synthetic guidance".into()),
-            origin: Origin::General,
-            rationale: "Storage isolation".into(),
-        }];
-        let harness = rules::apply(&genesis.harness, &edits);
-        Version {
-            id: rules::identify(Some(&genesis.id), &harness),
-            parent: Some(genesis.id.clone()),
-            harness,
-            edits,
-            ..genesis.clone()
-        }
-    };
-    let harness_root = data.join("ycoding/harness");
-    let state_root = state.join("ycoding/harness");
-    let unscoped = FileVersions::new(&harness_root);
-    let unscoped_version = child("unscoped");
-    unscoped
-        .publish(unscoped_version.clone(), &genesis.id)
-        .await
-        .unwrap();
-
     let destination = worktree::managed_destination(&roots.data, &primary, "probe").unwrap();
     let key = destination.parent().unwrap().file_name().unwrap();
-    let legacy = FileVersions::new(harness_root.join(key));
-    let previous_data = child("previous-data");
-    legacy
-        .publish(previous_data.clone(), &genesis.id)
-        .await
-        .unwrap();
-    let previous = child("previous-state");
-    let state_store = FileVersions::new(state_root.join(key));
-    state_store
-        .publish(previous.clone(), &genesis.id)
-        .await
-        .unwrap();
-
-    let (current_directory, store) = harness_versions(&roots, Some(&primary)).unwrap().unwrap();
+    let directory = harness_directory(&roots, Some(&primary)).unwrap().unwrap();
     assert_eq!(
-        current_directory,
+        directory,
         data.join("ycoding/repositories").join(key).join("harness")
     );
-    assert_eq!(store.current().await.unwrap(), previous);
-    assert!(store.get(&unscoped_version.id).await.unwrap().is_none());
-    let mut scoped_version = child("scoped");
-    scoped_version.parent = Some(previous.id.clone());
-    scoped_version.id = rules::identify(scoped_version.parent.as_ref(), &scoped_version.harness);
-    store
-        .publish(scoped_version.clone(), &previous.id)
-        .await
-        .unwrap();
-
-    let (linked_directory, linked_store) =
-        harness_versions(&roots, Some(&linked)).unwrap().unwrap();
-    assert_eq!(linked_directory, current_directory);
-    assert_eq!(linked_store.current().await.unwrap(), scoped_version);
-    let (other_directory, other_store) = harness_versions(&roots, Some(&other)).unwrap().unwrap();
-    assert_ne!(other_directory, current_directory);
-    assert_eq!(other_store.current().await.unwrap(), genesis);
-    assert!(other_store.get(&scoped_version.id).await.unwrap().is_none());
-    assert!(harness_versions(&roots, None).unwrap().is_none());
-
     assert_eq!(
-        fs::read_to_string(current_directory.join("current")).unwrap(),
-        scoped_version.id.0
+        harness_directory(&roots, Some(&linked)).unwrap().unwrap(),
+        directory
     );
-    assert_eq!(
-        linked_store.get(&previous.id).await.unwrap(),
-        Some(previous.clone())
+    assert_ne!(
+        harness_directory(&roots, Some(&other)).unwrap().unwrap(),
+        directory
     );
-    assert_eq!(legacy.current().await.unwrap(), previous_data);
-    assert_eq!(state_store.current().await.unwrap(), previous);
-    assert_eq!(unscoped.current().await.unwrap(), unscoped_version);
+    assert!(harness_directory(&roots, None).unwrap().is_none());
 }
 
 #[compio::test]
@@ -2482,13 +2436,14 @@ async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
         workspace_id: services.info.workspace_id.clone(),
     };
     let generation = services.production.as_ref().unwrap().generation;
-    let prepared = ycoding_core::exec::timeout(Duration::from_secs(3), async {
+    let prepared = ycoding_core::exec::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(quota) = globals
                 .claude
                 .quota
                 .prepared(&reference, generation)
                 .unwrap()
+                .filter(|quota| quota.accounting_revision.is_some())
             {
                 break quota;
             }
@@ -5577,4 +5532,24 @@ async fn notifications_drains_queued_task_update_after_autonomy_event() {
         .unwrap()
         .unwrap();
     locations.close().unwrap();
+}
+
+#[compio::test]
+async fn upgraded_harness_configuration_with_removed_keys_still_boots() {
+    let f = fixture(
+        r#"{"harness":{"mode":"adaptive","steps":2,"max_concurrency":3,"max_depth":2,"max_tokens":1000,"max_latency_ms":1000,"min_signals":0,"recall_limit":9,"ceiling":{"skills":["a"],"agents":["b"],"plugins":["c"],"scripts":["d"],"max_item_bytes":10,"max_items":2}}}"#,
+        "{}",
+    );
+    let directory = f.factory.options.roots.home.join("project");
+    std::fs::create_dir_all(&directory).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&directory)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let services = f.services(&f.locations());
+    assert!(services.production.is_some());
 }

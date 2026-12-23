@@ -214,3 +214,26 @@ test("large attachment batches scroll within the tray, leaving the draft and its
   expect(base(".composer__attachments")).toMatchObject({ "overflow-y": "auto", "overscroll-behavior": "contain", "max-block-size": "max(var(--yc-hit-min), 20dvh)" })
   expect(base(".mini-composer__suggestions")).toMatchObject({ position: "absolute", "z-index": "var(--yc-z-overlay)", "inset-inline": "calc(-1 * var(--yc-border-width))" })
 })
+
+const screenIndex = await Bun.file(new URL("./screen-index.css", import.meta.url)).text()
+const composerText = await Bun.file(new URL("./composer.css", import.meta.url)).text()
+
+test("an open phone keyboard drops the workspace navigation row so the draft card keeps its room", () => {
+  expect(screenIndex).toContain("@media (max-width: 767px) {\n  :is(:root, .app)[data-keyboard-open] #opsNav { display: none; }\n}")
+})
+
+test("the fine-pointer Session card leaves a full-size gutter for the hide control beside it", () => {
+  const track = "min(91%, 850px, 100% - 2 * var(--yc-hit-min))"
+  expect(composerText).toContain(`.composer-resident .composer :is(.composer__body, .composer__attachments) { inline-size:${track}; }`)
+  expect(composerText).toContain(`inset-inline-end:calc((100% - ${track}) / 2 - var(--yc-hit-min))`)
+})
+
+test("the model control in the action row stays a full-size target on touch and phone widths", () => {
+  expect(composerText).toContain("@media (pointer: coarse), (max-width: 767px) { .composer .composer__actions .model-control__trigger { min-inline-size:var(--yc-hit-min); min-block-size:var(--yc-hit-min); } }")
+})
+
+test("a narrow keyboard-open footer with a catalog error keeps Retry and drops the least important buttons first", () => {
+  const retry = ":is(:root, .app)[data-keyboard-open] .composer .composer-toolbar__items:has(> .composer__catalog-retry)"
+  expect(composerText).toContain(`@media (max-width: 479px) {\n  ${retry} { gap:var(--yc-space-2); }\n  ${retry} [data-key="commands"] { display:none; }\n}`)
+  expect(composerText).toContain(`@media (max-width: 359px) { ${retry} [data-key="team"] { display:none; } }`)
+})

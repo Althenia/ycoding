@@ -228,7 +228,7 @@ test("ArtifactDock renders dock body without outer header/nav/close and never fa
   expect(emptyHtml).toContain("No artifact links in this Session yet.")
   expect(emptyHtml).toContain("Local previews")
   expect(emptyHtml).toContain("Open file")
-  expect(emptyHtml).toContain("Files stay with this Session while this tab is open. Removing a file, closing the tab or reloading clears them.")
+  expect(emptyHtml).toContain("Files stay in this tab. Closing or reloading clears them.")
   expect(emptyHtml).toContain('type="file"')
 })
 
@@ -423,7 +423,7 @@ test("session-scoped local file retention survives panel remount, isolates devic
   expect(owner.get(keyA).every((item) => !("url" in item) && !("previewUrl" in item))).toBe(true)
 
   expect(model.localFilesForOwner({}, keyA)).toEqual([])
-  expect(model.localFileLifetimeNote(true)).toBe("Files stay with this Session while this tab is open. Removing a file, closing the tab or reloading clears them.")
+  expect(model.localFileLifetimeNote(true)).toBe("Files stay in this tab. Closing or reloading clears them.")
   expect(model.localFileLifetimeNote(false)).toBe("Files stay here while this panel is open. Closing this panel or reloading clears them.")
 })
 
@@ -434,8 +434,8 @@ test("ArtifactDock states accurate session-scoped or panel-scoped local file lif
     activeSessionID: "ses_1",
     view: sampleView,
   })
-  expect(withSession).toContain("Files stay with this Session while this tab is open. Removing a file, closing the tab or reloading clears them.")
-  expect(withSession).not.toContain("Files stay in this tab. Closing or reloading clears them.")
+  expect(withSession).toContain("Files stay in this tab. Closing or reloading clears them.")
+  expect(withSession.split("Files stay in this tab.")).toHaveLength(2)
 
   const withoutSession = renderDock({
     activeDeviceID: "dev_1",

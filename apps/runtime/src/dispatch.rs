@@ -144,6 +144,13 @@ where
     {
         governor_wake().wake();
     }
+    let job = exec::with_label(
+        ycoding_protocol::OPERATIONS
+            .iter()
+            .find(|descriptor| descriptor.diagnostic_name == operation)
+            .map_or("mutation", |descriptor| descriptor.diagnostic_name.as_str()),
+        job,
+    );
     match CorePool::global() {
         Some(pool) => {
             let core = match (priority, session) {
@@ -523,7 +530,7 @@ impl ExternalAdmission {
         self.admission.clone()
     }
 
-    pub(crate) fn validate(&self, environment: &Environment) -> Result<(), Failure> {
+    pub(crate) async fn validate(&self, environment: &Environment) -> Result<(), Failure> {
         self.admission
             .validate(
                 &environment
@@ -534,6 +541,7 @@ impl ExternalAdmission {
                     .sessions,
                 self.owner.as_ref(),
             )
+            .await
             .map_err(|_| Failure::Unauthorized("Native authority is unavailable".into()))
     }
 }
@@ -545,18 +553,6 @@ impl Invocation {
             .core
             .as_ref()
             .ok_or_else(|| Failure::Unavailable("Core is not ready".into()))
-    }
-
-    pub fn location(
-        &self,
-        requested: Option<&v5::LocationQueryLocation>,
-    ) -> Result<Arc<LocationServices>, Failure> {
-        if self.remote {
-            return self.remote_location(requested);
-        }
-        let core = self.core()?;
-        let (directory, workspace) = self.location_key(requested)?;
-        core.locations.location(&directory, workspace.as_ref())
     }
 
     pub async fn location_async(
@@ -571,24 +567,6 @@ impl Invocation {
         core.locations
             .location_async(&directory, workspace.as_ref())
             .await
-    }
-
-    pub fn location_key(
-        &self,
-        requested: Option<&v5::LocationQueryLocation>,
-    ) -> Result<(LosslessString, Option<LosslessString>), Failure> {
-        if self.remote {
-            let location = self.remote_location(requested)?;
-            return Ok((
-                location.info.directory.as_lossless().clone(),
-                location
-                    .info
-                    .workspace_id
-                    .as_ref()
-                    .map(|id| id.as_lossless().clone()),
-            ));
-        }
-        self.local_location_key(requested)
     }
 
     pub async fn location_key_async(
@@ -609,7 +587,7 @@ impl Invocation {
         self.local_location_key(requested)
     }
 
-    fn local_location_key(
+    pub(crate) fn local_location_key(
         &self,
         requested: Option<&v5::LocationQueryLocation>,
     ) -> Result<(LosslessString, Option<LosslessString>), Failure> {
@@ -796,43 +774,6 @@ impl Invocation {
                     Failure::Unavailable("Default machine placement unavailable".into())
                 })?;
                 core.locations.location_async(&directory.into(), None).await
-            }
-            _ => Err(Failure::Forbidden(
-                "Remote placement requires a backend scope".into(),
-            )),
-        }
-    }
-
-    fn remote_location(
-        &self,
-        requested: Option<&v5::LocationQueryLocation>,
-    ) -> Result<Arc<LocationServices>, Failure> {
-        if requested.is_some_and(|query| query.directory.is_some() || query.workspace.is_some()) {
-            return Err(Failure::Forbidden(
-                "Remote input cannot select a Location".into(),
-            ));
-        }
-        let core = self.core()?;
-        match &self.scope.target {
-            Some(v5::scope::Target::Session(id)) => {
-                let id = self.session(&convert::text(id))?;
-                Ok(crate::remote_derived::target::verify(core, &id)?.1)
-            }
-            Some(v5::scope::Target::Form(owner)) => {
-                let id = self.form_session(&convert::text(owner))?;
-                Ok(crate::remote_derived::target::verify(core, &id)?.1)
-            }
-            Some(v5::scope::Target::Workspace(id)) => {
-                crate::remote_derived::target::workspace(core, &id.as_str().into())
-            }
-            Some(v5::scope::Target::Machine(_)) => {
-                let directory = std::env::current_dir().map_err(|_| {
-                    Failure::Unavailable("Default machine placement unavailable".into())
-                })?;
-                let directory = directory.to_str().ok_or_else(|| {
-                    Failure::Unavailable("Default machine placement unavailable".into())
-                })?;
-                core.locations.location(&directory.into(), None)
             }
             _ => Err(Failure::Forbidden(
                 "Remote placement requires a backend scope".into(),
@@ -1541,7 +1482,7 @@ async fn run(
         }
     }
     if let Some(external) = &external {
-        external.validate(&environment)?;
+        external.validate(&environment).await?;
     }
     let handler = entry.handler.as_ref().ok_or_else(|| {
         Failure::Unavailable(format!(

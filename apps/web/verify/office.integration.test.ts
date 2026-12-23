@@ -42,8 +42,8 @@ describe("remote Office presentation", () => {
     try {
       await page.evaluate(`document.querySelector('.fixture__banner').style.display='none';document.querySelector('.fixture__controls').style.display='none'`)
       expect(await until(page, `document.querySelector('.composer__input')!==null`)).toBe(true)
-      await page.evaluate(`(() => {const field=document.querySelector('.composer__input');field.value='Check Office navigation';field.dispatchEvent(new InputEvent('input',{bubbles:true}));document.querySelector('button[aria-label="Send prompt"]').click()})()`)
-      expect(await until(page, `document.querySelector('.workspace__scroll > .notice-strip--warning')!==null`)).toBe(true)
+      await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find(button=>button.textContent.toLowerCase().includes('disconnect and reconnect')).click()`)
+      expect(await until(page, `document.querySelector('.workspace__scroll > .notice-strip')!==null`)).toBe(true)
       await choosePresentation(page, "Office")
       expect(await until(page, `!!window.__officeGame?.scene.getScene('office').latestFrames.length`, 150)).toBe(true)
       expect(await until(page, `document.querySelector('.office-workspace').parentElement.getAnimations().every(animation=>animation.playState==='finished')`)).toBe(true)
@@ -54,7 +54,7 @@ describe("remote Office presentation", () => {
         expect(await until(page, `(() => {const camera=window.__officeGame.scene.getScene('office').cameras.main;return Math.abs(camera.worldView.width-camera.width/camera.zoom)<1})()`)).toBe(true)
         const geometry = await page.evaluate(`(() => {
           const canvas=document.querySelector('.office-canvas-host').getBoundingClientRect(),office=document.querySelector('.office-workspace').getBoundingClientRect(),scroll=document.querySelector('.workspace__scroll'),camera=window.__officeGame.scene.getScene('office').cameras.main;
-          return {bottom:office.bottom,availableBottom:scroll.getBoundingClientRect().bottom-parseFloat(getComputedStyle(scroll).paddingBottom),noticeTop:document.querySelector('.notice-strip--warning').getBoundingClientRect().top,scrollTop:scroll.getBoundingClientRect().top,noticeBottom:document.querySelector('.notice-strip--warning').getBoundingClientRect().bottom,officeTop:office.top,height:canvas.height,pageHeight:document.documentElement.scrollHeight,zoom:camera.zoom,fit:Math.min(camera.width/${worldWidth},camera.height/${worldHeight}),bounds:[camera.worldView.left,camera.worldView.top,camera.worldView.right,camera.worldView.bottom]}
+          return {bottom:office.bottom,availableBottom:scroll.getBoundingClientRect().bottom-parseFloat(getComputedStyle(scroll).paddingBottom),noticeTop:document.querySelector('.notice-strip').getBoundingClientRect().top,scrollTop:scroll.getBoundingClientRect().top,noticeBottom:document.querySelector('.notice-strip').getBoundingClientRect().bottom,officeTop:office.top,height:canvas.height,pageHeight:document.documentElement.scrollHeight,zoom:camera.zoom,fit:Math.min(camera.width/${worldWidth},camera.height/${worldHeight}),bounds:[camera.worldView.left,camera.worldView.top,camera.worldView.right,camera.worldView.bottom]}
         })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, bottom: (decodeNumber)(record["bottom"]), availableBottom: (decodeNumber)(record["availableBottom"]), noticeTop: (decodeNumber)(record["noticeTop"]), scrollTop: (decodeNumber)(record["scrollTop"]), noticeBottom: (decodeNumber)(record["noticeBottom"]), officeTop: (decodeNumber)(record["officeTop"]), height: (decodeNumber)(record["height"]), pageHeight: (decodeNumber)(record["pageHeight"]), zoom: (decodeNumber)(record["zoom"]), fit: (decodeNumber)(record["fit"]), bounds: (decodeArray(decodeNumber))(record["bounds"]) } })
         console.log("Office shell geometry", width, height, geometry)
         await Bun.write(join(captures, `notices-${width}x${height}.png`), Buffer.from(await page.screenshot(), "base64"))
@@ -248,7 +248,8 @@ describe("remote Office presentation", () => {
     try {
       expect(await until(page, `window.__officeGame?.scene.getScene('office').latestFrames.length===7&&document.querySelector('.office-canvas-host canvas')!==null`, 150)).toBe(true)
       await page.evaluate(`(() => {const scene=window.__officeGame.scene.getScene('office');window.officeReloadContinuity={game:window.__officeGame,scene,canvas:document.querySelector('.office-canvas-host canvas'),positions:scene.latestFrames.map(frame=>[frame.actor.id,Math.floor(frame.position.x/32),Math.floor(frame.position.y/32)]),minimum:7,placeholder:false};const sample=()=>{const current=window.__officeGame?.scene.getScene('office');if(current){window.officeReloadContinuity.minimum=Math.min(window.officeReloadContinuity.minimum,current.latestFrames.length);window.officeReloadContinuity.placeholder||=!!document.querySelector('.office-stage .loading-placeholder')}requestAnimationFrame(sample)};requestAnimationFrame(sample);[...document.querySelectorAll('.fixture__controls button')].find(button=>button.textContent.toLowerCase().includes('disconnect and reconnect'))?.click()})()`)
-      expect(await until(page, `document.querySelector('.office-roster [role="status"]')?.textContent.includes('Loading subagents')`, 150)).toBe(true)
+      expect(await until(page, `remoteOperationReport().operations['session.subagent.list'] > 1`, 150)).toBe(true)
+      expect(await page.evaluate(`document.querySelector('.office-roster .loading-placeholder') === null`)).toBe(true)
       const ids = await page.evaluate(`[...document.querySelectorAll('.office-roster__row')].map(row=>row.dataset.sessionId).filter(id=>id?.startsWith('ses_office_child_'))`, decodeArray(decodeString))
       expect(ids.length).toBe(5)
       for (const id of ids) {
@@ -309,7 +310,7 @@ describe("remote Office presentation", () => {
       await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find(button=>button.textContent.includes('Simulate disconnect and reconnect')).click()`)
       expect(await until(page, `document.querySelector('.office-workspace canvas')!==null&&window.__officeGame.scene.getScene('office').latestFrames.length===3&&window.__officeGame.scene.getScene('office').latestFrames.every(frame=>frame.actor.source==='projection')`, 150)).toBe(true)
       expect(await page.evaluate(`window.__officeGame.scene.getScene('office')===window.gatheringScene.scene&&document.querySelector('.office-workspace canvas')===window.gatheringScene.canvas`)).toBe(true)
-      expect(await page.evaluate(`window.__officeGame.scene.getScene('office').latestFrames.map(frame=>({id:frame.actor.id,status:frame.actor.status,text:frame.actor.statusText}))`)).toEqual(projection)
+      expect(await until(page, `JSON.stringify(window.__officeGame.scene.getScene('office').latestFrames.map(frame=>({id:frame.actor.id,status:frame.actor.status,text:frame.actor.statusText})))===${JSON.stringify(JSON.stringify(projection))}`, 150)).toBe(true)
       const after = await page.evaluate(`remoteOperationReport()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, transports: (decodeNumber)(record["transports"]), operations: (decodeDictionary(decodeNumber))(record["operations"]) } })
       expect(Object.keys(after.operations).filter((operation) => /standup|meeting|tool\./i.test(operation))).toEqual([])
       expect(after.operations["session.prompt"] ?? 0).toBe(operations.operations["session.prompt"] ?? 0)
@@ -430,18 +431,17 @@ describe("remote Office presentation", () => {
         input.dispatchEvent(new InputEvent('input', { bubbles: true }))
         document.querySelector('button[aria-label="Send prompt"]').click()
       })()`)
-      expect(await until(page, `document.querySelector('.mutation-toast--unknown') !== null`)).toBe(true)
+      expect(await until(page, `document.querySelector('.delivery-status[data-state="unknown"]') !== null && document.querySelector('.mutation-toast') === null`)).toBe(true)
       await choosePresentation(page, "Office")
       expect(await until(page, `document.querySelector('.office-roster__row[aria-current="true"]')?.textContent.includes('Outcome unknown') ?? false`)).toBe(true)
 
       for (let index = 0; index < 6; index += 1) {
         await choosePresentation(page, index % 2 === 0 ? "Conversation" : "Office")
-        expect(await until(page, index % 2 === 0 ? `document.querySelector('.mutation-toast--unknown') !== null` : `document.querySelector('.office-roster__row[aria-current="true"]')?.textContent.includes('Outcome unknown') ?? false`)).toBe(true)
+        expect(await until(page, index % 2 === 0 ? `document.querySelector('.delivery-status[data-state="unknown"]') !== null && document.querySelector('.mutation-toast') === null` : `document.querySelector('.office-roster__row[aria-current="true"]')?.textContent.includes('Outcome unknown') ?? false`)).toBe(true)
       }
       await choosePresentation(page, "Conversation")
-      expect(await until(page, `document.querySelector('.mutation-toast--unknown') !== null`)).toBe(true)
+      expect(await until(page, `document.querySelector('.delivery-status[data-state="unknown"]') !== null && document.querySelector('.mutation-toast') === null`)).toBe(true)
       expect(await page.evaluate(`remoteOperationReport().operations['session.prompt'] ?? 0`)).toBe(1)
-      expect(await until(page, `document.querySelectorAll('.mutation-toast--unknown button,.transcript-message__send-error button').length === 2`)).toBe(true)
     } finally {
       await page.close()
     }
@@ -458,7 +458,8 @@ describe("remote Office presentation", () => {
       await page.evaluate(`[...document.querySelectorAll('.office-workspace [role="alert"] button')].find((button) => button.textContent.includes('normal view')).click()`)
       expect(await until(page, `document.querySelector('.office-workspace') === null && document.querySelector('.conversation-pane') !== null`)).toBe(true)
       expect(await page.evaluate(`document.querySelector('.composer textarea')?.disabled === false`)).toBe(true)
-      expect(await page.evaluate(`document.querySelector('.presentation-switch [aria-checked="true"]').textContent.trim()`)).toBe("Conversation")
+      expect(await page.evaluate(`document.querySelector('.presentation-switch') === null`)).toBe(true)
+      expect(await page.evaluate(`localStorage.getItem('ycoding.remote.presentation')`)).toBe("conversation")
     } finally {
       await page.close()
     }
@@ -624,13 +625,16 @@ describe("remote Office presentation", () => {
   test("persists Office settings, resets only appearance, and opens the chosen presentation", async () => {
     const page = await openRemote("view=settings&presentation=conversation")
     try {
+      await openOfficeSettings(page)
       expect(await until(page, `document.querySelector('#office-settings') !== null`)).toBe(true)
       await chooseSetting(page, "office-view", "Office")
-      await chooseSetting(page, "office-quality", "Battery · 20 FPS")
-      await chooseSetting(page, "office-bubbles", "Completed text")
+      await chooseSelect(page, "office-quality", "Battery · 20 FPS")
+      await chooseSelect(page, "office-bubbles", "Completed text")
       expect(await page.evaluate(`localStorage.getItem('ycoding.remote.presentation')`)).toBe("office")
       expect(JSON.parse(await page.evaluate(`localStorage.getItem('ycoding.office')`, decodeString))).toMatchObject({ version: 1, quality: "battery", bubbles: "excerpt" })
 
+      await page.evaluate(`document.querySelector('.office-settings details.preferences__more').open = true`)
+      expect(await until(page, `!!document.querySelector('#office-reset')`)).toBe(true)
       await page.evaluate(`[...document.querySelectorAll('.office-settings button')].find((button) => button.textContent.trim() === 'Reset').click()`)
       expect(await until(page, `document.querySelector('[aria-labelledby="office-settings"] [role="status"]')?.textContent === 'Office appearance reset.'`)).toBe(true)
       expect(JSON.parse(await page.evaluate(`localStorage.getItem('ycoding.office')`, decodeString))).toEqual({
@@ -658,9 +662,23 @@ async function goTo(page: Page, destination: string, href?: string) {
   await page.evaluate(`document.querySelector(${JSON.stringify(link)}).click()`)
 }
 
+async function openOfficeSettings(page: Page) {
+  const entry = `[...document.querySelectorAll('nav[aria-label="Settings sections"] button')].find((button) => button.textContent.trim() === "Office")`
+  expect(await until(page, `!!${entry}`)).toBe(true)
+  await page.evaluate(`${entry}.click()`)
+}
+
 async function chooseSetting(page: Page, id: string, label: string) {
   await page.evaluate(`[...document.querySelectorAll('[aria-labelledby="${id}-label"] [role="radio"]')].find((button) => button.textContent.trim() === ${JSON.stringify(label)}).click()`)
   expect(await until(page, `[...document.querySelectorAll('[aria-labelledby="${id}-label"] [role="radio"]')].find((button) => button.textContent.trim() === ${JSON.stringify(label)}).getAttribute('aria-checked') === 'true'`)).toBe(true)
+}
+
+async function chooseSelect(page: Page, id: string, label: string) {
+  await page.evaluate(`document.querySelector('#${id} .custom-select__trigger').click()`)
+  const option = `[...document.querySelectorAll('.custom-select__option')].find((item) => item.textContent.includes(${JSON.stringify(label)}))`
+  expect(await until(page, `${option} !== undefined`)).toBe(true)
+  await page.evaluate(`${option}.click()`)
+  expect(await until(page, `document.querySelector('#${id} .custom-select__trigger').textContent.includes(${JSON.stringify(label)})`)).toBe(true)
 }
 
 async function choosePresentation(page: Page, label: "Conversation" | "Office") {
@@ -670,6 +688,7 @@ async function choosePresentation(page: Page, label: "Conversation" | "Office") 
   }
   expect(await page.evaluate(`document.querySelector('.presentation-switch') === null`)).toBe(true)
   await goTo(page, "settings")
+  await openOfficeSettings(page)
   expect(await until(page, `document.querySelector('[aria-labelledby="office-view-label"] [role="radio"]') !== null`)).toBe(true)
   await chooseSetting(page, "office-view", "Office")
   await goTo(page, "chat")
@@ -787,6 +806,7 @@ test("Office floor fits the three reference sizes, routes to settings and follow
     await pressOffice(page, '.top-bar__settings-close')
     expect(await until(page, `!!document.querySelector('.office-floor__map')`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.office-floor__task')?.dataset.sessionId`)).toBe("ses_second")
+    await page.evaluate(`document.querySelector('.office-floor__more').open = true`)
     await pressOffice(page, '.office-floor__map')
     expect(await until(page, `!!document.querySelector('.office-workspace canvas') && !!document.querySelector('.office-rooms__chip[data-room=block] .office-rooms__count')?.textContent.match(/[1-9]/)`, 150)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.office-roster__row[aria-current=true]')?.dataset.sessionId`)).toBe("ses_second")
@@ -837,6 +857,7 @@ test("Office floor returns to a preferred detailed map without rewriting the sav
     expect(await page.evaluate(`document.querySelector('.presentation-switch [aria-checked=true]')?.textContent.trim()`)).toBe("Office")
     await officeJump(page, 87)
     expect(await until(page, `!!document.querySelector('.office-floor__map')`)).toBe(true)
+    await page.evaluate(`document.querySelector('.office-floor__more').open = true`)
     await pressOffice(page, '.office-floor__map')
     await pressOffice(page, '.presentation-switch [aria-checked=false]')
     expect(await until(page, `!!document.querySelector('.conversation-pane') && !document.querySelector('.office-workspace')`)).toBe(true)

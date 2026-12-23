@@ -120,6 +120,7 @@ pub struct View {
     pub live: Option<crate::live_control::Live>,
     pub report: Option<crate::live_control::Report>,
     pub pill_action: Option<(u64, String)>,
+    pub last_engaged: Option<Generation>,
 }
 
 impl View {
@@ -173,6 +174,11 @@ pub(crate) enum Output {
     Mutation(Result<(), &'static str>),
 }
 
+pub(crate) struct GrantMemory {
+    live: Option<Generation>,
+    retired: Vec<Generation>,
+}
+
 pub(crate) struct Flow {
     pub view: View,
     pub flight: Option<(u64, Call, crate::runtime::AbortHandle)>,
@@ -181,8 +187,8 @@ pub(crate) struct Flow {
     mutation: Option<Command>,
     audio: Option<Command>,
     inhibit: Option<Generation>,
+    retired: Vec<Generation>,
     pub steering: Option<Correction>,
-    last_engaged: Option<Generation>,
 }
 
 impl Flow {
@@ -199,6 +205,7 @@ impl Flow {
                 live: None,
                 report: None,
                 pill_action: None,
+                last_engaged: None,
             },
             flight: None,
             refresh: true,
@@ -206,8 +213,8 @@ impl Flow {
             mutation: None,
             audio: None,
             inhibit: None,
+            retired: Vec::new(),
             steering: None,
-            last_engaged: None,
         }
     }
 
@@ -221,15 +228,48 @@ impl Flow {
     }
 
     pub fn changed(&mut self, generation: Option<&Generation>) {
+        if generation.is_some_and(|generation| self.retired.contains(generation)) {
+            self.refresh = true;
+            return;
+        }
         self.clear_preview();
         if generation.is_none() || generation != self.view.active() {
             self.view.revealed = None;
         }
         if generation.is_none() || self.view.generation() != generation {
             self.view.status = Read::Loading;
-            self.last_engaged = None;
+        }
+        if let Some(generation) = generation {
+            self.point_stop(Some(generation.clone()));
         }
         self.refresh = true;
+    }
+
+    fn retire(&mut self, generation: Generation) {
+        if !self.retired.contains(&generation) {
+            self.retired.push(generation);
+        }
+    }
+
+    fn point_stop(&mut self, next: Option<Generation>) {
+        if let Some(previous) = self.view.last_engaged.take()
+            && next.as_ref() != Some(&previous)
+        {
+            self.retire(previous);
+        }
+        self.view.last_engaged = next;
+    }
+
+    pub(crate) fn memory(&self) -> GrantMemory {
+        GrantMemory {
+            live: self.view.stoppable().cloned(),
+            retired: self.retired.clone(),
+        }
+    }
+
+    pub(crate) fn recall(&mut self, memory: GrantMemory) {
+        self.view.last_engaged = memory.live;
+        self.retired = memory.retired;
     }
 
     pub fn pill_event(&mut self, generation: &Generation, action: &str) {
@@ -273,9 +313,7 @@ impl Flow {
             }
             Command::Stop(generation)
                 if self.view.busy != Some(Mutation::Stop)
-                    && (self.view.engaged() == Some(generation)
-                        || (matches!(self.view.status, Read::Loading)
-                            && self.last_engaged.as_ref() == Some(generation))) =>
+                    && self.view.stoppable() == Some(generation) =>
             {
                 self.mutate(command, Mutation::Stop)
             }
@@ -455,7 +493,14 @@ impl Flow {
                 }
                 self.view.status = status;
                 self.view.live = live;
-                self.last_engaged = self.view.engaged().cloned();
+                if let Read::Ready(status) = &self.view.status {
+                    if let Status::Stopped { generation, .. } = status {
+                        let generation = generation.clone();
+                        self.retire(generation);
+                    }
+                    let engaged = self.view.engaged().cloned();
+                    self.point_stop(engaged);
+                }
                 if matches!(self.view.status, Read::Ready(_))
                     && self
                         .steering
@@ -472,12 +517,19 @@ impl Flow {
                 Call::Mutation(Command::PillAudio { .. } | Command::ActiveAudio(..)),
                 Output::Mutation(_),
             ) => {}
-            (Call::Mutation(_) | Call::Steer(_), Output::Mutation(result))
+            (call @ (Call::Mutation(_) | Call::Steer(_)), Output::Mutation(result))
                 if self.mutation.is_none() =>
             {
                 self.view.busy = None;
-                if let Some(engaged) = self.view.engaged() {
-                    self.last_engaged = Some(engaged.clone());
+                if let Call::Mutation(Command::Stop(generation)) = &call
+                    && result.is_ok()
+                {
+                    self.retire(generation.clone());
+                    if self.view.last_engaged.as_ref() == Some(generation) {
+                        self.view.last_engaged = None;
+                    }
+                } else if let Some(engaged) = self.view.engaged().cloned() {
+                    self.point_stop(Some(engaged));
                 }
                 self.view.status = Read::Loading;
                 self.view.notice = result.err();
@@ -543,6 +595,10 @@ impl View {
             }
             _ => None,
         }
+    }
+
+    pub fn stoppable(&self) -> Option<&Generation> {
+        self.engaged().or(self.last_engaged.as_ref())
     }
 
     pub fn engaged(&self) -> Option<&Generation> {

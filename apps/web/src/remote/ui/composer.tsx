@@ -14,7 +14,7 @@ import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
 import { processingGlowActive } from "./status-footer-model"
 import { nextMessagePrediction, acceptNextMessagePrediction, heldModelSwitch, heldSend, recordedPrompt } from "../view-model"
 import type { ModelRefView, SessionView } from "../projection"
-import { applyMention, autocompleteBound, createDraftRevisions, createSelectionSlots, autocompleteGap, effortLabel, autoModelLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
+import { nextMessageModel, applyMention, autocompleteBound, createDraftRevisions, createSelectionSlots, autocompleteGap, effortLabel, autoModelLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
 import { ComposerPicker } from "./composer-picker"
 import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, encodeAttachment, type ComposerAttachment } from "./composer-attachment"
 import { ModelControl } from "./model-control"
@@ -298,9 +298,8 @@ export function MiniComposer(props: {
   })
   const upload = () => props.target && "sessionID" in props.target && remote.state().upload?.sessionID === props.target.sessionID ? remote.state().upload : undefined
   const currentModel = () => {
-    if (!current()) return undefined
-    if (current()?.model) return current()?.model
-    return catalog()?.defaultModel
+    const session = current()
+    return session === undefined ? undefined : nextMessageModel(session, catalog())
   }
   let observedDeviceID = remote.state().activeDeviceID
   let observedModelScope = JSON.stringify([observedDeviceID, remote.state().generation])
@@ -383,7 +382,7 @@ export function MiniComposer(props: {
     if (session === undefined) return undefined
     return {
       active: session.model === undefined && model() === undefined,
-      using: activeView()?.contextWindow?.model ?? catalog()?.defaultModel,
+      using: nextMessageModel({ agent: session.agent }, catalog()) ?? activeView()?.contextWindow?.model,
       choose: () => {
         setModel(undefined)
         void remote.store.switchModel(undefined)
@@ -878,7 +877,11 @@ export function MiniComposer(props: {
       void send()
     }
   }
-  const modelPicker = () => <ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} auto={autoControl()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} />
+  const useCustomModel = async (model: ModelRefView) => {
+    if (await remote.store.switchModel(model)) return undefined
+    return remote.state().mutations.findLast((item) => item.kind === "model")?.detail ?? "The runtime did not accept this model."
+  }
+  const modelPicker = () => <ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} custom={sessionTarget() ? useCustomModel : undefined} auto={autoControl()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} />
   return <>
     <Show when={pathPickerOpen()}><Portal>
       <RemotePathPicker
@@ -895,7 +898,7 @@ export function MiniComposer(props: {
         <Modal class="overlay--sheet overlay--agent-model" label="Choose agent and model" returnFocus={mobileTrigger!} onClose={() => setMobileOpen(false)}>
         <section ref={mobileSheet} class="composer__selection-sheet">
           <Show when={contextWindow()}>{(value) => <div class="composer__context-summary"><strong>Context window</strong><div class="composer__context-bar" aria-hidden="true"><span class="composer__context-bar-fill" style={{ width: `${Math.min(100, value().fraction * 100)}%` }} /></div><span>{contextLabel()}</span><span>{value().tokens}</span></div>}</Show>
-          <div class="composer__selection-options"><ComposerPicker label="Agent" icon="user" placeholder="Default agent" value={selectedAgent()} pending={agentPending()} options={primaryAgents().map((item) => ({ value: item.id, label: item.name, detail: item.description }))} disabled={props.disabled || targetCatalog()?.status !== "ready"} onChange={setAgent} /><ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} auto={autoControl()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} /></div>
+          <div class="composer__selection-options"><ComposerPicker label="Agent" icon="user" placeholder="Default agent" value={selectedAgent()} pending={agentPending()} options={primaryAgents().map((item) => ({ value: item.id, label: item.name, detail: item.description }))} disabled={props.disabled || targetCatalog()?.status !== "ready"} onChange={setAgent} /><ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} custom={sessionTarget() ? useCustomModel : undefined} auto={autoControl()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} /></div>
         </section>
         </Modal>
     </Portal></Show>
@@ -969,7 +972,7 @@ export function MiniComposer(props: {
         <div class="composer__actions">
           <Show when={sessionTarget()} fallback={<><button type="button" class="composer__attach" aria-label="Attach files" aria-description="Attaches files chosen in this browser (up to 20 MiB per file, 40 MiB total). Host filesystem paths are not read by the browser." disabled={props.disabled || reading() > 0} onClick={() => fileInput?.click()} data-tooltip="Attach files"><Icon name="paperclip" size={16} /></button>
           <button ref={pathPickerTrigger} type="button" class="composer__browse-path" aria-label="Browse machine files or folders" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => setPathPickerOpen(true)} data-tooltip="Browse files & folders"><Icon name="folder" size={16} /></button></>}>
-            <ComposerShortcuts screen={34} disabled={props.disabled || reading() > 0} attach={() => fileInput?.click()} browseDisabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} browse={trigger => { pathPickerTrigger = trigger; setPathPickerOpen(true) }} />
+            <ComposerShortcuts screen={34} disabled={props.disabled || reading() > 0} attach={() => fileInput?.click()} />
             {modelPicker()}
             <button type="button" class="composer__sessions" aria-label="Open sessions" data-tooltip="Open sessions" onClick={() => navigateWorkspace(4)}><Icon name="sessions" size={18} /></button>
             <ComposerShortcuts screen={37} meetingActive={props.meetingActive} />
@@ -995,18 +998,17 @@ export function MiniComposer(props: {
         </div>}</For>
       </div></Show>
       <Show when={attachmentError()}><p class="composer__attachment-error" role="alert">{attachmentError()}</p></Show>
-      <Show when={catalog()?.commandStatus === "error" || catalog()?.status === "error" || catalog()?.status === "unsupported"}>
-        <div class="composer__catalog-status" role="status"><p class="field__hint">{catalog()?.status === "unsupported" ? "Update YCoding on the connected machine to load agents and models." : catalog()?.message ?? "The command catalog could not be loaded."}</p><button type="button" class="button button--secondary button--small" aria-label="Retry agent and model catalog" disabled={props.disabled} onClick={() => { const target = catalogTarget(); if (target) void remote.store.loadCatalog(target, { refresh: true }) }}>Retry catalog</button></div>
-      </Show>
+      <Show when={catalog()?.status === "unsupported"}><p class="field__hint composer__catalog-status" role="status">Update YCoding on the connected machine to load agents and models.</p></Show>
       <Show when={modelChoice().warning}>{(warning) => <p class="field__hint composer__model-warning" role="status">{warning()}</p>}</Show>
       <Show when={upload()}>{(value) => <div class="composer__upload" role="status"><span>Uploading {value().name} · {value().percent}%</span><progress aria-label={`Uploading ${value().name}`} value={value().percent} max="100" /><button type="button" onClick={() => remote.store.cancelUpload()}>Cancel upload</button></div>}</Show>
       </>} controls={<ComposerToolbar compact={props.phoneSummary === true && phone()} secondary={<Show when={!collapsed() && props.onCycleApproval}>{(cycle) => <ComposerStatus onCycleApproval={cycle()} />}</Show>}>
-        <Show when={sessionTarget()}><ComposerShortcuts screen={38} active={props.activeWorkspaceTool} /></Show>
+        <Show when={sessionTarget()}><ComposerShortcuts screen={38} active={props.activeWorkspaceTool} browseDisabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} browse={trigger => { pathPickerTrigger = trigger; setPathPickerOpen(true) }} /></Show>
+        <Show when={catalog()?.commandStatus === "error" || catalog()?.status === "error" || catalog()?.status === "unsupported"}><button type="button" class="composer__catalog-retry" aria-label="Retry agent and model catalog" data-tooltip={catalog()?.message ?? "The command catalog could not be loaded."} disabled={props.disabled} onClick={() => { const target = catalogTarget(); if (target) void remote.store.loadCatalog(target, { refresh: true }) }}><Icon name="refresh" size={16} />Retry models</button></Show>
         <div class="composer__control-set">
           <Show when={!props.allowEmpty}><button type="button" class="composer__delivery-toggle" aria-label={delivery() === "steer" ? "Steer mode; switch to Queue" : "Queue mode; switch to Steer"} aria-pressed={delivery() === "queue"} onClick={() => setDelivery(delivery() === "steer" ? "queue" : "steer")}>{delivery()}</button></Show>
         <ComposerPicker label="Agent" icon="user" placeholder="Default agent" value={selectedAgent()} pending={agentPending()} options={primaryAgents().map((item) => ({ value: item.id, label: item.name, detail: item.description }))} disabled={props.disabled || targetCatalog()?.status !== "ready"} onChange={setAgent} />
         <Show when={!sessionTarget()}>{modelPicker()}</Show>
-        <Show when={contextWindow()}><div class="composer__context"><button ref={contextTrigger} type="button" class="composer__context-trigger" classList={{ "companion-context-trigger": props.onOpenContext !== undefined }} aria-label={contextAccessible()} aria-controls="session-companion-panel" aria-expanded={props.companionContextOpen === true} onMouseEnter={() => { if (window.matchMedia("(hover: hover)").matches) showContext() }} onMouseLeave={queueContextClose} onFocus={showContext} onBlur={() => { if (!contextPinned()) queueContextClose() }} onClick={() => { closeContext(); props.onOpenContext?.() }} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeContext() } }}><span>ctx </span>{contextWindow()?.usedPercent}%</button><Show when={contextOpen()}><div class="composer__context-popover" classList={{ "composer__context-popover--leaving": contextLeaving() }} role="tooltip" aria-hidden={contextLeaving()} inert={contextLeaving()} onMouseEnter={contextClose.cancel} onMouseLeave={queueContextClose} onAnimationEnd={finishContext} onAnimationCancel={finishContext}><strong>Context window</strong><span>{contextLabel()}</span><span>{contextWindow()?.tokens}</span></div></Show></div></Show>
+        <Show when={contextWindow()}><div class="composer__context"><button ref={contextTrigger} type="button" class="composer__context-trigger" classList={{ "companion-context-trigger": props.onOpenContext !== undefined }} aria-label={contextAccessible()} aria-controls="session-companion-panel" aria-expanded={props.companionContextOpen === true} onMouseEnter={() => { if (window.matchMedia("(hover: hover)").matches) showContext() }} onMouseLeave={queueContextClose} onFocus={showContext} onBlur={() => { if (!contextPinned()) queueContextClose() }} onClick={() => { closeContext(); props.onOpenContext?.() }} onKeyDown={(event) => { if (event.key === "Escape" && contextOpen() && !contextLeaving()) { event.preventDefault(); event.stopPropagation(); closeContext() } }}><span>ctx </span>{contextWindow()?.usedPercent}%</button><Show when={contextOpen()}><div class="composer__context-popover" classList={{ "composer__context-popover--leaving": contextLeaving() }} role="tooltip" aria-hidden={contextLeaving()} inert={contextLeaving()} onMouseEnter={contextClose.cancel} onMouseLeave={queueContextClose} onAnimationEnd={finishContext} onAnimationCancel={finishContext}><strong>Context window</strong><span>{contextLabel()}</span><span>{contextWindow()?.tokens}</span></div></Show></div></Show>
         <Show when={speed()}>{(value) => <span class="composer__speed" aria-label={`Generation speed ${value().label}: ${value().description}`}>{value().label}<Show when={value().trend}><span class="composer__speed-trend" aria-hidden="true"> {value().trend}</span></Show></span>}</Show>
         </div>
         <Show when={!collapsed() && props.phoneSummary && phone()}><div class="composer__summary"><button ref={mobileTrigger} type="button" class="composer__mobile-trigger" classList={{ "composer__mobile-trigger--pending": agentPending() || modelPending() }} aria-label={`Agent and model: ${mobileLabel()}${contextWindow() ? `; ${contextAccessible()}` : ""}${speed() ? `; generation speed ${speed()!.label}; ${speed()!.description}` : ""}`} aria-description={agentPending() || modelPending() ? "applies with your next send" : undefined} aria-haspopup="dialog" aria-expanded={mobileOpen()} disabled={props.disabled || catalog()?.status !== "ready"} onClick={() => setMobileOpen(true)}><span class="composer__mobile-label" aria-hidden="true"><strong>{agentName()}</strong><span class="status-footer__bolt" data-tier={speedTier()}>ϟ</span>{modelText()}</span></button></div></Show>

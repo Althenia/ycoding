@@ -1,7 +1,7 @@
 import type { PushCategories, PushKeys } from "@ycoding-ai/remote"
 import { isInstalledApp } from "../pwa/installed"
 import { createPushHttp } from "./http"
-import type { PushCoordinationFilter } from "./coordination"
+import { pushProjectChoices, type PushCoordinationFilter } from "./coordination"
 
 export type PushStatus = "unsupported" | "unavailable" | "blocked" | "off" | "needs-setup" | "on" | "error"
 
@@ -94,8 +94,14 @@ function serialized<Value>(write: () => Promise<Value>): Promise<Value> {
 }
 
 function register(http: PushHttp, input: { readonly endpoint: string; readonly keys: PushKeys }, categories: () => PushCategories, filter: CoordinationFilter) {
-  const coordinationFilter = filter()
-  return serialized(() => http.subscribe({ ...input, categories: categories(), ...(coordinationFilter === undefined ? {} : { coordinationFilter }) }))
+  return serialized(async () => {
+    const choices = pushProjectChoices()
+    const key = choices === undefined ? undefined : await http.key()
+    if (key !== undefined && !key.ok) return key
+    const kept = key?.value.projectFilters === true
+    const coordinationFilter = choices === undefined || kept ? filter() : choices.widest
+    return http.subscribe({ ...input, categories: categories(), ...(coordinationFilter === undefined ? {} : { coordinationFilter }), ...(choices !== undefined && kept ? { projectFilters: choices.projects } : {}) })
+  })
 }
 
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {

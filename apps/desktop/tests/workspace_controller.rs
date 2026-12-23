@@ -942,6 +942,7 @@ async fn active_session_switches_once_with_the_listed_effort_without_sending_sto
                 }
                 "session.active" => json!({"data":{"ses_active":{"type":"running"}}}),
                 "model.list" => json!({"location":location,"data":[model]}),
+                "agent.list" => json!({"location":location,"data":[]}),
                 "model.default" => {
                     let mut selected = model;
                     selected["selection"] = json!({"id":"code","providerID":"fixture"});
@@ -1009,6 +1010,7 @@ async fn staged_controls_reconcile_uncertain_writes_before_admitting_the_first_p
                 "model.list" => {
                     json!({"location":location, "data":[{"id":"code","modelID":"api-code","providerID":"fixture","name":"Code","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[{"id":"high"}],"time":{"released":1},"cost":[],"status":"active","enabled":true,"limit":{"context":4096,"output":96}}]})
                 }
+                "agent.list" => json!({"location":location,"data":[]}),
                 "model.default" => {
                     json!({"location":location,"data":{"id":"code","modelID":"api-code","providerID":"fixture","name":"Code","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[{"id":"high"}],"time":{"released":1},"cost":[],"status":"active","enabled":true,"limit":{"context":4096,"output":96},"selection":{"id":"code","providerID":"fixture"}}})
                 }
@@ -1258,6 +1260,7 @@ async fn member_attach_and_detach_use_the_named_operations_and_check_confirmatio
             ProjectChange::Detach {
                 id: "cgrp_1".into(),
                 session_id: MEMBER.into(),
+                stop: false,
             },
         )
         .await;
@@ -1284,6 +1287,7 @@ async fn member_attach_and_detach_use_the_named_operations_and_check_confirmatio
                 ProjectChange::Detach {
                     id: "cgrp_1".into(),
                     session_id: MEMBER.into(),
+                    stop: false,
                 },
             )
             .await
@@ -1768,6 +1772,7 @@ async fn picker_catalog_preserves_reported_context_and_selected_profile() {
                 }
                 "session.active" => json!({"data":{}}),
                 "model.list" => json!({"location":location,"data":[model]}),
+                "agent.list" => json!({"location":location,"data":[]}),
                 "model.default" => {
                     let mut model = model;
                     model["selection"] =

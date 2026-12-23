@@ -600,6 +600,15 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
         }
         let model_id = text(field(message, "model")?, "id")?;
         let provider = text(field(message, "model")?, "providerID")?;
+        if items[index + 1..].iter().any(|entry| {
+            entry["type"] == "assistant"
+                && !unfinished(entry)
+                && entry["diagnostics"].is_object()
+                && entry["diagnostics"]["contextLimit"].is_null()
+                && (entry["model"]["id"] != model_id || entry["model"]["providerID"] != provider)
+        }) {
+            return Ok(None);
+        }
         let stale = if items[index + 1..].iter().any(|entry| {
             entry["type"] == "compaction"
                 && matches!(

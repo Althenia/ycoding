@@ -17,7 +17,7 @@ test("normalizes a 32-character Crockford key without accepting other lengths or
 })
 
 test("invite landing view does not redeem on load and distinguishes invalid and revealed states", () => {
-  expect(inviteLandingView("ready")).toMatchObject({ title: "You're invited to YCoding Remote", canAccept: true, showKey: false })
+  expect(inviteLandingView("ready")).toMatchObject({ title: "Join YCoding Remote", canAccept: true, showKey: false })
   expect(inviteLandingView("invalid")).toMatchObject({ canAccept: false, message: "This invite link was already used or is no longer valid." })
   expect(inviteLandingView("revealed")).toMatchObject({ canAccept: false, showKey: true })
   expect(inviteLandingView("error")).toMatchObject({ canAccept: true, message: "The invite could not be accepted. Try again." })

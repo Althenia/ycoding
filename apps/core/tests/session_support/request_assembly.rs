@@ -920,7 +920,13 @@ async fn responses_replays_recall_at_its_original_position_until_access_is_denie
     let denied = wire(f.requests.recv().await.unwrap());
     assert!(!denied.to_string().contains(RECALL_PHRASE));
     assert!(denied.get("previous_response_id").is_none());
-    assert_eq!(f.recalls().len(), 1);
+    let recalls = f.recalls();
+    assert_eq!(recalls.len(), 2, "{recalls:?}");
+    assert!(
+        recalls[1].contains(r#""abstention":"denied""#),
+        "{}",
+        recalls[1]
+    );
     f.finish(coordinator).await;
 }
 

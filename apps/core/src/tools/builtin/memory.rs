@@ -141,7 +141,18 @@ impl Tool for Memory {
                 )
                 .await?;
             if action == "status" {
-                return output(status_output(status));
+                let mut value = status_output(status);
+                if let (JsonValue::Object(fields), Some(semantic)) =
+                    (&mut value, self.service.semantic())
+                {
+                    let embedding = if semantic.installed() {
+                        "installed"
+                    } else {
+                        "missing: recall is lexical only; run the memory action model-install with authorized true"
+                    };
+                    fields.insert("embedding".into(), json_string(embedding));
+                }
+                return output(value);
             }
             if action == "graph" && scope == Scope::Repository {
                 let mut knowledge_metadata = JsonObject::new();

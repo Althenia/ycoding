@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "cc74a1dc19e1f729988fdada9a2ce820b6c1ef4222b18f50fd3a1383ea20f88e"
+export const CONTRACT_DIGEST = "559780f9b63cc0816e3a3c9597405b61c86b51213b109f5ef5c48798d44e6d98"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -3711,6 +3711,76 @@ export const messages = {
         constraints: {
           domainObligations: ["packages/schema/src/provider-request.ts#ProviderRequest.ReportRow"],
         },
+      },
+      {
+        tag: 19,
+        name: "duration",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.ProviderRequest_TaskDuration",
+      },
+      {
+        tag: 20,
+        name: "owner",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.ProviderRequest_TaskOwner",
+      },
+    ],
+  },
+  "ycoding.v5.ProviderRequest_TaskDuration": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "milliseconds",
+        type: 4,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+        },
+      },
+      {
+        tag: 2,
+        name: "running",
+        type: 8,
+        required: true,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 3,
+        name: "resumed",
+        type: 8,
+        required: true,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
+  "ycoding.v5.ProviderRequest_TaskOwner": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "title",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
       },
     ],
   },
@@ -12773,6 +12843,14 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.Session_Message_Assistant_snapshot_files",
       },
+      {
+        tag: 4,
+        name: "unavailable",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
     ],
   },
   "ycoding.v5.Session_Message_Assistant_snapshot_files": {
@@ -14540,6 +14618,14 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.Session_Revert_files",
       },
+      {
+        tag: 4,
+        name: "skipped",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Session_Revert_skipped",
+      },
     ],
   },
   "ycoding.v5.Session_Revert_files": {
@@ -14552,6 +14638,40 @@ export const messages = {
         required: false,
         repeated: true,
         target: "ycoding.v5.FileDiff_Info",
+      },
+    ],
+  },
+  "ycoding.v5.Session_Revert_skipped": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "items",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.Session_RevertSkippedFile",
+      },
+    ],
+  },
+  "ycoding.v5.Session_RevertSkippedFile": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "file",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "reason",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
       },
     ],
   },
@@ -22728,6 +22848,14 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.Empty",
+      },
+      {
+        tag: 2,
+        name: "report",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Session_Revert",
       },
     ],
   },
@@ -44272,6 +44400,14 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.SessionLogItemValue31_data_files",
       },
+      {
+        tag: 11,
+        name: "snapshotUnavailable",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
     ],
   },
   "ycoding.v5.SessionLogItemValue31_data_files": {
@@ -44535,6 +44671,14 @@ export const messages = {
         required: false,
         repeated: false,
         target: "ycoding.v5.SessionLogItemValue32_data_files",
+      },
+      {
+        tag: 11,
+        name: "snapshotUnavailable",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
       },
     ],
   },
@@ -55998,6 +56142,14 @@ export const messages = {
         constraints: {
           domainObligations: ["packages/schema/src/session-id.ts#SessionID"],
         },
+      },
+      {
+        tag: 3,
+        name: "stop",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
       },
     ],
   },
@@ -93523,6 +93675,119 @@ export const messages = {
       },
     ],
   },
+  "ycoding.v5.Agent_Settings": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "defaultAgent",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "skills",
+        type: 8,
+        required: true,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 3,
+        name: "memory",
+        type: 8,
+        required: true,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 4,
+        name: "runtime",
+        type: 14,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Agent_Settings_runtime",
+      },
+    ],
+  },
+  "ycoding.v5.agent_settings_get_Request": {
+    oneofs: 0,
+    fields: [],
+  },
+  "ycoding.v5.agent_settings_get_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Agent_Settings",
+      },
+    ],
+  },
+  "ycoding.v5.agent_settings_set_Request_payload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "defaultAgent",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+        },
+      },
+      {
+        tag: 2,
+        name: "skills",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 3,
+        name: "memory",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
+  "ycoding.v5.agent_settings_set_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.agent_settings_set_Request_payload",
+      },
+    ],
+  },
+  "ycoding.v5.agent_settings_set_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Agent_Settings",
+      },
+    ],
+  },
 } as const
 export const enums = {
   "ycoding.v5.WireLimit": [
@@ -93930,7 +94195,7 @@ export const enums = {
   "ycoding.v5.Recall_Trigger": [1, 2, 3, 4, 5, 6],
   "ycoding.v5.Recall_Method": [1, 2, 3, 4, 5, 6],
   "ycoding.v5.Recall_Outcome": [1, 2, 3],
-  "ycoding.v5.Recall_Abstention": [1, 2, 3, 4, 5],
+  "ycoding.v5.Recall_Abstention": [1, 2, 3, 4, 5, 6],
   "ycoding.v5.Recall_Kind": [1, 2],
   "ycoding.v5.Recall_Stage": [1, 2, 3, 4, 5],
   "ycoding.v5.Recall_Rejection": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
@@ -94234,6 +94499,7 @@ export const enums = {
   "ycoding.v5.RemoteEnrollmentError__tag": [1],
   "ycoding.v5.RemoteEnrollmentError_code": [1, 2, 3, 4, 5, 6, 7],
   "ycoding.v5.RemoteEnrollmentPartialFailure__tag": [1],
+  "ycoding.v5.Agent_Settings_runtime": [1, 2, 3],
   "ycoding.v5.Agent_Info_mode": [1, 2, 3],
   "ycoding.v5.Agent_ColorValue2": [1, 2, 3, 4, 5, 6, 7],
   "ycoding.v5.Config_DiagnosticReason": [1, 2, 3],

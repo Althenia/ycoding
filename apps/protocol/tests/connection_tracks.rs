@@ -1,8 +1,8 @@
 use prost::{Message, Name};
 use std::collections::BTreeSet;
 use ycoding_protocol::connection::{
-    Budgets, Config, Connection, Decision, Direction, EventMetadata, Outcome, ProtocolError,
-    event_reservation_bytes,
+    Budgets, Config, Connection, Decision, Direction, EventMetadata, Outcome, PONG_TIMEOUT_MS,
+    ProtocolError, RELAY_PONG_TIMEOUT_MS, event_reservation_bytes,
 };
 use ycoding_protocol::{OPERATIONS, decode_strict, encode_lossless, limits, v5, validate_binary};
 
@@ -2174,4 +2174,95 @@ fn max_bulk_transfer_coalesces_credits_without_rate_stall() {
             );
         }
     }
+}
+
+#[test]
+fn a_slow_pong_keeps_the_connection_and_a_missing_pong_ends_it() {
+    for (timeout, late) in [(PONG_TIMEOUT_MS, 2_500), (RELAY_PONG_TIMEOUT_MS, 1_200)] {
+        let (mut client, mut server) = establish_pair(Budgets::default(), false);
+        client.set_pong_timeout_ms(timeout);
+        client.probe().unwrap();
+        let (ping, _, _) = handoff_one(&mut client, 1_000).unwrap();
+        deliver(&mut server, ping, 1_000);
+        let (pong, _, _) = handoff_one(&mut server, 1_000).unwrap();
+        assert!(
+            !client
+                .advance(1_000 + late)
+                .iter()
+                .any(|d| matches!(d, Decision::Closed(_))),
+            "a pong {late} ms late ended the connection"
+        );
+        deliver(&mut client, pong, 1_000 + late);
+        client.probe().unwrap();
+        handoff_one(&mut client, 4_000).unwrap();
+        assert!(
+            !client
+                .advance(3_999 + timeout)
+                .iter()
+                .any(|d| matches!(d, Decision::Closed(_)))
+        );
+        assert!(
+            client
+                .advance(4_000 + timeout)
+                .iter()
+                .any(|d| matches!(d, Decision::Closed(_)))
+        );
+        assert_eq!(client.close_cause(), Some("ping_timeout"));
+        assert!(client.ping_timeout_backlog().unwrap().unacknowledged_bytes > 0);
+    }
+}
+
+#[test]
+fn other_traffic_after_a_ping_keeps_the_connection_while_the_pong_is_late() {
+    let (mut client, mut server) = establish_pair(Budgets::default(), false);
+    client.set_pong_timeout_ms(RELAY_PONG_TIMEOUT_MS);
+    client.probe().unwrap();
+    let (ping, _, _) = handoff_one(&mut client, 1_000).unwrap();
+    server.probe().unwrap();
+    let (traffic, _, _) = handoff_one(&mut server, 1_000).unwrap();
+    deliver(&mut server, ping, 1_000);
+    let arrived = 900 + RELAY_PONG_TIMEOUT_MS;
+    deliver(&mut client, traffic, arrived);
+    assert!(
+        !client
+            .advance(1_000 + RELAY_PONG_TIMEOUT_MS)
+            .iter()
+            .any(|d| matches!(d, Decision::Closed(_))),
+        "a late pong ended a connection that was still receiving"
+    );
+    assert!(
+        !client
+            .advance(arrived + RELAY_PONG_TIMEOUT_MS - 1)
+            .iter()
+            .any(|d| matches!(d, Decision::Closed(_)))
+    );
+    assert!(
+        client
+            .advance(arrived + RELAY_PONG_TIMEOUT_MS)
+            .iter()
+            .any(|d| matches!(d, Decision::Closed(_))),
+        "silence after the last frame did not end the connection"
+    );
+    assert_eq!(client.close_cause(), Some("ping_timeout"));
+}
+
+#[test]
+fn a_pong_already_received_at_the_deadline_is_taken_before_judging() {
+    let (mut client, mut server) = establish_pair(Budgets::default(), false);
+    client.set_pong_timeout_ms(RELAY_PONG_TIMEOUT_MS);
+    client.probe().unwrap();
+    let (ping, _, _) = handoff_one(&mut client, 1_000).unwrap();
+    deliver(&mut server, ping, 1_000);
+    let (pong, _, _) = handoff_one(&mut server, 1_000).unwrap();
+    let deadline = 1_000 + RELAY_PONG_TIMEOUT_MS;
+    assert!(!client.pong_overdue(deadline - 1));
+    assert!(client.pong_overdue(deadline));
+    deliver(&mut client, pong, deadline);
+    assert!(!client.pong_overdue(deadline));
+    assert!(
+        !client
+            .advance(deadline)
+            .iter()
+            .any(|d| matches!(d, Decision::Closed(_)))
+    );
 }

@@ -809,15 +809,6 @@ impl Service {
     pub fn pause(&self, id: &c::GroupId) -> Result<(), Error> {
         self.live_blocking(id, Live::Interrupted)
     }
-    pub fn pause_master(&self, id: &session::Id) -> Result<(), Error> {
-        if let Some(scope) = self
-            .scope_of(id)?
-            .filter(|scope| scope.master_session_id == *id)
-        {
-            self.pause(&scope.group_id)?;
-        }
-        Ok(())
-    }
     pub async fn pause_master_async(&self, id: &session::Id) -> Result<(), Error> {
         let owner = id.clone();
         if let Some(scope) = self

@@ -119,6 +119,47 @@ pub(crate) fn apply(frame: &mut Frame, name: &str) {
     apply_pairs(frame, &pairs, syntax(name, false));
 }
 
+const ACCENTS: [(&str, u32, u32); 4] = [
+    ("cyan", 0x6fd6f0, 0x006c87),
+    ("violet", 0xbea6ff, 0x5f42b0),
+    ("rose", 0xff8fab, 0xa8285a),
+    ("orange", 0xffb86c, 0x8f4e00),
+];
+
+pub(crate) fn accent(frame: &mut Frame, chosen: &str, theme: &str, light: bool) {
+    let Some((_, dark_value, light_value)) = ACCENTS.iter().find(|(name, ..)| *name == chosen)
+    else {
+        return;
+    };
+    let to = color(if light { *light_value } else { *dark_value });
+    let success = crate::chrome::SUCCESS;
+    let mut probe = Frame {
+        width: 1,
+        lines: vec![crate::chrome::line(
+            vec![(crate::dialog::style(success, success, false), " ".into())],
+            1,
+            success,
+        )],
+        cursor: None,
+    };
+    if light {
+        apply_light(&mut probe, theme);
+    } else {
+        apply(&mut probe, theme);
+    }
+    let from = probe.lines[0].spans[0].0.foreground_color;
+    for line in &mut frame.lines {
+        for (style, _) in &mut line.spans {
+            if style.foreground_color == from {
+                style.foreground_color = Some(to);
+            }
+            if style.background_color == from {
+                style.background_color = Some(to);
+            }
+        }
+    }
+}
+
 pub(crate) fn system_light(value: Option<&str>) -> bool {
     let Some(index) = value
         .and_then(|text| text.rsplit(';').next())
@@ -3602,5 +3643,31 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod accent_tests {
+    use super::*;
+
+    #[test]
+    fn a_chosen_accent_recolours_highlights_and_the_theme_choice_keeps_them() {
+        let drawn = |chosen: &str| {
+            let success = crate::chrome::SUCCESS;
+            let mut frame = Frame {
+                width: 1,
+                lines: vec![crate::chrome::line(
+                    vec![(crate::dialog::style(success, success, false), "x".into())],
+                    1,
+                    success,
+                )],
+                cursor: None,
+            };
+            apply(&mut frame, DEFAULT);
+            accent(&mut frame, chosen, DEFAULT, false);
+            frame.lines[0].spans[0].0.foreground_color
+        };
+        assert_eq!(drawn("theme"), Some(crate::chrome::SUCCESS));
+        assert_eq!(drawn("violet"), Some(color(0xbea6ff)));
     }
 }

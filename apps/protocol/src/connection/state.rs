@@ -77,6 +77,12 @@ pub struct Stats {
     pub subscriptions: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PingTimeoutBacklog {
+    pub queued_bytes: u64,
+    pub unacknowledged_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Unsent,
@@ -211,6 +217,8 @@ pub struct Connection {
     pong_timeout_ms: u64,
     next_ping: u64,
     last_ping: Option<u64>,
+    last_inbound: Option<u64>,
+    ping_timeout_backlog: Option<PingTimeoutBacklog>,
     peer_ping: Option<u64>,
     pending_pong: Option<u64>,
     tiny_rates: [VecDeque<(u64, u64)>; 2],
@@ -1567,6 +1575,8 @@ impl Connection {
             ping: None,
             next_ping: 1,
             last_ping: None,
+            last_inbound: None,
+            ping_timeout_backlog: None,
             peer_ping: None,
             pending_pong: None,
             tiny_rates: std::array::from_fn(|_| VecDeque::new()),
@@ -1616,7 +1626,10 @@ impl Connection {
             return Vec::new();
         }
         match self.receive_inner(frame, encoded_bytes, now_ms) {
-            Ok(decisions) => decisions,
+            Ok(decisions) => {
+                self.last_inbound = Some(self.now);
+                decisions
+            }
             Err(error) => self.close(error),
         }
     }
@@ -1926,6 +1939,10 @@ impl Connection {
             return Ok(Vec::new());
         }
         if self.pong_deadline().is_some_and(|due| self.now >= due) {
+            self.ping_timeout_backlog = Some(PingTimeoutBacklog {
+                queued_bytes: self.queued_bytes.iter().sum(),
+                unacknowledged_bytes: (0..4).map(|index| self.total_handed_bytes(index)).sum(),
+            });
             self.close_cause = Some("ping_timeout");
             return Err(ProtocolError::Limit);
         }
@@ -3805,9 +3822,25 @@ impl Connection {
         Ok(())
     }
 
+    pub fn ping_timeout_backlog(&self) -> Option<PingTimeoutBacklog> {
+        self.ping_timeout_backlog
+    }
+
+    pub fn silent_ms(&self, now_ms: u64) -> Option<u64> {
+        Some(now_ms.saturating_sub(self.last_inbound?))
+    }
+
     fn pong_deadline(&self) -> Option<u64> {
         self.ping?;
-        Some(self.last_ping?.saturating_add(self.pong_timeout_ms))
+        Some(
+            self.last_ping?
+                .max(self.last_inbound.unwrap_or_default())
+                .saturating_add(self.pong_timeout_ms),
+        )
+    }
+
+    pub fn pong_overdue(&self, now_ms: u64) -> bool {
+        self.pong_deadline().is_some_and(|due| now_ms >= due)
     }
 
     fn ping_due(&self) -> Option<u64> {

@@ -218,6 +218,58 @@ async fn raw_change(
 }
 
 #[compio::test]
+async fn a_child_goal_ends_with_its_task_and_the_parent_goal_stays() {
+    use ycoding_core::session::autonomy::{Goal, GoalStatus, Service};
+    let harness = harness();
+    let autonomy = Service::new(harness.store.client());
+    let parent = id("ses_one");
+    autonomy
+        .set_goal(&parent, Goal::new("Parent objective", None, None))
+        .await
+        .unwrap();
+    for (call, ending) in [
+        ("call_done", "completed"),
+        ("call_failed", "failed"),
+        ("call_cancel", "cancelled"),
+    ] {
+        let child = launched(&harness, call).await;
+        autonomy
+            .set_goal(&child, Goal::new("Child objective", None, None))
+            .await
+            .unwrap();
+        assert!(autonomy.get(&child).unwrap().goal.unwrap().is_active());
+        match ending {
+            "cancelled" => {
+                harness.service.cancel(&parent, &child).await.unwrap();
+            }
+            "completed" => {
+                harness
+                    .service
+                    .settle(&child, Settlement::Completed { excerpt: None })
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                harness
+                    .service
+                    .settle(
+                        &child,
+                        Settlement::Failed {
+                            error: "boom".into(),
+                            excerpt: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let goal = autonomy.get(&child).unwrap().goal.unwrap();
+        assert_eq!(goal.status, GoalStatus::Stopped, "{ending}");
+        assert!(autonomy.get(&parent).unwrap().goal.unwrap().is_active());
+    }
+}
+
+#[compio::test]
 async fn launch_creates_a_background_child_session_with_durable_task_and_pending_input() {
     let harness = harness();
     let parent_ceiling = ruleset(r#"[{"action":"question","resource":"*","effect":"deny"}]"#);

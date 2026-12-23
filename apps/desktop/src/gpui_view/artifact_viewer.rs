@@ -2,6 +2,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use gpui::{AnyElement, ImageFormat, ObjectFit, Role, ScrollHandle, div, img, prelude::*, px, rgb};
 
+use crate::gpui_view::SceneProbe as _;
 use crate::{
     artifact::{
         ArtifactError, Command, FileBody, FilePreview, PositionBook, SaveState, SelectedFileState,
@@ -247,6 +248,7 @@ fn render_drawer(
         header_actions = header_actions.child(
             div()
                 .id("artifact-drawer-close")
+                .scene_probe("artifact-drawer-close")
                 .cursor_pointer()
                 .px_2()
                 .py_1()

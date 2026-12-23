@@ -338,7 +338,9 @@ impl View {
             Self::Prompts => {
                 "Per-turn input, output and caching without loading transcript bodies."
             }
-            Self::Tasks => "Task cost, duration and owner linked to the related workload.",
+            Self::Tasks => {
+                "Task cost, duration and owner linked to the related workload. Duration runs from first start to last end, including idle time."
+            }
             Self::Incidents => "Failures grouped by model and agent with eligible retries.",
         }
     }
@@ -718,8 +720,15 @@ pub fn nice_report_axis(peak: f64, metric: ReportMetric) -> f64 {
     (peak / step).ceil() * step
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskLink {
+    pub session: String,
+    pub owner: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
+    pub task_links: Vec<TaskLink>,
     pub freshness: Freshness,
     pub rows: Vec<Row>,
     pub next: Option<u64>,
@@ -2780,6 +2789,27 @@ pub(crate) fn appkit_incident_fixture(query: &Query, fixture: &Value, cleared: b
     report
 }
 
+fn task_duration(entry: &Value) -> String {
+    let Some(millis) = entry["duration"]["milliseconds"].as_u64() else {
+        return "not reported".into();
+    };
+    let elapsed = match millis {
+        0..60_000 => format!("{}s", millis / 1_000),
+        60_000..3_600_000 => format!("{}m{:02}s", millis / 60_000, millis % 60_000 / 1_000),
+        _ => format!("{}h {}m", millis / 3_600_000, millis % 3_600_000 / 60_000),
+    };
+    let elapsed = if entry["duration"]["running"] == true {
+        format!("{elapsed} so far, running")
+    } else {
+        elapsed
+    };
+    if entry["duration"]["resumed"] == true {
+        format!("{elapsed}, resumed, includes idle time")
+    } else {
+        elapsed
+    }
+}
+
 fn provider_limit_rows(query: &Query, value: &Value, now: u64) -> Vec<Row> {
     if matches!(query.view, View::Overview | View::Usage) {
         quota_rows(&value["quota"], now)
@@ -2798,9 +2828,18 @@ fn quota_rows(quota: &Value, now: u64) -> Vec<Row> {
         .zip(labels)
         .map(|(provider, (label, account))| {
             let status = wording::provider_limit_status(provider, now, utc_timestamp);
+            let success = (text(provider, "status") == Some("available"))
+                .then(|| provider["updatedAt"].as_u64())
+                .flatten()
+                .filter(|at| *at > 0 && *at <= now)
+                .map(|at| format!("Last successful read {}", utc_timestamp(at)));
             let mut provider_row = row(
                 label,
-                status.map(|status| status.message).into_iter().collect(),
+                status
+                    .map(|status| status.message)
+                    .into_iter()
+                    .chain(success)
+                    .collect(),
             );
             provider_row.quota = Some(QuotaProvider {
                 account,
@@ -2904,6 +2943,8 @@ fn ledger_with_offset(value: &Value, now: u64, range: LedgerRange, period_offset
         models,
     }
 }
+
+const ESTIMATE_NOTE: &str = "estimate · not a bill";
 
 fn spend_note(metrics: &Value) -> Option<String> {
     let cost = spend(metrics);
@@ -3185,7 +3226,10 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
             report.summary = Some(ReportSummary {
                 primary_caption: "Total spend".into(),
                 primary_value: overview_ledger.cost.label(),
-                primary_note: overview_ledger.coverage.map(|cov| cov.label()),
+                primary_note: Some(overview_ledger.coverage.map_or_else(
+                    || ESTIMATE_NOTE.to_owned(),
+                    |cov| format!("{ESTIMATE_NOTE} · {}", cov.label()),
+                )),
                 secondary_caption: "Recorded steps".into(),
                 secondary_value: overview_ledger
                     .steps
@@ -3404,6 +3448,23 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                                 Some("partial") => lines.push("Partial attribution".into()),
                                 Some("unattributed") => lines.push("Unattributed usage".into()),
                                 _ => {}
+                            }
+                        }
+                        if query.view == View::Tasks && text(dimensions, "sessionID").is_some() {
+                            lines.push(format!("Duration: {}", task_duration(entry)));
+                            let owner = &entry["owner"];
+                            let id = text(owner, "sessionID");
+                            if let Some(id) = id {
+                                let name = text(owner, "title").filter(|title| !title.is_empty()).unwrap_or(id);
+                                lines.push(format!("Owner: {name}"));
+                            }
+                            if let Some(session) = text(dimensions, "sessionID") {
+                                report.task_links.push(TaskLink {
+                                    session: session.into(),
+                                    owner: id
+                                        .filter(|_| owner["title"].is_string())
+                                        .map(str::to_owned),
+                                });
                             }
                         }
                         for (key, label) in [
@@ -4041,6 +4102,104 @@ mod tests {
     }
 
     #[test]
+    fn usage_task_rows_read_their_duration_as_finished_running_or_not_reported() {
+        let report = present(
+            &Query {
+                view: View::Tasks,
+                ..Query::default()
+            },
+            &serde_json::json!({"status":"ready","breakdown":{"total":{},"rows":[
+                {"label":"Done","dimensions":{"group":"task","sessionID":"ses_done"},"duration":{"milliseconds":3_900_000,"running":false}},
+                {"label":"Busy","dimensions":{"group":"task","sessionID":"ses_busy"},"duration":{"milliseconds":65_000,"running":true}},
+                {"label":"Untimed","dimensions":{"group":"task","sessionID":"ses_old"}},
+                {"label":"Main","dimensions":{"group":"task","attribution":"unattributed"}}
+            ]}}),
+            0,
+        );
+        assert_eq!(report.rows[0].label, "Total (inclusive)");
+        let durations = report
+            .rows
+            .iter()
+            .skip(1)
+            .map(|row| row.lines.iter().find(|line| line.starts_with("Duration")))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            durations,
+            [
+                Some(&"Duration: 1h 5m".to_owned()),
+                Some(&"Duration: 1m05s so far, running".to_owned()),
+                Some(&"Duration: not reported".to_owned()),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_task_rows_name_the_owner_and_link_it_only_while_it_exists() {
+        let report = present(
+            &Query {
+                view: View::Tasks,
+                ..Query::default()
+            },
+            &serde_json::json!({"status":"ready","breakdown":{"total":{},"rows":[
+                {"label":"Kept","dimensions":{"group":"task","sessionID":"ses_kept"},"duration":{"milliseconds":65_000,"running":false,"resumed":true},"owner":{"sessionID":"ses_owner","title":"Release run"}},
+                {"label":"Orphan","dimensions":{"group":"task","sessionID":"ses_orphan"},"owner":{"sessionID":"ses_gone"}}
+            ]}}),
+            0,
+        );
+        let lines = report
+            .rows
+            .iter()
+            .flat_map(|row| &row.lines)
+            .filter(|line| line.starts_with("Owner") || line.starts_with("Duration"))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "Duration: 1m05s, resumed, includes idle time",
+                "Owner: Release run",
+                "Duration: not reported",
+                "Owner: ses_gone",
+            ]
+        );
+        assert_eq!(
+            report.task_links,
+            [
+                TaskLink {
+                    session: "ses_kept".into(),
+                    owner: Some("ses_owner".into()),
+                },
+                TaskLink {
+                    session: "ses_orphan".into(),
+                    owner: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_healthy_provider_shows_its_last_successful_read() {
+        let value = serde_json::json!({"status":"ready","asOf":100000,"quota":{"status":"ready","providers":[
+            {"providerID":"fixture","source":"provider_api","status":"available","updatedAt":6000,"windows":[{"unit":"percent","used":20}]}
+        ]}});
+        let report = present(
+            &Query {
+                view: View::Usage,
+                ..Query::default()
+            },
+            &value,
+            100000,
+        );
+        assert!(
+            report.rows[0]
+                .lines
+                .iter()
+                .any(|line| line == "Last successful read 1970-01-01 00:00:06 UTC")
+        );
+    }
+
+    #[test]
     fn usage_stale_provider_displays_last_success_not_failure_time() {
         let value = json!({"status":"ready","asOf":100000,"quota":{"status":"ready","providers":[
             {"providerID":"fixture","source":"provider_api","status":"stale","updatedAt":5000,"windows":[{"unit":"percent","used":45}]}
@@ -4394,6 +4553,19 @@ mod tests {
         assert_eq!(ledger.steps, Some(6));
         assert_eq!(ledger.tokens.as_deref(), Some("≥1.4M input · ≥98K output"));
         assert_eq!(ledger.cost.label(), "$1.58 recorded");
+        assert_eq!(
+            report
+                .summary
+                .as_ref()
+                .and_then(|summary| summary.primary_note.clone()),
+            Some(format!(
+                "estimate · not a bill · {}",
+                ledger
+                    .coverage
+                    .expect("the ledger reports coverage")
+                    .label()
+            ))
+        );
         assert_eq!(ledger.days.len(), 7);
         assert_eq!(ledger.days[0].date, day(6));
         assert_eq!(ledger.days[6].date, day(0));

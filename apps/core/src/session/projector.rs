@@ -137,6 +137,9 @@ pub(crate) fn append(tx: &mut Write<'_>, event: &NewEvent) -> Result<Event, Erro
     };
     let decoded = decode_record(&event, "new Session event").map_err(|error| tx.reject(error))?;
     fold_decoded(tx, &event, decoded).map_err(|error| tx.reject(error))?;
+    if event.type_.as_str() == Some("session.task.updated.1") {
+        super::orchestration::end_task_goal(tx, &event).map_err(|error| tx.reject(error))?;
+    }
     Ok(event)
 }
 
@@ -205,6 +208,9 @@ pub(crate) fn append_with_metadata(
         decode_record(&event, "new Session event").map_err(|error| tx.reject(error))?;
     decoded.0.metadata = Some(metadata);
     fold_decoded(tx, &event, decoded).map_err(|error| tx.reject(error))?;
+    if event.type_.as_str() == Some("session.task.updated.1") {
+        super::orchestration::end_task_goal(tx, &event).map_err(|error| tx.reject(error))?;
+    }
     Ok(event)
 }
 

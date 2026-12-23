@@ -83,8 +83,12 @@ pub(super) async fn create(
     if agent.as_ref().and_then(LosslessString::as_str) == Some("decision") {
         return Err(rejected());
     }
-    let model =
-        model(input.model)?.or_else(|| parent.as_ref().and_then(|parent| parent.model.clone()));
+    let model = model(input.model)?.or_else(|| {
+        parent
+            .as_ref()
+            .and_then(|parent| parent.model.clone())
+            .map(crate::session::persistent::automatic)
+    });
     if !shared.parent && model.as_ref().is_some_and(|model| model.profile.is_some()) {
         return Err(rejected());
     }
@@ -214,7 +218,7 @@ pub(super) async fn generate(
             .await
             .map_err(|_| rejected())?
     } else {
-        services(shared, host)?
+        services(shared, host).await?
     };
     let prompt = wire::read_text(input.prompt).map_err(|_| rejected())?;
     let cancellation = context
@@ -252,7 +256,7 @@ pub(super) async fn command(
             .await
             .map_err(|_| rejected())?
     } else {
-        services(shared, host)?
+        services(shared, host).await?
     };
     let request = request(id, input.message, input.input, false)?;
     let name = wire::read_text(input.command).map_err(|_| rejected())?;
@@ -310,8 +314,8 @@ pub(super) async fn synthetic(
     Ok(admission(admitted))
 }
 
-fn services(shared: &Shared, host: &SessionHost) -> Result<SessionServices, v6::FailureCode> {
-    let services = shared.services().map_err(|_| rejected())?;
+async fn services(shared: &Shared, host: &SessionHost) -> Result<SessionServices, v6::FailureCode> {
+    let services = shared.services().await.map_err(|_| rejected())?;
     if services.runner.location() != &host.location || services.generate.location != host.location {
         return Err(rejected());
     }

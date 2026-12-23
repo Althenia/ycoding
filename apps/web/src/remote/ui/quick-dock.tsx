@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, untrack, type JSX } from "solid-js"
+import type { RemoteStore } from "../store"
 import { isServer } from "solid-js/web"
 import { isRemoteSessionActionAuthorized } from "../../../../shared/src/remote/session-actions"
 import { Icon, type IconName } from "../../ui/icon"
@@ -61,7 +62,7 @@ export function macAccessStatusLabel(
 }
 
 export function QuickSettings(props: {
-  readonly scopeLabel?: string
+  readonly goalText?: string
   readonly goalLabel: string
   readonly agentLabel: string
   readonly reasoningLabel: string
@@ -74,17 +75,94 @@ export function QuickSettings(props: {
     <QuickAction icon="settings" label="All settings" run={() => props.jump(49)} more />
     <h3>Workspace defaults</h3>
     <SessionDefaultSwitches />
-    <Show when={props.scopeLabel}>{(scope) => <p class="companion__note">{`Goal, agent and reasoning apply to ${scope()}.`}</p>}</Show>
-    <QuickAction icon="target" label={`Goal · ${props.goalLabel}`} run={() => props.jump(76)} more />
+    <QuickAction icon="target" label={props.goalText ?? `Goal · ${props.goalLabel}`} run={() => props.jump(76)} more />
     <QuickAction icon="user" label={props.agentLabel} run={props.onOpenAgent} more />
     <QuickAction icon="cpu" label={`Reasoning · ${props.reasoningLabel}`} run={() => props.jump(35)} more />
     <h3>Preferences</h3>
     <QuickAction icon="audio-lines" label="Voice & audio" run={() => props.jump(56)} more />
-    <QuickAction icon="crosshair" label="Live Control" run={() => props.jump(58)} more />
+    <QuickAction icon="pointer" label="Live Control" run={() => props.jump(58)} more />
     <QuickAction icon="shield" label="Privacy & permissions" run={() => props.jump(61)} more />
     <h3>On this Mac</h3>
     <QuickAction icon="monitor" label={macAccessStatusLabel(props.macMachine, props.macCapabilities)} run={() => props.jump(115)} more />
   </>
+}
+
+type Removal = {
+  readonly token: symbol
+  readonly id: string
+  readonly generation: number
+  readonly phase: "removing" | "removed" | "restoring"
+  readonly undo: boolean
+}
+
+const removals = new WeakMap<RemoteStore, ReturnType<typeof createRemovals>>()
+
+function createRemovals(store: RemoteStore) {
+  const [removal, setRemoval] = createSignal<Removal>()
+  const [error, setError] = createSignal("")
+  let account = store.container.state.owner?.id
+  let device = store.container.state.activeDeviceID
+  store.container.subscribe(() => {
+    const nextAccount = store.container.state.owner?.id
+    const nextDevice = store.container.state.activeDeviceID ?? device
+    if (nextAccount === account && nextDevice === device) return
+    account = nextAccount
+    device = nextDevice
+    setRemoval(undefined)
+    setError("")
+  })
+  const busy = () => removal() !== undefined && removal()?.phase !== "removed"
+  const restore = async (entry: Removal) => {
+    setError("")
+    setRemoval({ ...entry, phase: "restoring", undo: false })
+    const result = await store.archiveSession(entry.id, false)
+    if (removal()?.token !== entry.token) return
+    if (result.status === "ok") {
+      setRemoval(undefined)
+      return
+    }
+    setError(result.message)
+    setRemoval({ ...entry, phase: "removed", undo: false })
+  }
+  return {
+    removal,
+    error,
+    busy,
+    remove: async (id: string) => {
+      if (busy()) return
+      const previous = removal()
+      const token = Symbol()
+      setError("")
+      setRemoval({ token, id, generation: store.container.state.generation, phase: "removing", undo: false })
+      const result = await store.archiveSession(id, true, { removed: true })
+      const current = removal()
+      if (current?.token !== token) return
+      if (result.status !== "ok") {
+        setError(result.message)
+        setRemoval(previous)
+        return
+      }
+      if (current.undo) return restore(current)
+      setRemoval({ ...current, phase: "removed" })
+    },
+    undo: async () => {
+      const current = removal()
+      if (!current || current.phase === "restoring") return
+      if (current.phase === "removed") return restore(current)
+      setRemoval({ ...current, undo: true })
+    },
+    forget: () => {
+      if (!busy()) setRemoval(undefined)
+    },
+  }
+}
+
+export function quickRemovals(store: RemoteStore) {
+  const known = removals.get(store)
+  if (known) return known
+  const created = createRemovals(store)
+  removals.set(store, created)
+  return created
 }
 
 export function QuickSessions(props: {
@@ -97,27 +175,22 @@ export function QuickSessions(props: {
   readonly connected: boolean
 }) {
   const remote = useRemote()
-  const [pendingRemoved, setPendingRemoved] = createSignal<readonly string[]>([])
-  const [undoTarget, setUndoTarget] = createSignal<string>()
-  const [pending, setPending] = createSignal(false)
-  const [error, setError] = createSignal("")
+  const removals = quickRemovals(remote.store)
+  const pendingRemoved = () => removals.removal()?.phase === "removing" ? [removals.removal()!.id] : []
+  const undoTarget = () => removals.removal()?.id
+  const pending = removals.busy
+  const error = removals.error
   const [history, setHistory] = createSignal<readonly MeetingRecentItem[]>([])
   const listNotice = () => remote.state().sessionListNotice || (remote.state().sessionListStatus === "error" ? "Could not load Sessions." : "")
   const readOnly = () => !props.connected || remote.state().sessionRowsStale || remote.state().sessionListStatus === "error"
   const sessions = createMemo(() => remote.state().sessions.filter((row) => !row.archived && !row.removed && !row.parentID && !pendingRemoved().includes(row.id)))
   let active = true
-  let scopeRevision = 0
-  onCleanup(() => { active = false; scopeRevision += 1 })
+  onCleanup(() => { active = false })
   const historyKey = createMemo(() => {
     const scope = remote.scope()
     return scope && props.workspace && props.connected ? `${scope.deviceID}\n${scope.generation}\n${props.workspace}` : ""
   })
   createEffect(on(historyKey, key => {
-    scopeRevision += 1
-    setPendingRemoved([])
-    setUndoTarget(undefined)
-    setPending(false)
-    setError("")
     setHistory([])
     const scope = remote.scope()
     const workspace = props.workspace
@@ -125,15 +198,15 @@ export function QuickSessions(props: {
     void props.meetings.listRecent(scope, workspace).then(items => { if (active && historyKey() === key) setHistory(items) })
   }))
   createEffect(() => {
-    const target = undoTarget()
-    if (!target || pendingRemoved().includes(target)) return
-    const row = remote.state().sessions.find((entry) => entry.id === target)
+    const removal = removals.removal()
+    if (removal?.phase !== "removed") return
+    const row = remote.state().sessions.find((entry) => entry.id === removal.id)
     if (row && !row.archived && !row.removed) {
-      setUndoTarget(undefined)
+      removals.forget()
       return
     }
-    if (!row && remote.state().sessionListStatus === "ready") {
-      setUndoTarget(undefined)
+    if (!row && remote.state().sessionListStatus === "ready" && removal.generation === remote.state().generation) {
+      removals.forget()
     }
   })
   const reopen = async (item: MeetingRecentItem) => {
@@ -143,22 +216,9 @@ export function QuickSessions(props: {
     const opened = await props.meetings.openRecent(scope, workspace, item)
     if (active && opened) props.recap()
   }
-  const archive = async (id: string, hide: boolean) => {
-    if (pending() || !props.connected || !isRemoteSessionActionAuthorized(hide ? "archive" : "unarchive")) return
-    const revision = scopeRevision
-    setPending(true)
-    setError("")
-    if (hide) setPendingRemoved(ids => [...ids, id])
-    const result = await remote.store.archiveSession(id, hide, hide ? { removed: true } : undefined)
-    if (!active || revision !== scopeRevision) return
-    if (hide) setPendingRemoved(ids => ids.filter(entry => entry !== id))
-    if (result.status !== "ok") {
-      setError(result.message)
-      setPending(false)
-      return
-    }
-    setUndoTarget(hide ? id : undefined)
-    setPending(false)
+  const remove = (id: string) => {
+    if (!props.connected || !isRemoteSessionActionAuthorized("archive")) return
+    void removals.remove(id)
   }
   return <>
     <QuickAction icon="messages-square" label="Session library" run={props.library} more />
@@ -171,9 +231,9 @@ export function QuickSessions(props: {
     <Show when={sessions().length === 0 && remote.state().sessionListStatus === "loading"}><p class="companion__note" role="status">Gathering your Sessions…</p></Show>
     <For each={sessions()}>{row => <div class="quick-dock__session">
       <button type="button" class="quick-dock__row" disabled={readOnly()} aria-current={row.id === remote.state().activeSessionID ? "page" : undefined} onClick={() => props.open(row.id)}><Icon name="message-square" size={17} /><span>{row.title}</span></button>
-      <button type="button" class="rl-icon" disabled={pending() || readOnly() || !isRemoteSessionActionAuthorized("archive")} aria-label={`Remove ${row.title} from Sessions`} onClick={() => void archive(row.id, true)}><Icon name="trash" size={16} /></button>
+      <button type="button" class="rl-icon" disabled={pending() || readOnly() || !isRemoteSessionActionAuthorized("archive")} aria-label={`Remove ${row.title} from Sessions`} onClick={() => remove(row.id)}><Icon name="trash" size={16} /></button>
     </div>}</For>
-    <Show when={undoTarget()}>{id => <button type="button" class="button button--secondary quick-dock__undo" disabled={pending() || !props.connected || !isRemoteSessionActionAuthorized("unarchive")} onClick={() => void archive(id(), false)}><Icon name="undo" size={18} />Undo removal</button>}</Show>
+    <Show when={undoTarget()}><button type="button" class="button button--secondary quick-dock__undo" disabled={removals.removal()?.phase === "restoring" || !props.connected || !isRemoteSessionActionAuthorized("unarchive")} onClick={() => void removals.undo()}><Icon name="undo" size={18} />Undo removal</button></Show>
     <h3>Meetings</h3>
     <Show when={props.meetings.recentError()}>{message => <p role="alert">{message()}</p>}</Show>
     <For each={history()}>{entry => <QuickAction icon="file-text" label={entry.title} disabled={!props.connected} run={() => void reopen(entry)} />}</For>

@@ -55,6 +55,7 @@ const POLL_BATCH_LIMIT: usize = 16;
 const FRAME_PADDING: u64 = 0x00;
 const FRAME_RESET_STREAM: u64 = 0x04;
 const FRAME_STOP_SENDING: u64 = 0x05;
+const CONTROL_STREAM_ID: u64 = 0;
 const FRAME_STREAM_FIRST: u64 = 0x08;
 const FRAME_STREAM_LAST: u64 = 0x0f;
 const FRAME_MAX_DATA: u64 = 0x10;
@@ -1083,6 +1084,9 @@ impl State {
     }
 
     fn push_stop_sending(&mut self, id: u64, code: u64) {
+        if id == CONTROL_STREAM_ID {
+            return;
+        }
         let mut buf = BytesMut::with_capacity(17);
         put_varint(&mut buf, FRAME_STOP_SENDING);
         put_varint(&mut buf, id);

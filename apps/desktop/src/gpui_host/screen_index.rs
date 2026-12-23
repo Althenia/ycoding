@@ -12,7 +12,6 @@ use super::{Action as HostAction, Desktop, Pane, Root, column, icons, motion, sh
 use crate::management;
 use crate::presentation::ShellPalette;
 use crate::ui::{Intent, Mode, Page, Settings};
-use crate::view::RailFilter;
 
 pub(super) const TOTAL_SCREENS: usize = 135;
 const REVIEW_SCHEMA_VERSION: u32 = 3;
@@ -998,8 +997,12 @@ pub(super) struct ReviewStore {
     scopes: BTreeMap<String, BTreeSet<usize>>,
     scope: String,
     pub review_at: Option<usize>,
+    pub decision: Option<usize>,
+    pub sidebar: Option<usize>,
     save_failed: bool,
     pending_workspace: Option<usize>,
+    pub(super) new_chat_location: bool,
+    pub(super) model_page: bool,
     pub index_open: bool,
     pub query: String,
     opener_focus: Option<FocusHandle>,
@@ -1030,8 +1033,12 @@ impl ReviewStore {
             scopes,
             scope,
             review_at: None,
+            decision: None,
+            sidebar: None,
             save_failed: false,
             pending_workspace: None,
+            new_chat_location: false,
+            model_page: false,
             index_open: false,
             query: String::new(),
             opener_focus: None,
@@ -1071,13 +1078,13 @@ impl ReviewStore {
 
     fn request_workspace(&mut self, id: usize) {
         self.pending_workspace =
-            matches!(id, 7..=12 | 39 | 73..=75 | 78..=80 | 82..=86).then_some(id);
+            matches!(id, 7..=12 | 39 | 73..=76 | 78..=80 | 82..=86).then_some(id);
     }
 
     pub(super) fn take_workspace(&mut self, state: &crate::ui::State) -> Option<usize> {
         use crate::ui::Read;
         match (self.pending_workspace?, state.page) {
-            (73..=75 | 78..=80, Page::Chat) => self.pending_workspace.take(),
+            (73..=76 | 78..=80, Page::Chat) => self.pending_workspace.take(),
             (7 | 82, Page::Projects) => self.pending_workspace.take(),
             (83..=86, Page::Projects) if !matches!(state.projects, Read::Loading) => {
                 self.pending_workspace.take()
@@ -1197,6 +1204,7 @@ impl Desktop {
         self.quick_panel = None;
         self.composer_menu = None;
         self.gallery.screen = None;
+        self.screen_index.decision = None;
         self.companion.page = companion_page_for_screen(id);
         if super::meeting::Screen::from_id(id).is_some() {
             self.open_meeting_screen(id, window, cx);
@@ -1228,7 +1236,7 @@ impl Desktop {
         {
             self.close_voice_lab(window, cx);
         }
-        if !matches!(id, 31..=33 | 43 | 48 | 115 | 116) {
+        if !matches!(id, 31..=33 | 43 | 48) {
             self.live.open_surface = None;
         }
         if file_destination(id).is_none() {
@@ -1237,7 +1245,7 @@ impl Desktop {
         if self.pane == Pane::Models && id != 35 {
             self.handle(HostAction::CloseModels, window, cx);
         }
-        if self.palette.is_open() && !matches!(id, 69 | 133) {
+        if self.palette.is_open() && id != 69 {
             self.close_palette(window, cx);
         }
         if self.atelier_switcher && id != 4 {
@@ -1254,7 +1262,19 @@ impl Desktop {
             self.reset_service_form();
             self.system_opener = None;
         }
+        if id == 116 && self.taken_over() {
+            self.access_card = None;
+            self.open_screen(id, window, cx);
+            cx.notify();
+            return;
+        }
         self.access_card = super::access::Card::for_screen(id, &self.state.connection);
+        if self.access_card == Some(super::access::Card::Pairing) {
+            self.read_remote_status();
+        }
+        if self.access_card == Some(super::access::Card::MacSetup) {
+            self.live_action(super::live_control::Action::RecheckAccess, window, cx);
+        }
         if self.access_card.is_some() {
             self.dispatch(Intent::Show(Page::Settings));
             cx.notify();
@@ -1291,6 +1311,10 @@ impl Desktop {
                 3 => crate::atelier::View::Timeline,
                 _ => crate::atelier::View::Focus,
             });
+            if id == 2 {
+                self.board
+                    .select_scope(super::atelier::board::Scope::Prompt);
+            }
             self.sync_evidence_tab();
             self.pane = Pane::Transcript;
             if reset.close_left_sessions && self.reading.left {
@@ -1339,32 +1363,9 @@ impl Desktop {
             49..=63 => {
                 self.open_settings_page(id, window, cx);
             }
-            69 | 133 => {
+            69 => {
                 if !self.palette.is_open() {
                     self.toggle_palette(window, cx);
-                }
-            }
-            70 => {
-                if self.state.chat.session.is_some() {
-                    if self.state.page != Page::Chat {
-                        self.dispatch(Intent::Show(Page::Chat));
-                    }
-                    self.pane = Pane::Transcript;
-                    self.handle_companion(
-                        super::companion::Action::Show(crate::companion::Tab::Activity),
-                        window,
-                        cx,
-                    );
-                    self.notice = Some(
-                        "Showing Session activity feed. No notifications were marked read.".into(),
-                    );
-                } else {
-                    self.rail_filter = RailFilter::Waiting;
-                    if !self.atelier_switcher {
-                        self.handle(HostAction::ToggleSwitcher, window, cx);
-                    }
-                    self.notice =
-                        Some("No active Session; showing Sessions waiting for attention.".into());
                 }
             }
             71 => {
@@ -1372,27 +1373,25 @@ impl Desktop {
             }
             72 => {
                 self.dispatch(Intent::Show(Page::Workspaces));
+                self.screen_index.new_chat_location = true;
             }
-            73..=75 | 78..=80 => {
+            73..=76 | 78..=80 => {
                 if self.state.page != Page::Chat && self.state.chat.session.is_some() {
                     self.screen_index.request_workspace(id);
                     self.dispatch(Intent::Show(Page::Chat));
                 } else {
+                    if id == 76 && self.state.chat.session.is_some() {
+                        self.goal_command(String::new(), window, cx);
+                    }
                     self.open_session_screen(id, window, cx);
                 }
-            }
-            76 => {
-                if self.state.page != Page::Chat {
-                    self.dispatch(Intent::Show(Page::Chat));
-                }
-                self.pane = Pane::Transcript;
-                self.goal_command(String::new(), window, cx);
             }
             77 => {
                 if self.state.page != Page::Chat {
                     self.dispatch(Intent::Show(Page::Chat));
                 }
                 self.handle(HostAction::Pane(Pane::Models), window, cx);
+                self.screen_index.model_page = true;
             }
             81 => {
                 self.dispatch(Intent::Show(Page::Workspaces));
@@ -1405,70 +1404,28 @@ impl Desktop {
             87 => {
                 self.open_office();
             }
-            89..=93 => {
+            88..=93 => {
                 if self.state.page != Page::Chat {
                     self.dispatch(Intent::Show(Page::Chat));
                 }
                 self.pane = Pane::Transcript;
-                if let Some((key, is_review)) = super::requests::request_key_for_screen(
+                self.screen_index.decision = Some(id);
+                if let Some((key, _)) = super::requests::request_key_for_screen(
                     &self.state,
                     &self.sent_requests,
                     &self.sent_child_answers,
                     id,
-                ) {
-                    if is_review {
-                        self.handle_companion(
-                            super::companion::Action::Show(crate::companion::Tab::Review),
-                            window,
-                            cx,
-                        );
-                        self.open_inspector_review(key, window, cx);
-                    } else {
-                        self.open_request(key, window, cx);
-                    }
-                    self.notice = Some(
-                        "Opened pending decision for inspection. No decision or recovery action was submitted."
-                            .into(),
-                    );
-                } else {
-                    self.handle_companion(
-                        super::companion::Action::Show(crate::companion::Tab::Review),
-                        window,
-                        cx,
-                    );
-                    let kind_label = match id {
-                        89 => "agent question",
-                        90 => "structured request",
-                        91 => "guardrail decision",
-                        92 => "access request",
-                        93 => "restart recovery item",
-                        _ => "decision",
-                    };
-                    self.notice = Some(format!(
-                        "No pending {kind_label} to open. Showing Review queue; no decision was triggered."
-                    ));
+                )
+                .filter(|_| id != 88)
+                {
+                    self.open_request(key, window, cx);
                 }
             }
-            94 => {
+            super::decision_history::SCREEN_ID => {
                 if self.state.page != Page::Chat {
                     self.dispatch(Intent::Show(Page::Chat));
                 }
-                self.pane = Pane::Transcript;
-                const GUARDRAILS: &str = "Guardrail decisions";
-                if !self.companion.expanded.contains(&GUARDRAILS) {
-                    self.companion.expanded.push(GUARDRAILS);
-                }
-                self.handle_companion(
-                    super::companion::Action::Show(crate::companion::Tab::Context),
-                    window,
-                    cx,
-                );
-                if self.state.chat.session.is_none() {
-                    self.notice = Some(
-                        "Open a Session to inspect its Guardrail decision history in Context."
-                            .into(),
-                    );
-                }
+                self.open_decision_history();
             }
             95 => {
                 self.open_settings_page(55, window, cx);
@@ -1477,26 +1434,19 @@ impl Desktop {
                     window,
                     cx,
                 );
+                self.screen_index.decision = Some(id);
             }
             101..=111 => {
                 self.open_management_screen(id, window, cx);
-            }
-            115 | 116 => {
-                self.open_screen(id, window, cx);
             }
             id if super::component_states::SCREENS.contains(&id) => {
                 self.system = None;
                 self.management_console.open = None;
                 self.gallery.screen = Some(id);
             }
-            135 => self.open_settings_page(49, window, cx),
-            134 => {
-                self.dispatch(Intent::Show(Page::Chat));
-                self.set_atelier_view(crate::atelier::View::Focus);
-                self.pane = Pane::Transcript;
-            }
             _ => {}
         }
+        self.screen_index.sidebar = matches!(id, 82..=86 | 96..=100).then_some(id);
         cx.notify();
     }
 
@@ -1885,6 +1835,214 @@ impl Desktop {
             .into_any_element()
     }
 
+    pub(super) fn sidebar_screen(&self) -> Option<usize> {
+        if self.state.page == Page::Usage {
+            return Some(usage_screen(self.state.usage_query.view));
+        }
+        self.screen_index.sidebar.filter(|id| match id {
+            82..=86 => self.state.page == Page::Projects,
+            _ => self.state.page == Page::Chat && self.companion_page(),
+        })
+    }
+
+    pub(super) fn decision_page(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut App,
+        palette: ShellPalette,
+    ) -> gpui::Stateful<gpui::Div> {
+        let title = entry(id).map_or("Team review", |entry| entry.label);
+        let rail = self.pages_rail(id, window, cx, palette);
+        let items = self
+            .state
+            .connection
+            .revision()
+            .and_then(|revision| {
+                crate::view::visible(&self.state.chat.requests, Some(revision)).map(|requests| {
+                    requests
+                        .iter()
+                        .filter(|item| {
+                            !crate::view::is_suppressed_recovery_question(item, requests)
+                        })
+                        .map(|item| {
+                            (
+                                crate::view::RequestKey::new(revision, item),
+                                crate::view::request_header(item, None, None),
+                                item.title.clone(),
+                                asker(&self.state, &item.owner_session_id),
+                                if item.is_question_form() {
+                                    super::icons::Icon::Help
+                                } else {
+                                    request_glyph(&item.kind)
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
+        let open = self.request.is_some() && id != 88;
+        let mut body = column()
+            .w_full()
+            .max_w(px(760.))
+            .mx_auto()
+            .px(px(40.))
+            .py(px(36.))
+            .gap(px(20.))
+            .child(v3_head("Decisions & recovery", title, palette));
+        if open {
+            if let Some(item) = self.request.as_ref().map(|editor| editor.item.clone()) {
+                body = body.child(
+                    div()
+                        .debug_selector(|| "decision-asker".into())
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .pb(px(12.))
+                        .border_b_1()
+                        .border_color(rgb(palette.divider))
+                        .child(super::icons::icon(
+                            super::icons::Icon::Clock,
+                            18.,
+                            palette.accent_graphic,
+                        ))
+                        .child(
+                            column()
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.ink))
+                                        .child(asker(&self.state, &item.owner_session_id)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(palette.secondary_ink))
+                                        .child(waiting_for(super::shell::now_ms(), item.created)),
+                                ),
+                        ),
+                );
+                if matches!(
+                    item.kind,
+                    crate::ui::RequestKind::Review(crate::ui::ReviewKind::Recovery)
+                ) {
+                    let question = if item.title.is_empty() {
+                        "Continue the interrupted run?".to_owned()
+                    } else {
+                        crate::view::safe_text(&item.title)
+                    };
+                    body = body.child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child(question),
+                    );
+                }
+            }
+            body = body.child(self.request_panel(window, cx));
+        } else if id == 88 && !items.is_empty() {
+            for (index, (key, header, detail, asker, glyph)) in items.into_iter().enumerate() {
+                let question = if detail.is_empty() {
+                    crate::view::safe_text(&header)
+                } else {
+                    crate::view::safe_text(&detail)
+                };
+                let origin = format!("{asker} \u{b7} {}", crate::view::safe_text(&header));
+                let sender = self.sender.clone();
+                body = body.child(
+                    crate::gpui_view::action_button_with_body(
+                        format!("decision-row-{index}"),
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(super::icons::icon(glyph, 18., palette.accent_graphic))
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        div().text_color(rgb(palette.ink)).child(question.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(palette.secondary_ink))
+                                            .child(origin.clone()),
+                                    ),
+                            )
+                            .child(super::settings_pages::chevron_right(
+                                16.,
+                                palette.secondary_ink,
+                            )),
+                        format!("{question}. {origin}"),
+                        None,
+                        Rc::new(move || {
+                            let _ = sender.try_send(HostAction::OpenRequest(key.clone()));
+                        }),
+                    )
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(palette.divider)),
+                );
+            }
+        } else {
+            let empty = if id == 88 {
+                "No pending reviews.".to_string()
+            } else {
+                format!("No pending {}.", title.to_lowercase())
+            };
+            body = body.child(div().text_color(rgb(palette.secondary_ink)).child(empty));
+        }
+        let mut actions = div().flex().flex_wrap().gap(px(8.));
+        for (key, label, target) in [
+            ("decision-all", "All requests", 88),
+            ("decision-history", "Decision history", 94),
+        ] {
+            if target == id {
+                continue;
+            }
+            let sender = self.sender.clone();
+            actions = actions.child(
+                crate::gpui_view::action_button_with_body(
+                    key.into(),
+                    div().child(label),
+                    label.into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = sender.try_send(HostAction::OpenScreen(target));
+                    }),
+                )
+                .px(px(12.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(rgb(palette.sheet))
+                .border_1()
+                .border_color(rgb(palette.divider)),
+            );
+        }
+        body = body.child(actions);
+        div()
+            .id(format!("decision-page-{id}"))
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .children(rail)
+            .child(
+                div()
+                    .id("decision-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+    }
+
     pub(super) fn screen_review_bar(&self, palette: ShellPalette) -> Option<AnyElement> {
         let current = self.screen_index.review_at?;
         let item = entry(current)?;
@@ -2017,10 +2175,105 @@ impl Desktop {
     }
 }
 
+pub(super) fn v3_head(
+    kicker: &str,
+    title: impl Into<gpui::SharedString>,
+    palette: ShellPalette,
+) -> gpui::Div {
+    column()
+        .gap(px(8.))
+        .child(
+            div()
+                .font_family(crate::fonts::MONO_FAMILY)
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(kicker.to_uppercase()),
+        )
+        .child(
+            div()
+                .text_size(px(28.))
+                .line_height(px(34.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.ink))
+                .child(title.into()),
+        )
+}
+
+fn usage_screen(view: crate::usage::View) -> usize {
+    use crate::usage::View;
+    match view {
+        View::Overview => 117,
+        View::Models => 118,
+        View::Daily => 119,
+        View::Hourly => 120,
+        View::Monthly => 121,
+        View::Sessions => 122,
+        View::Projects => 123,
+        View::Stats => 124,
+        View::Agents => 125,
+        View::Prompts => 126,
+        View::Tasks => 127,
+        View::Incidents => 128,
+        View::Usage => 129,
+    }
+}
+
+fn asker(state: &crate::ui::State, session: &str) -> String {
+    let child = crate::view::visible(&state.team, state.connection.revision()).and_then(|team| {
+        team.children
+            .iter()
+            .find(|child| child.session_id == session)
+    });
+    if let Some(child) = child {
+        let title = crate::view::safe_text(&child.title);
+        return match &child.agent {
+            Some(agent) => format!("{} \u{b7} {title}", crate::view::safe_text(agent)),
+            None => title,
+        };
+    }
+    let listed = match &state.sessions {
+        crate::ui::Read::Ready(page) => page.value.items.iter().find(|row| row.id == session),
+        _ => None,
+    };
+    listed
+        .or(state.chat.session.as_ref().filter(|row| row.id == session))
+        .map_or_else(
+            || "Requester not reported".to_owned(),
+            |row| crate::view::safe_text(&row.title),
+        )
+}
+
+fn waiting_for(now: u64, created: Option<u64>) -> String {
+    const EPOCH_FLOOR: u64 = 1_000_000_000_000;
+    let Some(created) = created.filter(|at| *at >= EPOCH_FLOOR && *at <= now) else {
+        return "Waiting \u{b7} time not reported".into();
+    };
+    let seconds = (now - created) / 1000;
+    match seconds {
+        0..=59 => format!("Waiting \u{b7} {seconds}s"),
+        60..=3599 => format!("Waiting \u{b7} {}m {}s", seconds / 60, seconds % 60),
+        _ => format!(
+            "Waiting \u{b7} {}h {}m",
+            seconds / 3600,
+            seconds % 3600 / 60
+        ),
+    }
+}
+
+fn request_glyph(kind: &crate::ui::RequestKind) -> super::icons::Icon {
+    use crate::ui::{RequestKind as K, ReviewKind as R};
+    match kind {
+        K::Form(_) | K::Review(R::Form(_)) => super::icons::Icon::Lines,
+        K::Guardrail | K::Review(R::Guardrail) => super::icons::Icon::Eye,
+        K::Permission { .. } | K::Review(R::Permission { .. }) => super::icons::Icon::Folder,
+        K::Review(R::Recovery) => super::icons::Icon::Refresh,
+        _ => super::icons::Icon::Help,
+    }
+}
+
 fn companion_page_for_screen(id: usize) -> Option<crate::companion::Tab> {
     match id {
-        70 => Some(crate::companion::Tab::Activity),
-        88..=93 => Some(crate::companion::Tab::Review),
         97..=99 => Some(crate::companion::Tab::Changes),
         _ => None,
     }
@@ -2033,9 +2286,6 @@ fn companion_action_for_screen(id: usize) -> Option<super::companion::Action> {
         21 => Some(super::companion::Action::Show(
             crate::companion::Tab::Changes,
         )),
-        88 => Some(super::companion::Action::Show(
-            crate::companion::Tab::Review,
-        )),
         _ => None,
     }
 }
@@ -2045,11 +2295,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_usage_view_selects_its_own_sidebar_entry() {
+        for view in crate::usage::View::ALL {
+            let label = entry(usage_screen(view)).expect("usage screen");
+            assert_eq!(label.group, "Usage reports", "{view:?}");
+        }
+        let ids: std::collections::BTreeSet<_> = crate::usage::View::ALL
+            .into_iter()
+            .map(usage_screen)
+            .collect();
+        assert_eq!(ids, (117..=129).collect());
+    }
+
+    #[test]
     fn decision_file_and_notification_screens_open_as_full_pages() {
         use crate::companion::Tab;
-        assert_eq!(companion_page_for_screen(70), Some(Tab::Activity));
         for id in 88..=93 {
-            assert_eq!(companion_page_for_screen(id), Some(Tab::Review));
+            assert_eq!(companion_page_for_screen(id), None);
         }
         for id in 97..=99 {
             assert_eq!(companion_page_for_screen(id), Some(Tab::Changes));
@@ -2383,7 +2645,7 @@ mod tests {
     #[test]
     fn screen_index_companion_opens_wait_for_chat_transition_and_keep_close_gated() {
         use super::super::companion::{Action, PendingOpen};
-        for id in [14, 15, 40, 41, 16, 17, 21, 88] {
+        for id in [14, 15, 40, 41, 16, 17, 21] {
             let mut pending = PendingOpen::default();
             let action = companion_action_for_screen(id).expect("companion screen action");
             assert!(!pending.defer_if_awaiting(action.clone()));
@@ -2398,7 +2660,6 @@ mod tests {
                 (14 | 15 | 40 | 41, Action::OpenContextScreen(got)) => assert_eq!(got, id),
                 (16 | 17, Action::OpenUsageScreen(got)) => assert_eq!(got, id),
                 (21, Action::Show(crate::companion::Tab::Changes)) => {}
-                (88, Action::Show(crate::companion::Tab::Review)) => {}
                 (id, other) => panic!("unexpected action for screen {id}: {}", other_name(&other)),
             }
             assert!(pending.take_on_chat().is_none());
@@ -2413,5 +2674,23 @@ mod tests {
             super::super::companion::Action::OpenUsageScreen(_) => "OpenUsageScreen",
             _ => "Other",
         }
+    }
+
+    #[test]
+    fn a_decision_says_who_asks_and_how_long_without_inventing_either() {
+        let now = 1_765_526_400_000;
+        assert_eq!(
+            waiting_for(now, Some(now - 134_000)),
+            "Waiting \u{b7} 2m 14s"
+        );
+        assert_eq!(
+            waiting_for(now, Some(9)),
+            "Waiting \u{b7} time not reported"
+        );
+        assert_eq!(waiting_for(now, None), "Waiting \u{b7} time not reported");
+        assert_eq!(
+            asker(&crate::ui::State::default(), "ses_test"),
+            "Requester not reported"
+        );
     }
 }

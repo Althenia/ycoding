@@ -209,6 +209,7 @@
   .usage-head__actions { width: 100%; justify-content: space-between; gap: var(--yc-space-2); }
   .usage-head__actions .usage-toggle[aria-label="Usage range"] { flex: 1 0 100%; gap: var(--yc-space-5); }
   .usage-head__freshness { position: absolute; right: 0; top: var(--yc-space-1); }
+  .usage-head__freshness.usage-head__freshness--message { position: static; flex: 1 1 100%; white-space: normal; }
   .usage-provider { gap: var(--yc-space-2); }
   .usage-provider__freshness { margin-left: auto; }
   .usage-provider__windows { gap: var(--yc-space-2); }

@@ -21,12 +21,16 @@ beforeAll(async () => {
       )
     ) {
       browser = await launchBrowser(executable, 1440, 900)
+      const warm = await browser.openPage()
+      await warm.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
+      for (let load = 0; load < 150 && !await warm.evaluate(`!!document.querySelector('.top-bar__switcher')`, (value) => value === true); load++) await Bun.sleep(100)
+      await warm.close()
       return
     }
     await Bun.sleep(100)
   }
   throw new Error("Transcript stability fixture did not start")
-})
+}, 30_000)
 afterAll(async () => {
   await browser?.close()
   server?.kill()
@@ -290,6 +294,7 @@ test("a 150-Session window mounts bounded rows and keeps the reader anchored whi
     await wait(page, `window.remoteInventoryReport?.().rows === 200 && document.querySelectorAll('.sessions-table__row').length > 0`)
     const window150 = await page.evaluate(`({ mounted: document.querySelectorAll('.sessions-table__row').length, count: document.querySelector('.sessions-table').getAttribute('aria-rowcount'), indexes: [...document.querySelectorAll('.sessions-table__row')].slice(0, 2).map(row => row.getAttribute('aria-rowindex')) })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, mounted: (decodeNumber)(record["mounted"]), count: (decodeNullable(decodeString))(record["count"]), indexes: (decodeArray(decodeString))(record["indexes"]) } })
     expect(window150.mounted).toBeGreaterThan(0)
+    expect(await page.evaluate(`document.querySelectorAll('.sessions-table__row[data-enter]').length`, decodeNumber)).toBeGreaterThan(0)
     expect(window150.mounted).toBeLessThanOrEqual(50)
     expect(Number(window150.count)).toBe(await page.evaluate(`window.remoteInventoryReport().rows`, decodeNumber) + 1)
     expect(window150.indexes.every((value) => value !== null && Number(value) >= 2)).toBe(true)
@@ -396,7 +401,7 @@ for (const width of [1440, 390]) for (const theme of ["light", "dark"]) for (con
             const node = document.querySelector(selector)
             return node.scrollWidth > node.clientWidth + 1
           })
-          return { card: [card.x,card.y,card.width,card.height], overflow, x,y, hit: stop.contains(document.elementFromPoint(x,y)), focus: document.activeElement.matches('.composer__input'), radius: getComputedStyle(glow).getPropertyValue('--yc-glow-radius').trim(), travel: !!glow.querySelector('.composer-glow__ring'), motion: glow.getAnimations({subtree:true}).length }
+          return { card: [card.x,card.y,card.width,card.height], overflow, x,y, hit: stop.contains(document.elementFromPoint(x,y)), focus: document.activeElement.matches('.composer__input'), halo: JSON.stringify([getComputedStyle(glow, '::after').boxShadow, glow.getBoundingClientRect().toJSON()]), ring: getComputedStyle(glow).getPropertyValue('--yc-orbit-angle').trim(), moving: glow.getAnimations({subtree:true}).length, travel: !!glow.querySelector('.composer-glow__ring'), motion: glow.getAnimations({subtree:true}).length }
         })()`, decodeRecord)
         frames.push(result)
         if (output) await Bun.write(`${stem}-${ms}.png`, Buffer.from(await page.screenshot(), "base64"))
@@ -405,7 +410,7 @@ for (const width of [1440, 390]) for (const theme of ["light", "dark"]) for (con
       const initial = frames[0]!
       if (width === 1440 && theme === "dark" && !reduced) {
         await page.evaluate(`document.documentElement.dataset.animations = 'off'`)
-        await wait(page, `getComputedStyle(document.querySelector('.composer-glow')).getPropertyValue('--yc-glow-radius').trim() === '20px'`)
+        await wait(page, `document.querySelector('.composer-glow').getAnimations({subtree:true}).length === 0`)
         const still = await page.screenshot()
         if (output) await Bun.write(`${stem}-off.png`, Buffer.from(still, "base64"))
         const lift = await page.evaluate(`(async () => {
@@ -430,7 +435,10 @@ for (const width of [1440, 390]) for (const theme of ["light", "dark"]) for (con
       await wait(page, `!document.querySelector('.composer-glow, .mini-composer__interrupt')`)
       if (output) await Bun.write(`${stem}-idle.png`, Buffer.from(await page.screenshot(), "base64"))
       for (const frame of frames) expect(frame).toMatchObject({ card: initial.card, overflow: [], hit: true, focus: true, travel: false })
-      expect(frames.map(frame => frame.radius)).toEqual(reduced ? Array(5).fill("20px") : ["16px", "20px", "24px", "20px", "16px"])
+      expect(new Set(frames.map(frame => frame.halo)).size).toBe(1)
+      expect(String(initial.halo)).not.toContain('["none"')
+      expect(new Set(frames.map(frame => frame.ring)).size > 1).toBe(!reduced)
+      expect(frames.map(frame => frame.moving)).toEqual(Array(5).fill(reduced ? 0 : 1))
       if (reduced) expect(initial.motion).toBe(0)
     } finally { await page.close() }
   }, 30_000)

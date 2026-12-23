@@ -50,7 +50,7 @@ export async function sendPush(input: RelayPushSender & { readonly subscriptions
       ...("need" in input.event && input.event.need !== undefined ? { need: input.event.need } : {}),
       ...("sessionID" in input.event ? { sessionID: input.event.sessionID } : {}),
       ...("coordinatorSessionIDs" in input.event && input.event.coordinatorSessionIDs !== undefined ? { coordinatorSessionIDs: input.event.coordinatorSessionIDs } : {}),
-    })
+    }, subscription.projectFilters)
   const addressed = addressedSubscriptions(
     await Promise.all(subscriptions.map(async (subscription) => ({ id: await pushSubscriptionID(subscription.endpoint), value: subscription }))),
     input.event.audience,

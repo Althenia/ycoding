@@ -513,8 +513,8 @@ export function TeamView(props: {
       return <Modal class="overlay--dialog" label={item.kind === "cancel" ? "Cancel subagent" : "Kill shell"} returnFocus={item.trigger} onClose={() => { if (confirm()?.id === item.id && confirm()?.kind === item.kind) setConfirm(undefined) }}
         requestClose={(handoff) => { close = handoff }}>
       <div class="team-view__confirmation"><p>{item.kind === "cancel" ? `Cancel ${item.label}?` : `Kill ${item.label}?`}</p>
-        <div><button type="button" data-action="keep" onClick={() => close?.()}>Keep running</button>
-          <button type="button" data-action="confirm" disabled={working() !== undefined || !canConfirm()} onClick={() => { if (canConfirm()) runAction(item, () => item.kind === "cancel" ? props.onCancel(item.id) : props.onKillShell(item.id), () => close?.()) }}>
+        <div><button class="button button--secondary button--small" type="button" data-action="keep" onClick={() => close?.()}>Keep running</button>
+          <button class="button button--secondary button--small" type="button" data-action="confirm" disabled={working() !== undefined || !canConfirm()} onClick={() => { if (canConfirm()) runAction(item, () => item.kind === "cancel" ? props.onCancel(item.id) : props.onKillShell(item.id), () => close?.()) }}>
             {item.kind === "cancel" ? "Cancel subagent" : "Kill shell"}
           </button></div>
       </div>

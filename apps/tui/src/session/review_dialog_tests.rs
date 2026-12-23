@@ -2035,3 +2035,17 @@ fn decision_dock_stays_within_reading_track_on_wide_terminal() {
     ));
     assert!(matches!(app.modal, Modal::None));
 }
+
+#[test]
+fn a_request_opened_from_the_list_takes_the_page_and_escape_returns_to_the_list() {
+    let size = (80, 24);
+    let mut app = open_request(decision::Kind::Guardrail, guardrail(), size);
+    app.modal = Modal::Decisions(0);
+    app.edit(Key::Enter, size);
+    let text = screen(&app, size);
+    assert!(text.contains("DECISIONS & RECOVERY"), "{text}");
+    assert!(text.contains("Guardrail decision"), "{text}");
+    assert!(text.contains("All requests"), "{text}");
+    app.edit(Key::Escape, size);
+    assert!(matches!(app.modal, Modal::Decisions(_)));
+}

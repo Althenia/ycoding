@@ -124,21 +124,38 @@ fn decision_history_command_and_review_shortcut_dispatch_action_and_render() {
     let wide = screen(&app, (110, 44));
     for expected in [
         "Decision history",
-        "allowed once · Manual · grq_manual",
-        "allowed for Session · Automatic · decision model · grq_model",
-        "denied · Coordinator · grq_coord",
-        "denied · Decision maker unrecorded · grq_unknown",
-        "expired · did not run · grq_exp",
-        "cancelled · did not run · grq_can",
+        "Allowed once · rm_rf",
+        "Allowed for Session · shell_read",
+        "Automatic · decision model · 2025-12-21",
+        "Coordinator · 2025-12-21",
+        "Denied Decision maker unrecorded",
+        "Expired did not run",
+        "Cancelled did not run",
+        "grq_manual · scope ses_child_a",
+        "grq_model · scope ses_child_b",
+        "grq_coord · scope ses_coord",
+        "grq_can · scope ses_cancelled",
         "Time unrecorded",
         "ses_child_a",
         "ses_root",
     ] {
         assert!(wide.contains(expected), "missing {expected} in:\n{wide}");
     }
+    for (outcome, maker) in [
+        ("Allowed once · rm_rf", "Manual"),
+        (
+            "Allowed for Session · shell_read",
+            "Automatic · decision model",
+        ),
+        ("Denied · net_egress", "Coordinator"),
+    ] {
+        let at = wide.find(outcome).unwrap() + outcome.len();
+        let row = wide[at..].split('\n').next().unwrap_or_default();
+        assert!(row.contains(maker), "{outcome}: {row}");
+    }
     assert!(!wide.contains("automatic · coordinator"), "{wide}");
-    assert!(!wide.contains("expired · Manual"), "{wide}");
-    assert!(!wide.contains("cancelled · Automatic"), "{wide}");
+    assert!(!wide.contains("Expired Manual"), "{wide}");
+    assert!(!wide.contains("Cancelled Automatic"), "{wide}");
 
     let narrow = screen(&app, (80, 24));
     assert!(narrow.contains("Decision history"), "{narrow}");
@@ -288,7 +305,8 @@ fn decision_history_fallback_frame_renders_title_content_and_all_control_footer(
     for expected in [
         "Decision history",
         "Scope family: ses_root",
-        "allowed for Session · Automatic · decision model · grq_model",
+        "Allowed for Session · shell_read",
+        "Automatic · decision model",
     ] {
         assert!(
             fallback.contains(expected),

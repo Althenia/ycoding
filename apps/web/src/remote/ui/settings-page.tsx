@@ -1,7 +1,8 @@
-import { createEffect, createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js"
+import { emptyRecall, recallHint } from "../presentation/cue-recall"
 import { Icon } from "../../ui/icon"
 import { SessionDefaultSwitches } from "./session-defaults"
-import { SegmentedControl, SettingsRow } from "./settings-rows"
+import { SegmentedControl, SettingsMore, SettingsRow, SettingsLink } from "./settings-rows"
 import { AccountPage, ControlPage, DiagnosticsPage, IntegrationsPage, MachinePage, ModelsPage } from "./settings-v3-pages"
 import { SwitchControl } from "./switch-control"
 import { approvalWord, autonomyCategories, autonomyModes, readAutonomyMode } from "../autonomy"
@@ -10,6 +11,7 @@ import { useRemote } from "../context"
 import type { OfficeSettingsStore } from "../office/storage"
 import type { SkillPair } from "../projection"
 import { selectedConnectorWorkspace, type SkillScope } from "../store"
+import { agentSettingsDefaults, AgentSettingsRows, useAgentSettings, type AgentSettingsInput } from "./agent-settings"
 import { agentsSkillsScopeKey, readAgentsSkillsScope, updateAgentsSkillsScope, type AgentsSkillsPrefs } from "./agents-skills-prefs"
 import type { PaletteModelBinding } from "./command-palette-model"
 import { navigateWorkspace } from "./composer-shortcuts"
@@ -174,12 +176,9 @@ function DisplaySettings(props: { readonly reducedMotion: boolean; readonly regi
         />
       </SettingsRow>
       <SettingsRow label="Text size" hint="Text in the conversation.">
-        <SegmentedControl
-          label="Text size"
-          value={workspaceDisplay().size}
-          options={[{ value: "Small", label: "Small" }, { value: "Default", label: "Default" }, { value: "Large", label: "Large" }]}
-          onChange={(size) => change({ size })}
-        />
+        <select aria-label="Text size" value={workspaceDisplay().size} onChange={(event) => { const size = (["Small", "Default", "Large"] as const).find((value) => value === event.currentTarget.value); if (size) change({ size }) }}>
+          <option value="Small">Small</option><option value="Default">Default</option><option value="Large">Large</option>
+        </select>
       </SettingsRow>
       <SettingsRow
         label="Animations"
@@ -297,25 +296,9 @@ function WorkspaceSettings(props: {
   }
   return <>
     <section class="preferences__group" aria-labelledby="workspace-defaults-heading">
-      <h2 id="workspace-defaults-heading">Workspace defaults</h2>
+      <h2 id="workspace-defaults-heading">Session defaults</h2>
       <SessionDefaultSwitches />
-    </section>
-    <section class="preferences__group" aria-labelledby="workspace-current-session">
-      <h2 id="workspace-current-session">Live session</h2>
-      <p class="preferences__scope">
-        {autonomy()
-          ? `Live session · changes apply immediately to ${sessionLabel()}.`
-          : "Select a live session to change autonomy, sandbox, or session goal."}
-      </p>
-      <Show when={autonomy()} fallback={<div class="preferences__row"><span class="preferences__copy"><strong>No active session</strong><small>Select a session to edit live autonomy and sandbox settings.</small></span><button type="button" class="button preferences__select-action" onClick={() => navigateWorkspace(4)}>Select a session</button></div>}>{(modes) => <>
-        <For each={autonomyCategories}>{(category) => <SettingsRow label={category.charAt(0).toUpperCase() + category.slice(1)}>
-          <select aria-label={category} value={modes()[category]} disabled={!enabled()} onChange={(event) => {
-            const mode = readAutonomyMode(event.currentTarget.value)
-            event.currentTarget.value = modes()[category]
-            if (mode && enabled()) void remote.store.setAutonomous({ [category]: mode })
-          }}><For each={autonomyModes}>{(mode) => <option value={mode}>{approvalWord(mode)}</option>}</For></select>
-        </SettingsRow>}</For>
-        <Show when={modes().execution}>{(execution) => <SettingsRow label="Sandbox" hint="Isolate commands from the host."><SwitchControl label="Sandbox" checked={execution() === "sandboxed"} disabled={!enabled()} onToggle={() => void remote.store.setExecution(execution() === "sandboxed" ? "full_access" : "sandboxed")} /></SettingsRow>}</Show>
+      <Show when={autonomy()}>{(modes) =>
         <div class="preferences__goal">
           <div class="preferences__goal-head">
             <strong>Session goal</strong>
@@ -350,8 +333,28 @@ function WorkspaceSettings(props: {
           </div>
           <Show when={goalStatus()}><p class="preferences__status" role="status">{goalStatus()}</p></Show>
         </div>
+      }</Show>
+    </section>
+    <SettingsMore summary="More">
+    <section class="preferences__group" aria-labelledby="workspace-current-session">
+      <h2 id="workspace-current-session">Live session</h2>
+      <p class="preferences__scope">
+        {autonomy()
+          ? `Live session · changes apply immediately to ${sessionLabel()}.`
+          : "Select a live session to change autonomy, sandbox, or session goal."}
+      </p>
+      <Show when={autonomy()} fallback={<div class="preferences__row"><span class="preferences__copy"><strong>No active session</strong><small>Select a session to edit live autonomy and sandbox settings.</small></span><button type="button" class="button preferences__select-action" onClick={() => navigateWorkspace(4)}>Select a session</button></div>}>{(modes) => <>
+        <For each={autonomyCategories}>{(category) => <SettingsRow label={category.charAt(0).toUpperCase() + category.slice(1)}>
+          <select aria-label={category} value={modes()[category]} disabled={!enabled()} onChange={(event) => {
+            const mode = readAutonomyMode(event.currentTarget.value)
+            event.currentTarget.value = modes()[category]
+            if (mode && enabled()) void remote.store.setAutonomous({ [category]: mode })
+          }}><For each={autonomyModes}>{(mode) => <option value={mode}>{approvalWord(mode)}</option>}</For></select>
+        </SettingsRow>}</For>
+        <Show when={modes().execution}>{(execution) => <SettingsRow label="Sandbox" hint="Isolate commands from the host."><SwitchControl label="Sandbox" checked={execution() === "sandboxed"} disabled={!enabled()} onToggle={() => void remote.store.setExecution(execution() === "sandboxed" ? "full_access" : "sandboxed")} /></SettingsRow>}</Show>
       </>}</Show>
     </section>
+    </SettingsMore>
     <section class="preferences__group" aria-labelledby="workspace-conversation-heading">
       <h2 id="workspace-conversation-heading">Conversation</h2>
       <p class="preferences__scope">Workspace defaults · saved in this browser on this device.</p>
@@ -388,6 +391,7 @@ function WorkspaceSettings(props: {
 function AgentsSkillsSettings(props: SettingsProps & {
   readonly onOpenWorkspace: (source: HTMLElement) => void
   readonly onOpenSkillsManager: (source: HTMLElement) => void
+  readonly registerReset: (handler: (() => void) | undefined) => void
 }) {
   const remote = useRemote()
   const catalog = () => props.target && remote.state().catalogs[catalogKey(props.target)]
@@ -406,6 +410,12 @@ function AgentsSkillsSettings(props: SettingsProps & {
   const [activatingSkill, setActivatingSkill] = createSignal<string>()
   const [skillStatus, setSkillStatus] = createSignal("")
 
+  const agentSettings = useAgentSettings()
+  const saveAgentSettings = async (input: AgentSettingsInput) => {
+    if (await agentSettings.save(input) && input.defaultAgent !== undefined) updateScoped({ defaultAgent: undefined })
+  }
+  createEffect(() => props.registerReset(agentSettings.status() ? () => void saveAgentSettings(agentSettingsDefaults) : undefined))
+  onCleanup(() => props.registerReset(undefined))
   const updateScoped = (patch: Partial<AgentsSkillsPrefs>) => {
     setFailed(updateAgentsSkillsScope(scopeKey(), patch) ? undefined : patch)
   }
@@ -454,15 +464,25 @@ function AgentsSkillsSettings(props: SettingsProps & {
   return <>
     <section class="preferences__group" aria-labelledby="agents-defaults-heading">
       <h2 id="agents-defaults-heading">Defaults</h2>
+      <AgentSettingsRows status={agentSettings.status()} agents={availableAgents()} saving={agentSettings.saving()} failure={agentSettings.failure()} onSave={(input) => void saveAgentSettings(input)} />
+    </section>
+    <section class="preferences__group" aria-labelledby="agents-team-heading">
+      <h2 id="agents-team-heading">Team</h2>
+      <SettingsLink label="Team tree" hint="Trace each agent and its running processes." onOpen={() => navigateWorkspace(8)} />
+      <SettingsLink label="Workspace" hint="Autonomy, sandbox and session goal." onOpen={props.onOpenWorkspace} />
+    </section>
+    <details class="preferences__more"><summary>More</summary>
+    <section class="preferences__group" aria-labelledby="agents-browser-heading">
+      <h2 id="agents-browser-heading">This browser</h2>
       <p class="preferences__scope">
         {workspaceID()
           ? `Workspace defaults (${workspaceID()}) · saved in this browser for this workspace.`
           : "Browser defaults · select a workspace to scope agent choices."}
       </p>
-      <SettingsRow label="Default agent" hint={availableAgents().length > 0 ? "Used when starting a new conversation in this scope." : "Choose a workspace with a ready catalog to pick an agent."}>
+      <SettingsRow label="Workspace agent for new chats" hint={availableAgents().length > 0 ? "Used when starting a new conversation in this scope." : "Choose a workspace with a ready catalog to pick an agent."}>
         <div class="preferences__inline-actions">
           <select
-            aria-label="Default agent"
+            aria-label="Workspace agent for new chats"
             value={scopedPrefs().defaultAgent ?? ""}
             disabled={availableAgents().length === 0}
             onChange={(event) => {
@@ -487,9 +507,7 @@ function AgentsSkillsSettings(props: SettingsProps & {
       <Show when={skillScope()} fallback={<div class="preferences__row"><span class="preferences__copy"><strong>Repository recall</strong><small>Select a connected session to inspect recorded recall receipts.</small></span><button type="button" class="button preferences__select-action" onClick={() => navigateWorkspace(4)}>Select a session</button></div>}>
         <SettingsRow
           label="Recorded recall"
-          hint={recallState() && recallState()!.entries.length > 0
-            ? `${recallState()!.entries.length} recall event${recallState()!.entries.length === 1 ? "" : "s"} · ${Object.keys(recallState()!.cues).length} cue${Object.keys(recallState()!.cues).length === 1 ? "" : "s"}`
-            : "No recall events recorded in this session yet."}
+          hint={recallHint(recallState() ?? emptyRecall)}
         >
           <span class="preferences__agent-meta">
             {latestRecall()
@@ -503,15 +521,6 @@ function AgentsSkillsSettings(props: SettingsProps & {
         </SettingsRow>
       </Show>
       <p class="preferences__notice">Automatic skill activation and automatic repository recall are configured on the runtime and repository, not through remote toggles.</p>
-    </section>
-    <section class="preferences__group" aria-labelledby="agents-team-heading">
-      <h2 id="agents-team-heading">Team</h2>
-      <SettingsRow label="Team tree" hint="Trace each agent and its running processes.">
-        <button type="button" class="button preferences__select-action" onClick={() => navigateWorkspace(8)}>Team tree</button>
-      </SettingsRow>
-      <SettingsRow label="Workspace" hint="Autonomy, sandbox and session goal.">
-        <button type="button" class="button preferences__select-action" onClick={(event) => props.onOpenWorkspace(event.currentTarget)}>Workspace</button>
-      </SettingsRow>
     </section>
     <section class="preferences__group" aria-labelledby="agents-active-skills-heading">
       <h2 id="agents-active-skills-heading">Active skills</h2>
@@ -559,7 +568,8 @@ function AgentsSkillsSettings(props: SettingsProps & {
         </section>
       </>}</Show>
     }</Show>
-    <p class="preferences__notice">Default agent stays in this browser for your account and workspace until changed in a session.</p>
+    <p class="preferences__notice">The workspace agent choice stays in this browser for your account and workspace.</p>
+    </details>
   </>
 }
 
@@ -763,7 +773,7 @@ export function SettingsPage(props: SettingsProps) {
   })
   const accountLabel = () => remote.state().owner?.id?.trim() || "Account"
   const accountInitial = () => accountLabel().slice(0, 1).toUpperCase()
-  const item = (page: SettingsPageInfo) => <button type="button" aria-current={current().id === page.id ? "page" : undefined} onClick={() => open(page, true, { resetOrigin: true })}><Icon name={page.icon} size={18} />{page.title}</button>
+  const item = (page: SettingsPageInfo) => <button class="button button--secondary button--small" type="button" aria-current={current().id === page.id ? "page" : undefined} onClick={() => open(page, true, { resetOrigin: true })}><Icon name={page.icon} size={18} />{page.title}</button>
   return <section class="preferences" classList={{ "preferences--list": list(), "preferences--management": management() }} data-reduced-motion={reducedMotion() ? "system" : undefined} aria-label="Settings">
     <aside class="preferences__rail"><label><Icon name="search" size={17} /><input ref={input} type="search" placeholder="Search settings" aria-label="Search settings" value={query()} onInput={(event) => setQuery(event.currentTarget.value)} onKeyDown={(event) => {
       const first = allMatches()[0]
@@ -800,7 +810,7 @@ export function SettingsPage(props: SettingsProps) {
         <Match when={current().id === 53}><OfficeSettings office={props.office} /><Show when={props.phoneLayout}><p class="preferences__notice">Phones use the simplified Office floor; the detailed interactive map is available on wider screens.</p></Show></Match>
         <Match when={current().id === 54}><ModelsPage target={props.target} binding={props.binding} connect={props.connect} /></Match>
         <Match when={current().id === 60}><IntegrationsPage target={props.target} dots={props.dots} openPrivacy={(source) => drillTo(settingsPages.find((page) => page.id === 61)!, source)} /></Match>
-        <Match when={current().id === 55}><AgentsSkillsSettings {...props} onOpenWorkspace={(source) => drillTo(settingsPages[1]!, source)} onOpenSkillsManager={(source) => drillTo(managementPages[4]!, source)} /></Match>
+        <Match when={current().id === 55}><AgentsSkillsSettings {...props} registerReset={registerReset} onOpenWorkspace={(source) => drillTo(settingsPages[1]!, source)} onOpenSkillsManager={(source) => drillTo(managementPages[4]!, source)} /></Match>
         <Match when={current().id === 56}><VoiceSettings screen={voiceScreen()} registerReset={registerReset} /></Match>
         <Match when={current().id === 57}><MeetingDefaults registerReset={registerReset} /></Match>
         <Match when={current().id === 58}><ControlPage openPrivacy={(source) => drillTo(settingsPages.find((page) => page.id === 61)!, source)} /></Match>

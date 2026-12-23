@@ -378,6 +378,20 @@ pub(crate) fn wire_report(
                 outcomes: row.metrics.outcomes.as_ref().map(wire_outcomes),
                 speed: row.speed.as_ref().map(wire_speed),
                 concurrency: row.concurrency,
+                duration: row
+                    .duration
+                    .map(|duration| v5::ProviderRequestTaskDuration {
+                        milliseconds: count(duration.milliseconds),
+                        running: duration.running,
+                        resumed: duration.resumed,
+                    }),
+                owner: row
+                    .owner
+                    .as_ref()
+                    .map(|owner| v5::ProviderRequestTaskOwner {
+                        session_id: convert::wire(owner.session_id.as_lossless()),
+                        title: owner.title.as_ref().map(convert::wire),
+                    }),
             })
         })
         .collect::<Result<_, Failure>>()?;

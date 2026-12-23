@@ -17,6 +17,7 @@ mod transcript_focus;
 mod transcript_notice;
 mod transcript_selection;
 mod usage_page;
+pub(crate) use usage_page::HostRail;
 mod workspace_page;
 pub use crate::view::RailFilter;
 pub use crate::view::RequestKey;
@@ -1475,9 +1476,10 @@ pub fn transcript(
                 )))
                 .child(div().flex_none().h(px(bottom_inset))),
         )
-        .children(artifact_viewer::artifact_drawer_view(
-            state, submit, palette,
-        ))
+        .children(
+            artifact_viewer::artifact_drawer_view(state, submit, palette)
+                .filter(|_| interaction.drawer_floats()),
+        )
         .children(feedback_view(interaction, palette))
 }
 
@@ -1564,25 +1566,47 @@ fn transcript_rows(
                 && history.page.before.is_some()
         });
         let floor = transcript_notice::window_floor(&messages.value, has_older);
-        let mut placements =
-            transcript_notice::placements_with_floor(&messages.value, records, floor).into_iter();
         let scope = history.map(|history| history.session_id.as_str());
+        let list = history.map_or(0, |history| history.list);
+        let placed = transcript_notice::slots(
+            scope.unwrap_or_default(),
+            list,
+            &messages.value,
+            records,
+            floor,
+        );
+        let mut placements = placed.iter().cloned();
         let captured = crate::captured_origin::current(state);
         for message in &messages.value {
             confirmed_ids.insert(message.id.as_str());
             if let Some(scope) = scope
                 && let Some(items) = placements.next()
             {
-                panel = panel.children(
-                    items
-                        .into_iter()
-                        .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
-                );
-            }
-            if let Some(compaction) = message.compaction() {
-                panel = panel.child(transcript_focus::compaction_divider(
-                    message, compaction, palette,
+                panel = panel.children(transcript_notice::Stack::new(
+                    scope,
+                    items,
+                    interaction.scroll(),
+                    list,
                 ));
+            }
+            let anchor = transcript_notice::anchor_probe(
+                format!("message-{}", message.id),
+                list,
+                interaction.scroll(),
+            );
+            if let Some(compaction) = message.compaction() {
+                panel = panel.child(
+                    div()
+                        .relative()
+                        .child(transcript_focus::compaction_divider(
+                            message, compaction, palette,
+                        ))
+                        .child(anchor),
+                );
+                continue;
+            }
+            let unanswered = crate::view::unanswered(state, &messages.value, message);
+            if !unanswered && crate::view::only_silence(message) {
                 continue;
             }
             let selector = format!("transcript-{}-{}", messages.revision, message.id);
@@ -1705,6 +1729,17 @@ fn transcript_rows(
                     }
                 }
             }
+            if unanswered {
+                let selector = format!("unanswered-{}", message.id);
+                row = row.child(
+                    div()
+                        .debug_selector(move || selector)
+                        .min_w_0()
+                        .w_full()
+                        .text_color(rgb(palette.tertiary_ink))
+                        .child(crate::view::NO_ANSWER),
+                );
+            }
             row = row.children(transcript_focus::captured_disclosures(
                 captured,
                 message,
@@ -1722,7 +1757,11 @@ fn transcript_rows(
                     &submit,
                 ));
             }
-            panel = panel.child(row.id(format!("message-{}", message.id)));
+            panel = panel.child(
+                row.relative()
+                    .child(anchor)
+                    .id(format!("message-{}", message.id)),
+            );
         }
         if captured.is_some_and(|data| data.partial) {
             panel = panel.child("Only the first three pages of captured change groups are shown.");
@@ -1732,11 +1771,12 @@ fn transcript_rows(
         if let Some(scope) = scope
             && let Some(items) = placements.next()
         {
-            panel = panel.children(
-                items
-                    .into_iter()
-                    .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
-            );
+            panel = panel.children(transcript_notice::Stack::new(
+                scope,
+                items,
+                interaction.scroll(),
+                list,
+            ));
         }
         if let Some(ui::TranscriptHistory {
             notices: Read::Failed(error),

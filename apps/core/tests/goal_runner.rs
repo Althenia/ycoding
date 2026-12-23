@@ -335,6 +335,119 @@ async fn waiting_child_and_tool_progress_reset_the_stall_clock_without_owner_fai
     .await;
 }
 
+async fn woken_parent(
+    id: &str,
+    directory: &str,
+    still_working: bool,
+    replies: Vec<session_flow_support::Reply>,
+) -> (
+    session::Id,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
+) {
+    use ycoding_core::session::{execution::ProcessExecution, orchestration};
+    let world = world();
+    let parent = world.seed(id, directory);
+    let (endpoint, requests, server) = session_flow_support::server_replies(replies).await;
+    world.place(directory, &endpoint, registry());
+    admit(
+        &world.sessions,
+        id,
+        &format!("{id}_start"),
+        "Review the work",
+        "steer",
+    )
+    .await;
+    world.execution.resume(&parent).await.unwrap();
+    world.execution.await_idle(&parent).await;
+    requests.recv().await.unwrap();
+    let done = world.running_child(&parent, &format!("{id}_done")).await;
+    if still_working {
+        world.running_child(&parent, &format!("{id}_busy")).await;
+    }
+    world
+        .publish(
+            &done,
+            "session.task.updated.1",
+            r#""change":{"type":"completed","excerpt":"Checkpoint"}"#,
+        )
+        .await;
+    orchestration::Service::new(world.sessions.clone(), Arc::new(ProcessExecution))
+        .dispatch_notifications()
+        .await
+        .unwrap();
+    (parent, requests, server)
+}
+
+#[compio::test]
+async fn a_silent_wake_with_no_work_left_is_recovered_into_text() {
+    use session_flow_support::{EMPTY, Reply};
+    bounded(async {
+        let (parent, requests, _server) = woken_parent(
+            "ses_wake_last",
+            "/wake-last",
+            false,
+            vec![
+                Reply::Status(200, TEXT),
+                Reply::Status(200, EMPTY),
+                Reply::Status(200, TEXT),
+            ],
+        )
+        .await;
+        requests.recv().await.unwrap();
+        requests.recv().await.unwrap();
+        world().execution.await_idle(&parent).await;
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[compio::test]
+async fn a_user_message_arriving_during_a_silent_wake_is_answered_with_text() {
+    use session_flow_support::{EMPTY, Reply};
+    bounded(async {
+        let (release, gate) = oneshot::channel();
+        let (parent, requests, _server) = woken_parent(
+            "ses_wake_user",
+            "/wake-user",
+            true,
+            vec![
+                Reply::Status(200, TEXT),
+                Reply::Held(gate, EMPTY),
+                Reply::Status(200, TEXT),
+            ],
+        )
+        .await;
+        requests.recv().await.unwrap();
+        admit(
+            &world().sessions,
+            "ses_wake_user",
+            "ses_wake_user_ask",
+            "What happened?",
+            "steer",
+        )
+        .await;
+        release.send(()).unwrap();
+        requests.recv().await.unwrap();
+        world().execution.await_idle(&parent).await;
+        assert!(requests.try_recv().is_err());
+        let history = world().sessions.context(&parent).unwrap();
+        let last = history
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                ycoding_schema::session_message::Info::Assistant(reply) => Some(reply),
+                _ => None,
+            })
+            .unwrap();
+        assert!(last.content.iter().any(|part| matches!(
+            part,
+            ycoding_schema::session_message::AssistantContent::Text(_)
+        )));
+    })
+    .await;
+}
+
 #[compio::test]
 async fn quiet_handback_wakes_once_and_leaves_the_goal_waiting_for_its_supervising_child() {
     use ycoding_core::session::{execution::ProcessExecution, orchestration};

@@ -21,10 +21,12 @@ pub async fn resolve(
         directory: location.info.directory.clone(),
         workspace_id: location.info.workspace_id.clone(),
     };
-    let services =
+    let resolver =
         invocation.core()?.platform.as_ref().ok_or_else(|| {
             Failure::Unavailable("Location platform resolver is not composed".into())
-        })?(&reference)
+        })?;
+    let services = crate::services::off_core(resolver, &reference)
+        .await
         .map_err(Failure::Unavailable)?;
     let directory = convert::readable(reference.directory.as_lossless());
     if [

@@ -70,6 +70,14 @@ pub trait Clock: Send + Sync {
     }
     fn sleep(&self, milliseconds: u64) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
+async fn capture_snapshot(services: &Services) -> Option<ycoding_schema::snapshot::Id> {
+    let snapshots = services.snapshots.clone()?;
+    crate::exec::spawn_blocking(move || snapshots.capture())
+        .await
+        .ok()
+        .flatten()
+}
+
 pub struct WallClock;
 impl Clock for WallClock {
     fn now(&self) -> i64 {
@@ -287,6 +295,7 @@ struct Inner {
     recall: Option<super::recall::Context>,
     harness: std::sync::OnceLock<harness_hooks::Hooks>,
     harness_runs: Mutex<BTreeMap<session::Id, ActiveHarnessRun>>,
+    harness_marks: Mutex<BTreeMap<session::Id, Option<i64>>>,
     title: Option<Arc<super::title::Service>>,
     titles: Mutex<BTreeMap<session::Id, TitleTask>>,
     providers: Result<Option<model::ProviderContext>, model::Error>,
@@ -341,12 +350,13 @@ impl Drop for ToolMeasurement {
 
 struct HarnessRun {
     id: event::Id,
+    after: Option<Option<i64>>,
     phase: HarnessRunPhase,
 }
 
 enum HarnessRunPhase {
     Before(ycoding_store::Receipt<()>),
-    Prepared { failed: bool },
+    Open,
     After(ycoding_store::Receipt<()>),
 }
 pub(crate) struct CommandCue(pub(crate) Vec<String>);
@@ -796,6 +806,7 @@ impl Local {
             recall: None,
             harness: std::sync::OnceLock::new(),
             harness_runs: Mutex::default(),
+            harness_marks: Mutex::default(),
             title: None,
             titles: Mutex::new(BTreeMap::new()),
             providers: providers.map(Some),
@@ -828,6 +839,7 @@ impl Local {
             recall: None,
             harness: std::sync::OnceLock::new(),
             harness_runs: Mutex::default(),
+            harness_marks: Mutex::default(),
             title: None,
             titles: Mutex::new(BTreeMap::new()),
             providers: Ok(None),
@@ -1324,8 +1336,10 @@ impl Local {
                 }
             }
             super::activation::order(&mut ordered);
+            let mut ranked_skill = false;
             for (candidate, index) in ordered {
                 let info = candidates[index].0;
+                let ranked = candidates[index].2.is_none();
                 let text = info.content.to_utf8().unwrap_or_default();
                 let source = super::activation::source(&candidate.id, &text);
                 let mut tokens = super::context_pressure::estimate(&text);
@@ -1366,6 +1380,9 @@ impl Local {
                     None
                 };
                 let mut loaded = None;
+                if rejection.is_none() && ranked && ranked_skill {
+                    continue;
+                }
                 if rejection.is_none() {
                     let content = resolver.instructions(info).await.map_err(|_| {
                         error(
@@ -1386,6 +1403,7 @@ impl Local {
                     &candidate, source, rejection, tokens,
                 ));
                 if let Some(content) = loaded {
+                    ranked_skill |= ranked;
                     automatic.push((info.clone(), content, true));
                 }
             }
@@ -1541,11 +1559,11 @@ impl Local {
 
     async fn run(&self, request: DrainRequest) -> Outcome {
         let Some(hooks) = self.0.harness.get().cloned() else {
-            return Box::pin(self.run_steps(request, &mut None)).await;
+            return Box::pin(self.run_steps(request)).await;
         };
         let id = request.session_id.clone();
         let Some(session) = self.0.services.store.get_async(&id).await? else {
-            return Box::pin(self.run_steps(request, &mut None)).await;
+            return Box::pin(self.run_steps(request)).await;
         };
         let lifecycle = self.start_harness_run(&id)?;
         let before = {
@@ -1554,56 +1572,69 @@ impl Local {
                 unreachable!("new Harness run has a before receipt");
             };
             let result = receipt.await;
-            lifecycle.phase = HarnessRunPhase::Prepared { failed: false };
+            lifecycle.phase = HarnessRunPhase::Open;
             result
         };
         if let Err(error) = before {
             self.remove_harness_run(&id);
             return Err(error.into());
         }
-        let pending = self
-            .read_session(&id, |store, id| Ok(Self::pending_text(store, id)))
-            .await
-            .unwrap_or_default();
-        let task = harness_hooks::task(
-            &id,
-            session
-                .agent
-                .as_ref()
-                .and_then(|agent| agent.as_str())
-                .unwrap_or(""),
-            &pending,
-        );
-        let mut run = harness_hooks::prepare(&hooks, task.clone()).await;
-        lifecycle.lock().await.phase = HarnessRunPhase::Prepared {
-            failed: run.is_none(),
-        };
-        let after = self
+        let latest = self
             .read_session(&id, |store, id| {
                 Ok(super::history::latest_seq(&store.client.snapshot()?, id)?)
             })
             .await
             .ok()
             .flatten();
-        let outcome = Box::pin(self.run_steps(request, &mut run)).await;
-        if let Some(run) = run {
-            let evidence = self
-                .read_session(&task.session, move |store, id| {
-                    Ok(Self::evidence(store, id, after))
+        let after = self.harness_marks().get(&id).copied().unwrap_or(latest);
+        lifecycle.lock().await.after = Some(after);
+        let outcome = Box::pin(self.run_steps(request)).await;
+        let messages = match &outcome {
+            Ok(()) => self
+                .read_session(&id, move |store, id| {
+                    let entries =
+                        super::history::entries_after(&store.client.snapshot()?, id, after)?;
+                    Ok(entries
+                        .into_iter()
+                        .map(|entry| entry.message)
+                        .collect::<Vec<_>>())
                 })
                 .await
-                .unwrap_or_default();
-            let ran = outcome
-                .as_ref()
-                .map(|_| ())
-                .map_err(|error| error.to_string());
-            if let Err(error) = harness_hooks::reflect(&hooks, task, run, evidence, ran).await {
-                tracing::warn!(%error, "harness reflection failed");
-            }
-        }
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
         let recorded = self.finish_harness_run(&id, &lifecycle, &outcome).await;
         self.remove_harness_run(&id);
+        if outcome.is_ok() {
+            let unanswered = messages
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    session_message::Info::Assistant(assistant) => Some(assistant),
+                    _ => None,
+                })
+                .is_some_and(|assistant| assistant.error.is_some());
+            if unanswered {
+                self.harness_marks().insert(id, after);
+            } else {
+                self.harness_marks().remove(&id);
+                let agent = session
+                    .agent
+                    .as_ref()
+                    .and_then(|agent| agent.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                harness_hooks::learn(&hooks, id, agent, messages);
+            }
+        }
         recorded.and(outcome)
+    }
+
+    fn harness_marks(&self) -> std::sync::MutexGuard<'_, BTreeMap<session::Id, Option<i64>>> {
+        self.0
+            .harness_marks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn start_harness_run(&self, session: &session::Id) -> Result<ActiveHarnessRun, Error> {
@@ -1627,6 +1658,7 @@ impl Local {
         Ok(entry
             .insert(Arc::new(maitake_sync::Mutex::new(HarnessRun {
                 id,
+                after: None,
                 phase: HarnessRunPhase::Before(receipt),
             })))
             .clone())
@@ -1647,18 +1679,19 @@ impl Local {
         outcome: &Outcome,
     ) -> Outcome {
         let mut run = active.lock().await;
-        let preparation_failed = match &mut run.phase {
+        if outcome.is_err()
+            && let Some(after) = run.after
+        {
+            self.harness_marks().entry(session.clone()).or_insert(after);
+        }
+        match &mut run.phase {
             HarnessRunPhase::After(receipt) => return receipt.await.map_err(Into::into),
-            HarnessRunPhase::Before(receipt) => {
-                receipt.await?;
-                false
-            }
-            HarnessRunPhase::Prepared { failed } => *failed,
-        };
+            HarnessRunPhase::Before(receipt) => receipt.await?,
+            HarnessRunPhase::Open => {}
+        }
         let outcome = match outcome {
             Err(Error::Interrupted(_)) => RunOutcome::Interrupted,
             Err(_) => RunOutcome::Failed,
-            Ok(()) if preparation_failed => RunOutcome::PreparationFailed,
             Ok(()) => RunOutcome::Succeeded,
         };
         run.phase = HarnessRunPhase::After(harness_events::record_lifecycle(
@@ -1674,44 +1707,7 @@ impl Local {
         receipt.await.map_err(Into::into)
     }
 
-    fn evidence(store: &Service, id: &session::Id, after: Option<i64>) -> crate::harness::Evidence {
-        let Ok(snapshot) = store.client.snapshot() else {
-            return crate::harness::Evidence::default();
-        };
-        let entries = super::history::entries_after(&snapshot, id, after).unwrap_or_default();
-        let mut evidence =
-            crate::harness::Evidence::from_messages(entries.iter().map(|entry| &entry.message));
-        let goals = super::autonomy::Service::new(store.client.clone());
-        let owner = goals
-            .goal_owner(id)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| id.clone());
-        evidence.goal = goals
-            .get(&owner)
-            .ok()
-            .and_then(|state| state.goal)
-            .map(|goal| goal.status.as_str().to_owned());
-        evidence
-    }
-
-    fn pending_text(store: &Service, id: &session::Id) -> String {
-        store
-            .pending_list(id)
-            .unwrap_or_default()
-            .iter()
-            .filter(|input| input.type_.as_str() == Some("user"))
-            .filter_map(|input| session_pending::UserData::decode(&input.data).ok())
-            .filter_map(|data| data.text.as_str().map(str::to_owned))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    async fn run_steps(
-        &self,
-        request: DrainRequest,
-        harness: &mut Option<harness_hooks::Run>,
-    ) -> Outcome {
+    async fn run_steps(&self, request: DrainRequest) -> Outcome {
         let mut step = 1u64;
         let mut force = request.force;
         let mut recovery = false;
@@ -1719,7 +1715,6 @@ impl Local {
         let mut recovery_problem: Option<unfinished_ending::Problem> = None;
         let mut recovery_delay_ms: Option<u64> = None;
         let mut continuation = false;
-        let mut user_reply_pending = false;
         let mut overflow = None;
         let mut reloading_compaction = false;
         let mut auth_refreshed = false;
@@ -1733,7 +1728,9 @@ impl Local {
             Vec::new();
         let mut current_input_ids = Vec::new();
         let mut promoted_input_ids = Vec::new();
-        let mut step_input = react::StepInput::None;
+        let mut work_promoted = false;
+        let mut woken = false;
+        let mut only_notices = !request.force;
         let mut skill_traces = Vec::new();
         let mut active_acp = None;
         let mut step_guard = None;
@@ -2197,7 +2194,9 @@ impl Local {
                     if voice_only {
                         super::voice::promoted(&request, &input).await;
                     }
-                    step_input.promote(&input);
+                    work_promoted |= !react::is_notice(&input);
+                    woken = true;
+                    only_notices &= react::is_wake_notice(&input);
                     promoted_input_ids.push(input.id.clone());
                     promoted_skills.extend(prepared.clone());
                     local
@@ -2240,7 +2239,7 @@ impl Local {
             }
             if promoted > 0 {
                 request_skills = promoted_skills;
-                if step_input == react::StepInput::Work || !continuation {
+                if work_promoted || !continuation {
                     step = 1;
                     recovery = false;
                     recovery_attempts = 0;
@@ -2525,7 +2524,7 @@ impl Local {
                                 instruction::Key::decode(&JsonValue::String(key.clone())).ok()
                             })
                             .collect::<Vec<_>>();
-                        let statuses = store.skills(id, &instruction_keys)?;
+                        let statuses = store.skills_once_recovered(id, &instruction_keys)?;
                         let mut restored = Vec::new();
                         for status in &statuses {
                             let eligible = status.conflicts.is_empty()
@@ -2606,11 +2605,17 @@ impl Local {
                                     skill_origins.insert(item.id.clone(), *automatic);
                                 }
                             }
-                            session_message::Info::User(user) if recall_enabled => {
-                                if let Some(selection) =
-                                    super::recall::replay::Selection::read(&snapshot, id, &user.id)?
-                                {
-                                    recall_selections.insert(user.id.clone(), selection);
+                            session_message::Info::User(_)
+                            | session_message::Info::Assistant(_)
+                            | session_message::Info::Synthetic(_)
+                                if recall_enabled =>
+                            {
+                                if let Some(selection) = super::recall::replay::Selection::read(
+                                    &snapshot,
+                                    id,
+                                    message.id(),
+                                )? {
+                                    recall_selections.insert(message.id().clone(), selection);
                                 }
                             }
                             _ => {}
@@ -2723,12 +2728,6 @@ impl Local {
                     if user.time.consumed.is_some() {
                         return None;
                     }
-                    user_reply_pending |= match super::pending::input_origin(user.metadata.as_ref())
-                    {
-                        Some("direct") => true,
-                        None => session.parent_id.is_none(),
-                        Some(_) => false,
-                    };
                     Some(user.id.clone())
                 })
                 .collect::<Vec<_>>();
@@ -2966,7 +2965,82 @@ impl Local {
             prepared.messages = lowered.iter().flatten().cloned().collect();
             let mut recall_slots = BTreeMap::new();
             let mut new_recall = None;
+            let mut unprocessed = None;
+            let mut shown_lessons = std::collections::BTreeSet::new();
+            let mut notice = None;
+            let mut searched = std::collections::BTreeSet::new();
             if local.0.recall.is_some() {
+                notice = loaded
+                    .iter()
+                    .rev()
+                    .take_while(|message| {
+                        !matches!(
+                            message,
+                            session_message::Info::User(_) | session_message::Info::Assistant(_)
+                        )
+                    })
+                    .find_map(|message| match message {
+                        session_message::Info::Synthetic(item)
+                            if item.metadata.as_ref().is_none_or(|meta| {
+                                meta.get(&"compactionCheckpoint".into()).is_none()
+                            }) =>
+                        {
+                            Some(item.id.clone())
+                        }
+                        _ => None,
+                    })
+                    .filter(|id| {
+                        !recall_selections.contains_key(id)
+                            && sequences.get(id.as_lossless()).is_some_and(|sequence| {
+                                covered.is_none_or(|covered| covered < *sequence)
+                            })
+                    });
+                unprocessed = loaded
+                    .iter()
+                    .rev()
+                    .find_map(|message| {
+                        let session_message::Info::Assistant(assistant) = message else {
+                            return None;
+                        };
+                        let tools = assistant
+                            .content
+                            .iter()
+                            .filter_map(|part| match part {
+                                session_message::AssistantContent::Tool(tool)
+                                    if matches!(
+                                        tool.state,
+                                        session_message::ToolState::Completed(_)
+                                            | session_message::ToolState::Error(_)
+                                    ) =>
+                                {
+                                    Some(tool.as_ref())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        (!tools.is_empty()).then_some((assistant.id.clone(), tools))
+                    })
+                    .filter(|(id, _)| {
+                        !recall_selections.contains_key(id)
+                            && sequences.get(id.as_lossless()).is_some_and(|sequence| {
+                                covered.is_none_or(|covered| covered < *sequence)
+                            })
+                    })
+                    .map(|(id, tools)| {
+                        let agent = agent.id.to_utf8().unwrap_or_default();
+                        let events = tools
+                            .into_iter()
+                            .filter_map(|tool| {
+                                crate::resources::recall::event::Event::from_tool(
+                                    &session.id,
+                                    &agent,
+                                    tool,
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        (id, events)
+                    })
+                    .filter(|(_, events)| !events.is_empty());
                 let mut slots = Vec::new();
                 let mut offset = 0;
                 let offsets = loaded
@@ -2977,24 +3051,25 @@ impl Local {
                         Some((*sequences.get(&message_id(message)?)?, offset))
                     })
                     .collect::<Vec<_>>();
-                for (ordinal, user) in loaded
-                    .iter()
-                    .rev()
-                    .filter_map(|message| match message {
-                        session_message::Info::User(user) => Some(user),
-                        _ => None,
-                    })
-                    .enumerate()
-                {
-                    let latest = ordinal == 0;
-                    let Some(sequence) = sequences.get(user.id.as_lossless()) else {
+                let mut users = 0;
+                for (message, consumed) in loaded.iter().rev().filter_map(|message| match message {
+                    session_message::Info::User(user) => Some((&user.id, Some(user.time.consumed))),
+                    session_message::Info::Assistant(assistant) => Some((&assistant.id, None)),
+                    session_message::Info::Synthetic(item) => Some((&item.id, None)),
+                    _ => None,
+                }) {
+                    users += usize::from(consumed.is_some());
+                    let latest = consumed.is_some() && users == 1;
+                    let Some(sequence) = sequences.get(message.as_lossless()) else {
                         continue;
                     };
-                    let slot = recall_selections.remove(&user.id);
+                    let slot = recall_selections.remove(message);
                     if let Some(selection) = slot {
                         if covered.is_some_and(|covered| covered >= *sequence) {
                             continue;
                         }
+                        shown_lessons.extend(selection.lessons());
+                        searched.extend(selection.searched.clone());
                         if selection.is_empty() {
                             continue;
                         }
@@ -3005,15 +3080,15 @@ impl Local {
                         let id: ycoding_schema::LosslessString = format!(
                             "recall-slot:{}",
                             ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(
-                                &user.id
+                                message
                             ))
                         )
                         .into();
                         recall_slots
-                            .insert(id.clone(), (selection, latest.then(|| user.id.clone())));
+                            .insert(id.clone(), (selection, latest.then(|| message.clone())));
                         slots.push((index.min(prepared.messages.len()), *sequence, id));
-                    } else if latest && user.time.consumed.is_none() {
-                        new_recall = Some(user.id.clone());
+                    } else if latest && consumed == Some(None) {
+                        new_recall = Some(message.clone());
                     }
                 }
                 slots.sort_by_key(|(index, sequence, _)| (*index, *sequence));
@@ -3192,18 +3267,16 @@ impl Local {
                 request.volatile = true;
                 prepared.messages.push(request);
             }
-            let system_parts = prepared.system.len();
-            if let Some(run) = harness.as_ref() {
-                prepared.system =
-                    harness_hooks::apply(&prepared.system, &run.version, &run.lessons);
-            }
-            let guided = prepared.system.len() > system_parts;
             prepared.generation.max_tokens = prepared
                 .generation
                 .max_tokens
                 .or(prepared.model.defaults.output_limit);
             let context_window = context_pressure::effective_input_window(&resolved.info);
-            let input_limit = context_window - services.compaction.context_safety_margin_tokens;
+            let input_limit =
+                context_pressure::hard_input_cap_tokens(&context_pressure::capabilities(
+                    &resolved.info,
+                    services.compaction.context_safety_margin_tokens,
+                ));
             if let Some(package) = &mut project {
                 package.insert(
                     &mut prepared,
@@ -3258,6 +3331,7 @@ impl Local {
                     configuration: services.configuration.as_deref(),
                     input_limit,
                     automatic_budget: 0,
+                    memory_budget: 0,
                 };
                 let mut restorations = BTreeMap::new();
                 for (index, message) in prepared.messages.iter().enumerate() {
@@ -3309,12 +3383,227 @@ impl Local {
                     .retain(|_| keep(entries.next().expect("one lowered group per history entry")));
                 loaded.retain(keep);
             }
+            let mut automatic_budget = automatic_budget;
+            let mut event_memories = Vec::new();
+            if !replayed_memories.is_empty()
+                && let Some(recall) = &local.0.recall
+                && let Some(reply) = loaded.iter().rev().find_map(|message| match message {
+                    session_message::Info::Assistant(assistant) => Some(assistant),
+                    _ => None,
+                })
+            {
+                let text = reply
+                    .content
+                    .iter()
+                    .filter_map(|part| match part {
+                        session_message::AssistantContent::Text(text) => text.text.to_utf8().ok(),
+                        session_message::AssistantContent::Tool(tool) => match &tool.state {
+                            session_message::ToolState::Completed(state) => {
+                                Some(ycoding_schema::stringify_json(&JsonValue::Object(
+                                    state.input.clone(),
+                                )))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let ids = replayed_memories.iter().map(|(id, _)| id.clone()).collect();
+                recall.note_use(ids, text).await;
+            }
+            let mut event_record = None;
+            let mut recalled_events = false;
+            if let (Some(recall), Some((assistant, events)), Some(after)) =
+                (&local.0.recall, unprocessed, after)
+            {
+                let started = std::time::Instant::now();
+                let lessons = local
+                    .0
+                    .harness
+                    .get()
+                    .and_then(|hooks| hooks.lessons.clone());
+                let mut appended = recall
+                    .append_events(
+                        &session.id,
+                        &agent.id,
+                        &mut prepared,
+                        super::recall::Step {
+                            events: &events,
+                            budget: automatic_budget,
+                            delivered: replayed_memories.clone(),
+                            lessons: lessons.as_deref(),
+                            shown: shown_lessons,
+                        },
+                    )
+                    .await;
+                recalled_events = appended.injected;
+                automatic_budget = automatic_budget.saturating_sub(appended.context_tokens);
+                let items = std::mem::take(&mut appended.items);
+                event_memories.extend(
+                    items
+                        .iter()
+                        .filter(|item| item.stage == recall_schema::Stage::Injected)
+                        .map(|item| {
+                            (
+                                item.id.to_utf8().unwrap_or_default(),
+                                item.source.revision.to_utf8().unwrap_or_default(),
+                            )
+                        }),
+                );
+                let now = services.clock.now();
+                let mut recordings = Vec::new();
+                if !items.is_empty() {
+                    let (kind, subject) = match events.iter().find(|event| event.failure.is_some())
+                    {
+                        Some(event) => (recall_schema::CueKind::ToolError, event.tool.clone()),
+                        None => (
+                            recall_schema::CueKind::Path,
+                            events
+                                .iter()
+                                .flat_map(|event| &event.paths)
+                                .next()
+                                .cloned()
+                                .unwrap_or_default(),
+                        ),
+                    };
+                    let identity = format!(
+                        "event:{}",
+                        assistant.as_lossless().as_str().unwrap_or_default()
+                    );
+                    let cue = if recalled_events {
+                        Some(
+                            super::activation::detect(
+                                &services.store,
+                                super::activation::Cue {
+                                    session: &session.id,
+                                    kind,
+                                    subject: Some(&subject),
+                                    message: Some(&assistant),
+                                    identity: &identity,
+                                },
+                                now,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    recordings.push(super::activation::recorded(
+                        super::activation::Recording {
+                            session: &session.id,
+                            identity: &identity,
+                            trigger: recall_schema::Trigger::Cue,
+                            cue: cue.as_deref(),
+                            items,
+                            elapsed_ms: started.elapsed().as_millis() as i64,
+                            budget: Some(super::recall::MEMORY_TOKEN_LIMIT),
+                            abstention: None,
+                        },
+                        now,
+                    )?);
+                }
+                let selection =
+                    super::recall::replay::Selection::capture(&session, after, &mut [appended]);
+                event_record = Some((assistant, selection, recordings, now, None));
+            }
+            let mut notice_record = None;
+            let mut recalled_notice = false;
+            if let (Some(recall), Some(notice), None, Some(after)) =
+                (&local.0.recall, notice, &new_recall, after)
+            {
+                let started = std::time::Instant::now();
+                let user = local
+                    .read_session(&session.id, |store, id| {
+                        Ok(super::history::latest_user(&store.client.snapshot()?, id)?)
+                    })
+                    .await?;
+                let text = user.and_then(|user| {
+                    super::shared_context::task_text(&user.text, user.metadata.as_ref())
+                        .to_utf8()
+                        .ok()
+                });
+                if let Some(text) = text {
+                    let mut delivered = replayed_memories.clone();
+                    delivered.extend(event_memories.iter().cloned());
+                    let mut appended = recall
+                        .append_again(
+                            &session.id,
+                            &agent.id,
+                            &mut prepared,
+                            super::recall::Again {
+                                text,
+                                window: super::recall::Window {
+                                    input_limit,
+                                    automatic_budget,
+                                },
+                                delivered: &delivered,
+                                searched: &searched,
+                            },
+                        )
+                        .await;
+                    recalled_notice = appended.injected;
+                    recall_context.fresh_memory += appended.context_tokens;
+                    let opportunity = appended.opportunity;
+                    let mut items = std::mem::take(&mut appended.items);
+                    items
+                        .retain(|item| item.rejection != Some(recall_schema::Rejection::Duplicate));
+                    let now = services.clock.now();
+                    let mut recordings = Vec::new();
+                    if !items.is_empty() || appended.abstention.is_some() {
+                        let identity = format!(
+                            "notice:{}",
+                            notice.as_lossless().as_str().unwrap_or_default()
+                        );
+                        let cue = if recalled_notice {
+                            Some(
+                                super::activation::detect(
+                                    &services.store,
+                                    super::activation::Cue {
+                                        session: &session.id,
+                                        kind: recall_schema::CueKind::Lifecycle,
+                                        subject: Some("run without a new message"),
+                                        message: None,
+                                        identity: &identity,
+                                    },
+                                    now,
+                                )
+                                .await?,
+                            )
+                        } else {
+                            None
+                        };
+                        recordings.push(super::activation::recorded(
+                            super::activation::Recording {
+                                session: &session.id,
+                                identity: &identity,
+                                trigger: recall_schema::Trigger::Prompt,
+                                cue: cue.as_deref(),
+                                items,
+                                elapsed_ms: started.elapsed().as_millis() as i64,
+                                budget: Some(super::recall::MEMORY_TOKEN_LIMIT),
+                                abstention: appended.abstention,
+                            },
+                            now,
+                        )?);
+                    }
+                    if appended.searched.is_some() {
+                        let selection = super::recall::replay::Selection::capture(
+                            &session,
+                            after,
+                            &mut [appended],
+                        );
+                        notice_record = Some((notice, selection, recordings, now, opportunity));
+                    }
+                }
+            }
             let mut recall_record = None;
             let newly_recalled = match (&local.0.recall, new_recall, after) {
                 (Some(recall), Some(user), Some(after)) => {
                     let started = std::time::Instant::now();
                     let mut automatic_remaining = automatic_budget;
                     let mut delivered = replayed_memories.clone();
+                    delivered.append(&mut event_memories);
                     let mut delegated = if session.parent_id.is_some()
                         && !loaded.iter().any(|message| {
                             matches!(
@@ -3334,7 +3623,11 @@ impl Local {
                                     local_skills: &local_skills,
                                     configuration: services.configuration.as_deref(),
                                     input_limit,
-                                    automatic_budget: automatic_remaining,
+                                    automatic_budget: super::recall::AUTOMATIC_TOKEN_LIMIT
+                                        .saturating_sub(
+                                            recall_context.automatic_skill + recall_context.replay,
+                                        ),
+                                    memory_budget: automatic_remaining,
                                 },
                             )
                             .await?;
@@ -3356,8 +3649,21 @@ impl Local {
                             );
                         }
                         recall_context.delegated = delegated.context_tokens;
-                        automatic_remaining =
-                            automatic_remaining.saturating_sub(delegated.context_tokens);
+                        let taken = if delegated.context_tokens <= automatic_remaining {
+                            delegated.context_tokens
+                        } else {
+                            delegated
+                                .items
+                                .iter()
+                                .filter(|item| {
+                                    item.kind == recall_schema::Kind::Memory
+                                        && item.stage == recall_schema::Stage::Restored
+                                })
+                                .filter_map(|item| item.tokens)
+                                .map(|tokens| tokens.get() as usize)
+                                .sum()
+                        };
+                        automatic_remaining = automatic_remaining.saturating_sub(taken);
                         delegated
                     } else {
                         super::recall::Appended::none()
@@ -3390,19 +3696,21 @@ impl Local {
                     }
                     let now = services.clock.now();
                     let mut recordings = Vec::new();
-                    for (identity, trigger, items) in [
+                    for (identity, trigger, items, abstention) in [
                         (
                             "delegation".to_owned(),
                             recall_schema::Trigger::Delegation,
                             std::mem::take(&mut delegated.items),
+                            None,
                         ),
                         (
                             format!("memory:{}", user.as_lossless().as_str().unwrap_or_default()),
                             recall_schema::Trigger::Prompt,
                             std::mem::take(&mut appended.items),
+                            appended.abstention,
                         ),
                     ] {
-                        if items.is_empty() {
+                        if items.is_empty() && abstention.is_none() {
                             continue;
                         }
                         recordings.push(super::activation::recorded(
@@ -3414,6 +3722,7 @@ impl Local {
                                 items,
                                 elapsed_ms: started.elapsed().as_millis() as i64,
                                 budget: Some(automatic_budget),
+                                abstention,
                             },
                             now,
                         )?);
@@ -3429,7 +3738,7 @@ impl Local {
                 }
                 _ => false,
             };
-            let recalled = newly_recalled || replayed;
+            let recalled = newly_recalled || replayed || recalled_events || recalled_notice;
             let input_cap =
                 context_pressure::hard_input_cap_tokens(&context_pressure::Capabilities {
                     context_window_tokens: context_window,
@@ -3595,7 +3904,11 @@ impl Local {
                 }
                 None => None,
             };
-            if let Some((user, selection, recordings, now, opportunity)) = recall_record {
+            for (user, selection, recordings, now, opportunity) in event_record
+                .into_iter()
+                .chain(notice_record)
+                .chain(recall_record)
+            {
                 super::activation::record_recall_selection(
                     &services.store,
                     session.id.clone(),
@@ -3683,6 +3996,16 @@ impl Local {
             let effort_cache_key = begin.prompt_cache_key.clone();
             let effort_saved = saved.clone();
             let effort_connection = connection.clone();
+            let persistent_inserted = super::persistent::Mode::of(&resolved.info)
+                .map(|mode| {
+                    super::persistent::apply(
+                        &mut prepared,
+                        &mode,
+                        super::persistent::selected(&selection),
+                        &loaded,
+                    )
+                })
+                .unwrap_or_default();
             let (mut prepared, effort_updates) = local
                 .off_reactor(move |local| {
                     let updates = super::effort::prepare(
@@ -3831,7 +4154,9 @@ impl Local {
                 ));
                 openai_options.push((
                     "continuationInputStart",
-                    JsonValue::Number(effort_updates.input_start(start) as f64),
+                    JsonValue::Number(
+                        effort_updates.input_start(persistent_inserted.input_start(start)) as f64,
+                    ),
                 ));
                 prepared.provider_options =
                     Some(with_openai(cache.provider_options, &openai_options));
@@ -3952,10 +4277,7 @@ impl Local {
                             _ => None,
                         })
                 } else {
-                    services
-                        .snapshots
-                        .as_ref()
-                        .and_then(|snapshots| snapshots.capture())
+                    capture_snapshot(services).await
                 },
             );
             work.async_shells = async_shells;
@@ -4008,7 +4330,7 @@ impl Local {
                 work.queue.clone(),
             )
             .with_live_draft(work.live_draft.clone());
-            publisher.reject_local_tools = recovery && text_only;
+            publisher.reject_local_tools = text_only;
             publisher.scoped_context =
                 tracked.project.is_some() || (session.parent_id.is_some() && recalled);
             if replay_opportunity {
@@ -4100,7 +4422,6 @@ impl Local {
                     settlement,
                     local.is_subscription_selection(&selection, &saved),
                     recalled,
-                    guided,
                     cost,
                 );
                 *work.usage.lock().unwrap_or_else(|error| error.into_inner()) = Some(
@@ -4118,6 +4439,7 @@ impl Local {
             let mut observed_finish = publisher.settlement.as_ref().map(|finish| finish.reason);
             let step_problem: Option<unfinished_ending::Problem>;
             let tool_input_exhausted: bool;
+            let mut quiet = false;
             match result {
                 Err(failure) => {
                     let mut failure = failure;
@@ -4161,6 +4483,7 @@ impl Local {
                     let overflowed = work.overflow.load(std::sync::atomic::Ordering::Relaxed);
                     if overflowed
                         && overflow.is_none()
+                        && input_cap < i64::MAX
                         && compaction_gate::can_reduce(&prepared, &loaded, input_cap)
                     {
                         overflow = Some(Overflow::Pending);
@@ -4244,7 +4567,19 @@ impl Local {
                             "The provider still rejected the request for context overflow after one compaction rebase",
                         )
                     } else {
-                        failure
+                        match failure {
+                            Error::Runner(mut failure) if overflowed && input_cap == i64::MAX => {
+                                failure.message = format!(
+                                    "{}\nSet providers.{}.models.{}.limit.context so YCoding can compact before the provider refuses.",
+                                    failure.message.to_utf8().unwrap_or_default(),
+                                    selection.provider_id.0.as_str().unwrap_or_default(),
+                                    selection.id.as_str().unwrap_or_default(),
+                                )
+                                .into();
+                                Error::Runner(failure)
+                            }
+                            failure => failure,
+                        }
                     };
                     local.fail(&session.id, &work, &failure).await?;
                     // Recording is best effort after a failed Step; the Step failure stays the cause.
@@ -4346,13 +4681,35 @@ impl Local {
                         only_malformed_tool,
                         only_unknown_tool,
                         tool_without_call,
-                        text_only && recovery && publisher.rejected_local_tool,
+                        text_only && publisher.rejected_local_tool,
                     );
                     tool_input_exhausted = only_bad_tool
                         && recovery_attempts >= unfinished_ending::MAX_RECOVERY_ATTEMPTS;
-                    let recovery_exhausted = (recovery
-                        && recovery_attempts >= unfinished_ending::MAX_RECOVERY_ATTEMPTS)
-                        || tool_input_exhausted;
+                    if woken
+                        && only_notices
+                        && observed_finish == Some(llm::FinishReason::Stop)
+                        && !publisher.assistant_text
+                        && !publisher.continuation
+                        && !publisher.rejected_local_tool
+                        && !tool_input_exhausted
+                        && !settlement
+                            .is_some_and(|settlement| turn_open(settlement, &metadata_key))
+                    {
+                        let jobs = local.0.shell_jobs.clone();
+                        quiet = local
+                            .read_session(&session.id, move |store, id| {
+                                Ok(react::work_running(
+                                    &store.client.snapshot()?,
+                                    jobs.as_ref(),
+                                    id,
+                                )?)
+                            })
+                            .await?;
+                    }
+                    let recovery_exhausted = !quiet
+                        && ((recovery
+                            && recovery_attempts >= unfinished_ending::MAX_RECOVERY_ATTEMPTS)
+                            || tool_input_exhausted);
                     let failure = if recovery_exhausted && malformed.is_some() {
                         Some(error(
                             "provider.invalid-output",
@@ -4425,10 +4782,13 @@ impl Local {
                             Some(&assistant),
                             "session.step.ended",
                             with_usage(
-                                local.snapshot_end(
-                                    &work,
-                                    ObjectEncoder::new().field("finish", finish(settlement.reason)),
-                                ),
+                                local
+                                    .snapshot_end(
+                                        &work,
+                                        ObjectEncoder::new()
+                                            .field("finish", finish(settlement.reason)),
+                                    )
+                                    .await,
                                 settlement,
                                 &served,
                                 &prepared,
@@ -4508,36 +4868,18 @@ impl Local {
             step += 1;
             overflow = None;
             auth_refreshed = false;
-            let quiet_wait = observed_finish == Some(llm::FinishReason::Stop)
-                && !publisher.assistant_text
-                && !publisher.continuation
-                && !publisher.has_tool_call()
-                && !recovery
-                && !user_reply_pending
-                && inputs.is_empty()
-                && step_input != react::StepInput::Work
-                && ((!continuation && step_input == react::StepInput::Observations)
-                    || ((continuation || step_input == react::StepInput::Completions)
-                        && local.waiting_for_work(&session.id).await?));
-            let verdict = react::evaluate(
-                &react::Observation {
-                    finish: observed_finish,
-                    assistant_text: publisher.assistant_text,
-                    continuation: publisher.continuation,
-                    recovery_attempts,
-                },
-                quiet_wait,
-            );
+            let verdict = react::evaluate(&react::Observation {
+                finish: observed_finish,
+                assistant_text: publisher.assistant_text,
+                turn_open: publisher
+                    .settlement
+                    .as_ref()
+                    .is_some_and(|settlement| turn_open(settlement, &metadata_key)),
+                quiet,
+                continuation: publisher.continuation,
+                recovery_attempts,
+            });
             let decision = verdict.decision;
-            if let Some(run) = harness.as_mut() {
-                run.observe(
-                    publisher
-                        .settlement
-                        .as_ref()
-                        .and_then(|settlement| settlement.usage.as_ref())
-                        .and_then(|usage| usage.total_tokens),
-                );
-            }
             if local.0.standalone.is_none() {
                 react::record(
                     &services.store,
@@ -4565,7 +4907,6 @@ impl Local {
                 recovery_problem = step_problem;
                 recovery_delay_ms = Some(unfinished_ending::backoff_ms(recovery_attempts));
             } else if verdict.basis == react::Basis::Answered
-                || quiet_wait
                 || (verdict.basis == react::Basis::ToolResults
                     && publisher.has_tool_call()
                     && !publisher.tool_input_error
@@ -4592,10 +4933,9 @@ impl Local {
             }
             continuation = force;
             if !continuation {
-                user_reply_pending = false;
                 super::voice::finish_turn(&request).await;
             }
-            step_input = react::StepInput::None;
+            work_promoted = false;
             drop(step_guard.take());
         }
     }
@@ -5674,10 +6014,7 @@ impl Local {
             0,
             false,
             false,
-            services
-                .snapshots
-                .as_ref()
-                .and_then(|snapshots| snapshots.capture()),
+            capture_snapshot(services).await,
         ));
         self.0
             .active
@@ -5836,6 +6173,7 @@ impl Local {
         self.fail_unsettled(id, work, &failure).await?;
         let mut fields = self
             .snapshot_end(work, ObjectEncoder::new().field("error", &failure))
+            .await
             .finish();
         let settled = work
             .usage
@@ -5872,21 +6210,31 @@ impl Local {
         .await
     }
 
-    fn snapshot_end(&self, work: &Work, fields: ObjectEncoder) -> ObjectEncoder {
-        let snapshot = self
-            .0
-            .services
-            .snapshots
-            .as_ref()
-            .and_then(|snapshots| snapshots.capture());
-        let files = work
-            .start_snapshot
-            .as_ref()
-            .zip(snapshot.as_ref())
-            .and_then(|(from, to)| self.0.services.snapshots.as_ref()?.files(from, to).ok());
+    async fn snapshot_end(&self, work: &Work, fields: ObjectEncoder) -> ObjectEncoder {
+        let (snapshot, files, unavailable) = match self.0.services.snapshots.clone() {
+            Some(snapshots) => {
+                let start = work.start_snapshot.clone();
+                crate::exec::spawn_blocking(move || {
+                    let end = snapshots.capture();
+                    let files = start
+                        .as_ref()
+                        .zip(end.as_ref())
+                        .and_then(|(from, to)| snapshots.files(from, to).ok());
+                    let unavailable = (start.is_none() || end.is_none())
+                        .then(|| snapshots.unavailable())
+                        .flatten()
+                        .map(LosslessString::from);
+                    (end, files, unavailable)
+                })
+                .await
+                .unwrap_or_default()
+            }
+            None => (None, None, None),
+        };
         fields
             .optional("snapshot", &snapshot)
             .optional("files", &files)
+            .optional("snapshotUnavailable", &unavailable)
     }
 
     async fn observe_context(
@@ -5908,7 +6256,9 @@ impl Local {
             (None, None)
         } else {
             let shells = if let Some(jobs) = &self.0.shell_jobs {
-                let sessions = services.store.index_snapshot()?;
+                let sessions =
+                    crate::session::index::once_recovered(|| services.store.index_snapshot())
+                        .await?;
                 Some(jobs.shell_observation(|owner| {
                     owner == id
                         || sessions.root_id_of(owner.as_lossless()) == Some(id.as_lossless())
@@ -6800,6 +7150,16 @@ fn response_id(settlement: &llm::Finish, key: &str) -> Option<ycoding_schema::Lo
         _ => None,
     }
 }
+fn turn_open(settlement: &llm::Finish, key: &str) -> bool {
+    let Some(JsonValue::Object(metadata)) = settlement.provider_metadata.as_ref() else {
+        return false;
+    };
+    let Some(JsonValue::Object(state)) = metadata.get(&key.into()) else {
+        return false;
+    };
+    state.get(&"endTurn".into()) == Some(&JsonValue::Bool(false))
+}
+
 fn connection_identity_digest(
     info: &ycoding_schema::model::Info,
     selection: &ycoding_schema::model::Ref,

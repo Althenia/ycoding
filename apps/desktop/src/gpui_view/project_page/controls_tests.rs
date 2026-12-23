@@ -403,6 +403,8 @@ fn project_overview_renders_v3_cards_responsive_grid_and_detail_navigation(
         &sent.borrow()[..],
         &[Intent::SelectProject("cgrp_x".into())]
     );
+    assert!(cx.debug_bounds("project-v3-banner-art").is_some());
+    press(cx, "projects-more");
     assert!(
         cx.debug_bounds("project-detail-cgrp_x").is_some(),
         "clicking Project Home must open detail view"
@@ -571,6 +573,8 @@ fn project_members_excludes_other_projects_and_keeps_detach_disabled_when_busy(
     cx.simulate_resize(gpui::size(px(1280.), px(840.)));
     cx.run_until_parked();
 
+    assert!(cx.debug_bounds("project-v3-open-master").is_some());
+    press(cx, "projects-more");
     assert!(
         cx.debug_bounds("project-open-ses_a").is_some(),
         "Master row must expose Open action"
@@ -631,6 +635,7 @@ fn project_settings_refreshes_on_workspace_load_and_blocks_stale_toggles(cx: &mu
     });
     cx.run_until_parked();
 
+    press(cx, "projects-more");
     let save = cx
         .debug_bounds("project-settings-save-delegation-cgrp_x")
         .expect("Save delegation button in Settings");
@@ -718,6 +723,7 @@ fn swarm_board_stays_in_execution_when_stale_and_scopes_owner_open_to_roster(
     cx.simulate_resize(gpui::size(px(1280.), px(840.)));
     cx.run_until_parked();
 
+    press(cx, "projects-more");
     assert!(
         cx.debug_bounds("project-execution-scroll").is_some(),
         "Swarm board jump must stay in execution view when catalog is stale"
@@ -779,6 +785,8 @@ fn swarm_board_stays_in_execution_when_stale_and_scopes_owner_open_to_roster(
     });
     cx.simulate_resize(gpui::size(px(1280.), px(840.)));
     cx.run_until_parked();
+    assert!(cx.debug_bounds("project-v3-owner-0").is_some());
+    press(cx, "projects-more");
 
     let open_b = cx
         .debug_bounds("swarm-task-open-task_build")
@@ -810,4 +818,231 @@ fn swarm_board_stays_in_execution_when_stale_and_scopes_owner_open_to_roster(
         cx.debug_bounds("swarm-task-session-task_external")
             .is_none()
     );
+}
+
+struct ReconnectHarness {
+    state: ui::State,
+    sent: Rc<RefCell<Vec<Intent>>>,
+    jump: Option<ProjectScreenTarget>,
+}
+
+impl Render for ReconnectHarness {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        let sent = self.sent.clone();
+        div().size_full().flex().flex_col().child(Page {
+            jump: self.jump,
+            state: self.state.clone(),
+            submit: Rc::new(move |intent| sent.borrow_mut().push(intent)),
+            palette: crate::presentation::shell_palette("studio", true),
+        })
+    }
+}
+
+fn press(cx: &mut gpui::VisualTestContext, id: &'static str) {
+    let bounds = cx.debug_bounds(id).expect(id);
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn member_changes_are_off_with_the_reason_while_reconnecting_and_work_afterwards(
+    cx: &mut TestAppContext,
+) {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let (view, cx) = cx.add_window_view(|_, _| ReconnectHarness {
+        state: fixture_state(),
+        sent: sent.clone(),
+        jump: Some(ProjectScreenTarget::Members),
+    });
+    cx.run_until_parked();
+    press(cx, "project-v3-new-member");
+    assert!(cx.debug_bounds("project-reconnecting").is_none());
+
+    view.update(cx, |harness, cx| {
+        harness.state.connection.phase = ui::ConnectionPhase::Reconnecting;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-reconnecting").is_some());
+    press(cx, "project-v3-detach-0");
+    press(cx, "project-v3-create-member");
+    assert_eq!(sent.borrow().len(), 0);
+    assert!(cx.debug_bounds("project-v3-create-member").is_some());
+
+    view.update(cx, |harness, cx| {
+        harness.state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 5,
+            version: "fixture".into(),
+            pid: 1,
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-reconnecting").is_none());
+    press(cx, "project-v3-detach-0");
+    press(cx, "project-v3-create-member");
+    assert_eq!(sent.borrow().len(), 2);
+}
+
+#[gpui::test]
+fn the_new_project_form_stays_while_reconnecting_and_creates_nothing(cx: &mut TestAppContext) {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let (view, cx) = cx.add_window_view(|_, _| ReconnectHarness {
+        state: fixture_state(),
+        sent: sent.clone(),
+        jump: None,
+    });
+    cx.run_until_parked();
+    press(cx, "projects-new");
+    assert!(cx.debug_bounds("projects-create").is_some());
+
+    view.update(cx, |harness, cx| {
+        harness.state.connection.phase = ui::ConnectionPhase::Reconnecting;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-reconnecting").is_some());
+    press(cx, "projects-create");
+    assert!(
+        sent.borrow()
+            .iter()
+            .all(|intent| !matches!(intent, Intent::CreateProject { .. }))
+    );
+    assert!(cx.debug_bounds("projects-create").is_some());
+}
+
+#[gpui::test]
+fn a_rejected_member_change_keeps_the_form_says_why_and_closes_once_it_works(
+    cx: &mut TestAppContext,
+) {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let (view, cx) = cx.add_window_view(|_, _| ReconnectHarness {
+        state: fixture_state(),
+        sent: sent.clone(),
+        jump: Some(ProjectScreenTarget::Members),
+    });
+    cx.run_until_parked();
+    press(cx, "project-v3-new-member");
+    press(cx, "project-v3-create-member");
+    assert_eq!(sent.borrow().len(), 1);
+    assert!(cx.debug_bounds("project-v3-create-member").is_some());
+
+    view.update(cx, |harness, cx| {
+        harness.state.project_changes.failure =
+            Some("The Project change was not saved. Synthetic refusal.".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-change-failure").is_some());
+    press(cx, "project-v3-create-member");
+    assert_eq!(sent.borrow().len(), 2);
+    assert_eq!(sent.borrow()[0], sent.borrow()[1]);
+
+    view.update(cx, |harness, cx| {
+        harness.state.project_changes.failure = None;
+        harness
+            .state
+            .project_changes
+            .record(&ui::ProjectRequest::Add("cgrp_x".into()), true);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-change-failure").is_none());
+    assert!(cx.debug_bounds("project-v3-create-member").is_none());
+}
+
+#[gpui::test]
+fn a_removal_refused_for_running_work_offers_stop_and_remove_for_that_member(
+    cx: &mut TestAppContext,
+) {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let (view, cx) = cx.add_window_view(|_, _| ReconnectHarness {
+        state: fixture_state(),
+        sent: sent.clone(),
+        jump: Some(ProjectScreenTarget::Members),
+    });
+    cx.run_until_parked();
+    let refuse = |cx: &mut gpui::VisualTestContext, reason: &str| {
+        view.update(cx, |harness, cx| {
+            harness.state.project_changes.failure = Some(reason.into());
+            harness.state.project_changes.stoppable = Some(("cgrp_x".into(), "ses_member".into()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    refuse(
+        cx,
+        "Not sent: Session ses_member is not a member of this Project",
+    );
+    assert!(cx.debug_bounds("project-stop-and-remove").is_none());
+
+    refuse(
+        cx,
+        "Not sent: Session ses_member was not removed from the Project because work is running now. Use Stop and remove, or interrupt and cancel it first: Session ses_member is executing.",
+    );
+    press(cx, "project-stop-and-remove");
+    assert_eq!(
+        *sent.borrow(),
+        vec![Intent::ChangeMember {
+            revision: 5,
+            change: ui::MemberChange::StopAndDetach {
+                project: "cgrp_x".into(),
+                session_id: "ses_member".into(),
+            },
+        }]
+    );
+}
+
+#[gpui::test]
+fn own_reply_a_refused_member_form_stays_open_when_another_change_succeeds(
+    cx: &mut TestAppContext,
+) {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let (view, cx) = cx.add_window_view(|_, _| ReconnectHarness {
+        state: fixture_state(),
+        sent: sent.clone(),
+        jump: Some(ProjectScreenTarget::Members),
+    });
+    cx.run_until_parked();
+    press(cx, "project-v3-new-member");
+    press(cx, "project-v3-create-member");
+    assert_eq!(sent.borrow().len(), 1);
+
+    view.update(cx, |harness, cx| {
+        harness
+            .state
+            .project_changes
+            .record(&ui::ProjectRequest::Add("cgrp_x".into()), false);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.update(cx, |harness, cx| {
+        harness
+            .state
+            .project_changes
+            .record(&ui::ProjectRequest::Update("cgrp_x".into()), true);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-v3-create-member").is_some());
+}
+
+struct NewProjectHarness(ui::State);
+
+impl Render for NewProjectHarness {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div().size_full().flex().flex_col().child(Page {
+            jump: Some(ProjectScreenTarget::NewProject),
+            state: self.0.clone(),
+            submit: Rc::new(|_| {}),
+            palette: crate::presentation::shell_palette("studio", true),
+        })
+    }
+}
+
+#[gpui::test]
+fn the_new_project_form_is_shown_without_the_register_under_it(cx: &mut TestAppContext) {
+    let (_, cx) = cx.add_window_view(|_, _| NewProjectHarness(fixture_state()));
+    assert!(cx.debug_bounds("projects-create-form").is_some());
+    assert!(cx.debug_bounds("projects-register").is_none());
 }

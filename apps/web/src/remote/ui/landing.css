@@ -393,7 +393,7 @@
 .landing .new-session-composer__surface { position: relative; gap: var(--yc-space-2); padding: 0; border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }
 .landing .new-session-composer__repository { display: flex; align-items: center; gap: var(--yc-space-2); flex-wrap: wrap; }
 .landing .new-session-composer__repository .mini-picker__trigger { inline-size: 100%; min-block-size: var(--yc-control-h-dense); padding-inline: var(--yc-space-2); border-color: transparent; border-radius: var(--yc-radius-detail); background: transparent; color: var(--yc-accent-ink); font: var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
-.landing .new-session-composer__repository > :is(.mini-picker, .loading-placeholder--repository) { flex: 0 1 18rem; }
+.landing .new-session-composer__repository > :is(.mini-picker, .loading-placeholder--repository) { flex: 0 1 min(18rem, 45%); }
 .landing .new-session-composer__repository .mini-picker__trigger span { text-align: start; }
 .landing .new-session-composer__refresh,
 .landing .new-session-composer__browse { inline-size: var(--yc-control-h-dense); block-size: var(--yc-control-h-dense); border-color: transparent; border-radius: var(--yc-radius-control); background: transparent; }

@@ -30,7 +30,7 @@ export type RemoteHttpOptions = {
 }
 
 /** The OAuth providers the relay accepts, in the order the sign-in screen offers them. */
-export const SIGN_IN_PROVIDERS = [{ id: "google", label: "Continue with Google" }] as const
+export const SIGN_IN_PROVIDERS = [{ id: "google", label: "Continue in browser", name: "Google" }] as const
 
 export function createInviteHttp(options: RemoteHttpOptions = {}) {
   const base = options.baseURL ?? ""
@@ -135,7 +135,7 @@ export function createPushHttp(options: RemoteHttpOptions = {}) {
       if (!result.ok) return result
       if (!isRecord(result.value) || typeof result.value.publicKey !== "string" || result.value.publicKey.length === 0)
         return failure(200, "The response was not an API document", "unexpected-body")
-      return { ok: true, value: { publicKey: result.value.publicKey } }
+      return { ok: true, value: { publicKey: result.value.publicKey, ...(result.value.projectFilters === true ? { projectFilters: true as const } : {}) } }
     },
     subscribe: async (input: PushRegistration): Promise<RemoteHttpResult<void>> => {
       const result = await request("POST", "/api/push/subscriptions", input)

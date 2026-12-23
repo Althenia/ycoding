@@ -1,4 +1,3 @@
-use ycoding_core::harness::Mode;
 use ycoding_core::resources::config::decode_document;
 use ycoding_core::session::harness_config::{Resolved, resolve};
 use ycoding_schema::{JsonValue, parse_json};
@@ -16,77 +15,35 @@ fn absent_configuration_leaves_the_harness_off() {
 }
 
 #[test]
-fn explicit_switch_controls_adaptation_independently_of_mode_and_limits() {
+fn explicit_switch_controls_the_harness_independently_of_mode() {
     let values = layers(&[
-        r#"{"enabled":false,"mode":"parallel","steps":3}"#,
-        r#"{"max_concurrency":2}"#,
+        r#"{"enabled":false,"mode":"parallel"}"#,
         r#"{"enabled":true}"#,
         r#"{"mode":"disabled"}"#,
     ]);
     let after = |count| resolve(values.iter().take(count)).unwrap().unwrap();
-    assert!(!after(2).active());
-    assert_eq!(after(2).settings.mode, Mode::Parallel);
-    assert_eq!(after(2).settings.steps, 3);
-    assert!(after(3).active());
-    assert!(!after(4).active());
+    assert!(!after(1).active());
+    assert!(after(2).active());
+    assert!(!after(3).active());
     assert!(resolve(layers(&[r#"{"enabled":"yes"}"#]).iter()).is_err());
+    assert!(resolve(layers(&[r#"{"mode":"eager"}"#]).iter()).is_err());
 }
 
 #[test]
-fn empty_configuration_selects_sequential_with_one_candidate_and_one_round() {
-    let values = layers(&["{}"]);
-    let resolved = resolve(values.iter()).unwrap().unwrap();
-    assert_eq!(resolved.settings.mode, Mode::Sequential);
-    assert_eq!(resolved.settings.steps, 1);
-    assert_eq!(resolved.settings.max_depth, 1);
-}
-
-#[test]
-fn every_mode_is_selectable_and_unset_fields_keep_their_defaults() {
-    for (text, mode) in [
-        ("adaptive", Mode::Adaptive),
-        ("parallel", Mode::Parallel),
-        ("sequential", Mode::Sequential),
-        ("disabled", Mode::Disabled),
-    ] {
-        let values = layers(&[&format!(r#"{{"mode":"{text}"}}"#)]);
-        let resolved = resolve(values.iter()).unwrap().unwrap();
-        assert_eq!(resolved.settings.mode, mode);
-        let defaults = Resolved::default();
-        assert_eq!(resolved.settings.steps, defaults.settings.steps);
-        assert_eq!(resolved.ceiling, defaults.ceiling);
-    }
-}
-
-#[test]
-fn later_layers_override_fields_independently() {
+fn settings_removed_with_the_task_loop_are_accepted_and_change_nothing() {
     let values = layers(&[
-        r#"{"mode":"parallel","steps":3,"max_depth":2,"ceiling":{"skills":["a"],"max_items":8}}"#,
-        r#"{"steps":5,"min_signals":0,"ceiling":{"plugins":["p"]}}"#,
+        r#"{"mode":"adaptive","steps":3,"max_concurrency":4,"max_depth":2,"max_tokens":9,"max_latency_ms":9,"min_signals":0,"recall_limit":1,"ceiling":{"skills":["a"],"max_items":8}}"#,
     ]);
-    let resolved = resolve(values.iter()).unwrap().unwrap();
-    assert_eq!(resolved.settings.mode, Mode::Parallel);
-    assert_eq!(resolved.settings.steps, 5);
-    assert_eq!(resolved.settings.max_depth, 2);
-    assert_eq!(resolved.settings.min_signals, 0);
-    assert_eq!(resolved.ceiling.skills, ["a".to_string()].into());
-    assert_eq!(resolved.ceiling.plugins, ["p".to_string()].into());
-    assert_eq!(resolved.ceiling.max_items, 8);
-}
-
-#[test]
-fn out_of_range_and_unknown_values_are_rejected() {
-    for document in [
-        r#"{"mode":"eager"}"#,
-        r#"{"steps":0}"#,
-        r#"{"max_depth":256}"#,
-        r#"{"max_tokens":-1}"#,
-        r#"{"ceiling":{"max_items":0}}"#,
-        r#"{"ceiling":{"skills":[1]}}"#,
-    ] {
-        let values = layers(&[document]);
-        assert!(resolve(values.iter()).is_err(), "{document}");
-    }
+    assert_eq!(
+        resolve(values.iter()).unwrap().unwrap(),
+        Resolved::default()
+    );
+    assert!(Resolved::default().active());
+    let decoded = decode_document(
+        r#"{"harness":{"mode":"adaptive","steps":3,"max_concurrency":4,"max_depth":2,"max_tokens":9,"max_latency_ms":9,"min_signals":0,"recall_limit":1,"ceiling":{"skills":["a"],"max_items":8}}}"#,
+        "fixture.jsonc",
+    );
+    assert!(decoded.diagnostics.is_empty());
 }
 
 #[test]

@@ -276,7 +276,7 @@ MCP prompts are also runnable as commands named `<server>:<prompt>`, with charac
 
 ## Built-in role prompts
 
-The shared primary prompt directs agents to record an initial Goal only at the user’s explicit request and verify it with `get`. The tool schema supplies the same boundary to other callers. Bound Sessions discover `session_control` through `ycoding.tool.session-control`; standalone Sessions retain their four-tool set. Neither `goal` nor `session_control` is an external Session tool. Project controllers discover `status` through the scoped `project` tool, not a general Session selector.
+The `goal` tool lets every Session, including a subagent, set, update, stop and clear its own Goal; its schema states the rules ([Goals](./runtime.md#autonomy)). Bound Sessions discover `session_control` through `ycoding.tool.session-control`; standalone Sessions retain their four-tool set. Neither `goal` nor `session_control` is an external Session tool. Project controllers discover `status` through the scoped `project` tool, not a general Session selector.
 
 Edit the shipped [role definitions](../apps/core/src/resources/agent/agents/) and [shared prompts](../apps/core/src/resources/agent/prompts/) in `apps/core`. The [base and model-family prompts](../apps/core/src/session/system_prompt/) belong to the Session generator. These are the source files; do not mirror them at the repository root. The `agents/` and `prompts/` paths below are editable runtime configuration, not additional source directories.
 
@@ -411,7 +411,7 @@ Invoke a registered skill with `$skill-id` at the start of a prompt or after whi
 | What happened in one Session | Session history: messages, durable events and provider-request records | [Runtime](./runtime.md) |
 | What was learned | OKF memory: durable, verified facts, decisions and their sources | [Memory](./memory.md) |
 | What belongs in this request | Cue & Recall, which selects concepts and skills and records a receipt | [Cue & Recall](./cue-retrieval.md) |
-| What guidance should improve | Harness², which proposes, tests and publishes guidance revisions and records experiences | [Recursive harness adaptation](./harness.md) |
+| What to do differently next time | Harness², which saves lessons from observed failures and offers them again | [Harness²](./harness.md) |
 | How to do a kind of task | Skills: when the procedure applies and what it needs | This page |
 | What the runtime does | Harness configuration: permissions, agents, commands, hooks and provider settings | [Configuration](./configuration.md) |
 

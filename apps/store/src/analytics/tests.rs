@@ -1,8 +1,8 @@
 use super::{Worker, apply, checkpoint, cleanup, schema};
 use crate::analytics::{
     BATCH_SIZE, Cancellation, Change, Column, ColumnType, Delivery, DeliveryTable, Engine, Error,
-    IntentTable, Operation, Query, REPORT_DEADLINE, ReportRows, Source, SourceRow, privacy_changed,
-    record,
+    Intent, IntentTable, Operation, Query, REPORT_DEADLINE, ReportRows, Source, SourceRow,
+    privacy_changed, record,
 };
 use crate::{
     Catalog, IndexDefinition, Metadata, Options, Snapshot, Store, TableDeclaration, TableSpec,
@@ -16,7 +16,7 @@ use std::time::Instant;
 
 struct Facts;
 struct Consent;
-static FAIL_SECOND: AtomicBool = AtomicBool::new(false);
+static FAIL_ID: AtomicU64 = AtomicU64::new(0);
 static SOURCE_ROWS: AtomicU64 = AtomicU64::new(0);
 static SERIAL: Mutex<()> = Mutex::new(());
 static PAGE_BARRIER: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> =
@@ -73,12 +73,14 @@ fn normalized(row: (u64, i64)) -> SourceRow {
     }
 }
 fn load(snapshot: &Snapshot, identity: &[u8]) -> Result<Option<SourceRow>, crate::Error> {
-    if identity == 2_u64.to_be_bytes() && FAIL_SECOND.load(Ordering::Acquire) {
+    if identity == FAIL_ID.load(Ordering::Acquire).to_be_bytes() {
         return Err(crate::Error::Rejected(
             "injected normalized-source decode failure",
         ));
     }
-    Ok(snapshot.get::<Facts>(identity)?.map(normalized))
+    let row = snapshot.get::<Facts>(identity)?.map(normalized);
+    loaded(usize::from(row.is_some()));
+    Ok(row)
 }
 static SOURCES: &[Source] = &[Source {
     name: "test_metrics",
@@ -107,6 +109,7 @@ static SOURCES: &[Source] = &[Source {
             .map(normalized)
             .collect::<Vec<_>>();
         SOURCE_ROWS.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        loaded(rows.len());
         Ok(rows)
     },
 }];
@@ -203,6 +206,23 @@ fn queries() -> Vec<Query> {
     ]
 }
 
+fn update(
+    worker: &mut Worker,
+    store: &Store,
+    intents: &[Intent],
+    state: &Delivery,
+) -> Result<(), Error> {
+    apply(
+        worker.connection.as_mut().unwrap(),
+        &store.client(),
+        intents,
+        SOURCES,
+        state,
+        &worker.schema,
+        (&Cancellation::default(), Instant::now() + REPORT_DEADLINE),
+    )
+}
+
 #[test]
 fn native_rows_and_checkpoint_rollback_together_then_lost_ack_reconciles_on_reopen() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
@@ -221,17 +241,9 @@ fn native_rows_and_checkpoint_rollback_together_then_lost_ack_reconciles_on_reop
     let intents = snapshot
         .scan::<IntentTable>(Bound::Unbounded, Bound::Unbounded, BATCH_SIZE)
         .unwrap();
-    FAIL_SECOND.store(true, Ordering::Release);
-    let failed = apply(
-        worker.connection.as_mut().unwrap(),
-        &snapshot,
-        &state,
-        &intents,
-        SOURCES,
-        &worker.schema,
-        (&Cancellation::default(), Instant::now() + REPORT_DEADLINE),
-    );
-    FAIL_SECOND.store(false, Ordering::Release);
+    FAIL_ID.store(2, Ordering::Release);
+    let failed = update(&mut worker, &store, &intents, &state);
+    FAIL_ID.store(0, Ordering::Release);
     assert!(matches!(
         failed,
         Err(Error::Store(crate::Error::Rejected(_)))
@@ -246,16 +258,7 @@ fn native_rows_and_checkpoint_rollback_together_then_lost_ack_reconciles_on_reop
             .unwrap(),
         10
     );
-    apply(
-        worker.connection.as_mut().unwrap(),
-        &snapshot,
-        &state,
-        &intents,
-        SOURCES,
-        &worker.schema,
-        (&Cancellation::default(), Instant::now() + REPORT_DEADLINE),
-    )
-    .unwrap();
+    update(&mut worker, &store, &intents, &state).unwrap();
     assert_eq!(
         checkpoint(worker.connection.as_ref().unwrap())
             .unwrap()
@@ -820,6 +823,45 @@ fn native_storage_budget_keeps_committed_wal_when_checkpoint_has_no_headroom() {
     connection.execute_batch("CHECKPOINT").unwrap();
 }
 
+#[test]
+fn native_storage_budget_counts_a_rewritten_block_once() {
+    let (root, _store, _worker) = setup();
+    let derived = root.0.join("derived");
+    std::fs::create_dir(&derived).unwrap();
+    let name = "generation-53535353535353535353535353535353-1-3.duckdb";
+    let database = derived.join(name);
+    let fill = "CREATE TABLE facts AS SELECT md5(i::VARCHAR) AS payload FROM range(400000) t(i)";
+    let connection = super::numeric::open(&derived, Some(name), 256 * 1024 * 1024).unwrap();
+    connection.execute_batch(fill).unwrap();
+    connection
+        .execute_batch("CREATE TABLE kept AS SELECT i FROM range(1000) t(i); CHECKPOINT")
+        .unwrap();
+    connection
+        .execute_batch("DROP TABLE facts; CHECKPOINT")
+        .unwrap();
+    drop(connection);
+    let occupied = database.metadata().unwrap().len();
+    assert!(occupied > 6 * 1024 * 1024, "{occupied}");
+    let limit = occupied + 4 * 1024 * 1024;
+    let connection = super::numeric::open(&derived, Some(name), limit).unwrap();
+    connection
+        .execute_batch(fill)
+        .and_then(|()| connection.execute_batch("CHECKPOINT"))
+        .unwrap_or_else(|error| {
+            panic!(
+                "{error}: {} of {limit} bytes on disk",
+                database.metadata().unwrap().len()
+            )
+        });
+    assert!(database.metadata().unwrap().len() <= limit);
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM facts", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        400000
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn native_storage_budget_rejects_a_wal_allocation_before_the_write() {
@@ -842,6 +884,280 @@ fn native_storage_budget_rejects_a_wal_allocation_before_the_write() {
     assert!(wal.metadata().map_or(true, |file| file.blocks() == 0));
 }
 
+const ABORT_CHILD: &str = "YCODING_ANALYTICS_ABORT_CHILD";
+const ABORT_ROOT: &str = "YCODING_ANALYTICS_ABORT_ROOT";
+const ABORT_CASE: &str =
+    "analytics::worker::tests::a_duckdb_abort_stops_analytics_only_until_the_service_restarts";
+static UNSCANNABLE_AFTER: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+
+fn wal_bytes(derived: &Path) -> u64 {
+    std::fs::read_dir(derived).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "wal"))
+            .filter_map(|entry| entry.metadata().ok())
+            .map(|metadata| metadata.len())
+            .sum()
+    })
+}
+
+extern "C" fn break_the_scan_after_a_wal_write(_: u64, _: u64, _: u8) {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let Ok(mut armed) = UNSCANNABLE_AFTER.try_lock() else {
+        return;
+    };
+    let Some((derived, before)) = armed.as_ref() else {
+        return;
+    };
+    if wal_bytes(derived) > *before {
+        let locked = derived.join("unscannable");
+        if std::fs::DirBuilder::new()
+            .mode(0o000)
+            .create(&locked)
+            .is_ok()
+        {
+            *armed = None;
+        }
+    }
+}
+
+extern "C" fn break_the_scan_after_an_operations_write(_: u64, _: u64, _: u8) {
+    use std::os::unix::fs::DirBuilderExt;
+
+    if std::thread::current().name() != Some("ycoding-analytics-operations") {
+        return;
+    }
+    let Ok(mut armed) = UNSCANNABLE_AFTER.try_lock() else {
+        return;
+    };
+    let Some((derived, _)) = armed.as_ref() else {
+        return;
+    };
+    if std::fs::metadata(derived.join("operations.duckdb.wal")).is_ok_and(|file| file.len() > 0) {
+        let locked = derived.join("unscannable");
+        if std::fs::DirBuilder::new()
+            .mode(0o000)
+            .create(&locked)
+            .is_ok()
+        {
+            *armed = None;
+        }
+    }
+}
+
+fn closed_cleanly(store: Store, root: &Path) {
+    assert_eq!(store.client().active_snapshots(), 0);
+    store.shutdown().unwrap();
+    redb::Database::builder()
+        .set_repair_callback(redb::RepairSession::abort)
+        .open(root.join("canonical.redb"))
+        .unwrap();
+}
+
+fn abort_store(root: &Path, create: bool) -> Store {
+    let path = root.join("canonical.redb");
+    if create {
+        let store = Store::initialize(path, sustained_options(), CATALOG, metadata()).unwrap();
+        store
+            .submit(|tx| {
+                tx.put::<Consent>(&true)?;
+                privacy_changed(tx, Vec::new(), false)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        store
+    } else {
+        Store::open(path, sustained_options(), CATALOG).unwrap()
+    }
+}
+
+fn abort_child(case: &str, root: &Path) {
+    let derived = root.join("derived");
+    let totals = |count: i64, sum: i64| vec![vec![vec![Value::BigInt(count), Value::BigInt(sum)]]];
+    if case == "reopen" {
+        let store = abort_store(root, false);
+        let engine = Engine::start(store.client(), &derived, SOURCES).unwrap();
+        assert_eq!(
+            engine.report(vec![queries().remove(1)]).unwrap(),
+            totals(3, 60)
+        );
+        engine.shutdown().unwrap();
+        store.shutdown().unwrap();
+        return;
+    }
+    let store = abort_store(root, true);
+    put(&store, 1, 10);
+    if case == "operations" {
+        super::numeric::STORAGE_OBSERVER.set(Some(break_the_scan_after_an_operations_write));
+        *UNSCANNABLE_AFTER.lock().unwrap() = Some((derived.clone(), 0));
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&derived)
+            .unwrap();
+        let _ledger =
+            super::numeric::open(&derived, None, crate::analytics::STORAGE_BYTES).unwrap();
+        let engine =
+            Engine::start_with_operations(store.client(), &derived, SOURCES, "test", "test")
+                .unwrap();
+        let armed = Instant::now();
+        let _ = engine.rebuild();
+        while crate::analytics::stopped_reason().is_none() {
+            assert!(
+                armed.elapsed() < std::time::Duration::from_secs(20),
+                "the operations thread never aborted"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::remove_dir(derived.join("unscannable")).unwrap();
+        let closing = Instant::now();
+        engine.shutdown().unwrap();
+        assert!(closing.elapsed() < std::time::Duration::from_secs(10));
+        closed_cleanly(store, root);
+        return;
+    }
+    if case == "closing" {
+        let engine =
+            Engine::start_with_operations(store.client(), &derived, SOURCES, "test", "test")
+                .unwrap();
+        engine.rebuild().unwrap();
+        let opened = Instant::now();
+        while !derived.join("operations.duckdb.wal").exists() {
+            assert!(opened.elapsed() < std::time::Duration::from_secs(20));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        crate::analytics::operations::ABORT_WHILE_CLOSING.store(true, Ordering::Release);
+        let closing = Instant::now();
+        engine.shutdown().unwrap();
+        assert!(closing.elapsed() < std::time::Duration::from_secs(10));
+        closed_cleanly(store, root);
+        return;
+    }
+    super::numeric::STORAGE_OBSERVER.set(Some(break_the_scan_after_a_wal_write));
+    if case == "elsewhere" {
+        std::fs::create_dir(&derived).unwrap();
+        let name = "generation-53535353535353535353535353535353-1-1.duckdb";
+        let db = super::numeric::open(&derived, Some(name), 64 * 1024 * 1024).unwrap();
+        db.execute_batch("CREATE TABLE seen(i BIGINT)").unwrap();
+        *UNSCANNABLE_AFTER.lock().unwrap() = Some((derived.clone(), wal_bytes(&derived)));
+        let unreached = db.execute_batch("INSERT INTO seen VALUES (1)");
+        panic!("an abort outside analytics threads did not end the process: {unreached:?}");
+    }
+    let engine = Engine::start(store.client(), &derived, SOURCES).unwrap();
+    engine.rebuild().unwrap();
+    engine.report(queries()).unwrap();
+    assert!(crate::analytics::stopped_reason().is_none());
+    *UNSCANNABLE_AFTER.lock().unwrap() = Some((derived.clone(), wal_bytes(&derived)));
+    put(&store, 2, 20);
+    let during = engine.report(queries());
+    assert!(
+        UNSCANNABLE_AFTER.lock().unwrap().is_none(),
+        "no commit wrote the WAL, so the fault never happened: {during:?}"
+    );
+    assert!(during.is_err(), "{during:?}");
+    std::fs::remove_dir(derived.join("unscannable")).unwrap();
+    put(&store, 3, 30);
+    assert_eq!(
+        store
+            .snapshot()
+            .unwrap()
+            .get::<Facts>(&3_u64.to_be_bytes())
+            .unwrap(),
+        Some((3, 30))
+    );
+    let asked = Instant::now();
+    assert!(matches!(engine.report(queries()), Err(Error::Unavailable)));
+    assert!(asked.elapsed() < std::time::Duration::from_secs(1));
+    let handle = store.client().analytics().unwrap();
+    assert!(matches!(
+        handle.usage_data_latest(),
+        Err(Error::Unavailable)
+    ));
+    assert!(matches!(
+        handle.read_presentation("any"),
+        Err(Error::Unavailable)
+    ));
+    assert!(
+        crate::analytics::stopped_reason()
+            .is_some_and(|reason| reason.starts_with("Usage figures stopped at "))
+    );
+    let (done, finished) = std::sync::mpsc::channel();
+    let other = derived.clone();
+    std::thread::spawn(move || {
+        let name = "generation-53535353535353535353535353535353-9-9.duckdb";
+        let written = super::numeric::open(&other, Some(name), crate::analytics::STORAGE_BYTES)
+            .and_then(|db| Ok(db.execute_batch("CREATE TABLE later(i BIGINT)")?));
+        done.send(written.is_ok()).unwrap();
+    });
+    assert_eq!(
+        finished.recv_timeout(std::time::Duration::from_secs(10)),
+        Ok(true),
+        "another database on the same ledger could not write"
+    );
+    let closing = Instant::now();
+    assert!(engine.shutdown().is_err());
+    assert!(closing.elapsed() < std::time::Duration::from_secs(10));
+    closed_cleanly(store, root);
+}
+
+#[test]
+fn a_duckdb_abort_stops_analytics_only_until_the_service_restarts() {
+    if let Ok(case) = std::env::var(ABORT_CHILD) {
+        abort_child(&case, Path::new(&std::env::var_os(ABORT_ROOT).unwrap()));
+        std::process::exit(0);
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let run = |case: &str, root: &Root| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(ABORT_CASE)
+            .arg("--nocapture")
+            .env(ABORT_CHILD, case)
+            .env(ABORT_ROOT, &root.0)
+            .status()
+            .unwrap()
+    };
+    let fresh = |name: &str| {
+        let root = Root(std::env::temp_dir().join(format!(
+            "ycoding-analytics-abort-{name}-{}",
+            std::process::id()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        root
+    };
+    let contained = fresh("contained");
+    let status = run("abort", &contained);
+    assert!(
+        status.success(),
+        "the analytics abort ended the process: {status:?}"
+    );
+    let status = run("reopen", &contained);
+    assert!(
+        status.success(),
+        "analytics did not come back after a restart: {status:?}"
+    );
+    let operations = fresh("operations");
+    let status = run("operations", &operations);
+    assert!(
+        status.success(),
+        "an operations thread abort was not contained: {status:?}"
+    );
+    let closing = fresh("closing");
+    let status = run("closing", &closing);
+    assert!(
+        status.success(),
+        "an abort while closing was not contained: {status:?}"
+    );
+    let elsewhere = fresh("elsewhere");
+    let status = run("elsewhere", &elsewhere);
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(6)
+    );
+    let locked = elsewhere.0.join("derived/unscannable");
+    std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+}
+
 const SUSTAINED_LIMIT: u64 = 8 * 1024 * 1024;
 const SUSTAINED_ROWS: u64 = 24 * 512;
 const CRASH_ROOT: &str = "YCODING_ANALYTICS_CHECKPOINT_CRASH_ROOT";
@@ -852,6 +1168,91 @@ static PEAK_ALLOCATED: AtomicU64 = AtomicU64::new(0);
 static SPILL_WRITTEN: AtomicBool = AtomicBool::new(false);
 static CRASH_CHECKPOINT: AtomicBool = AtomicBool::new(false);
 static CRASH_ARMED: AtomicBool = AtomicBool::new(false);
+
+struct Watched {
+    client: crate::Client,
+    inserts: usize,
+    snapshots_at_insert: usize,
+    pending: usize,
+    peak_pending: usize,
+}
+
+static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
+
+fn loaded(rows: usize) {
+    if let Some(watched) = WATCHED.lock().unwrap().as_mut() {
+        watched.pending += rows;
+        watched.peak_pending = watched.peak_pending.max(watched.pending);
+    }
+}
+
+pub(super) fn inserting() {
+    if let Some(watched) = WATCHED.lock().unwrap().as_mut() {
+        watched.inserts += 1;
+        watched.pending -= 1;
+        watched.snapshots_at_insert = watched
+            .snapshots_at_insert
+            .max(watched.client.active_snapshots());
+    }
+}
+
+#[test]
+fn a_rebuild_or_an_update_inserts_bounded_batches_without_holding_a_snapshot() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (_root, store, mut worker) = setup();
+    for id in 1..=300 {
+        put(&store, id, 10);
+    }
+    let run = |worker: &mut Worker, rebuild: bool| {
+        *WATCHED.lock().unwrap() = Some(Watched {
+            client: store.client(),
+            inserts: 0,
+            snapshots_at_insert: 0,
+            pending: 0,
+            peak_pending: 0,
+        });
+        if rebuild {
+            worker
+                .rebuild(&Cancellation::default(), Instant::now() + REPORT_DEADLINE)
+                .unwrap();
+        } else {
+            worker
+                .synchronize(&Cancellation::default(), Instant::now() + REPORT_DEADLINE)
+                .unwrap();
+        }
+        let watched = WATCHED.lock().unwrap().take().unwrap();
+        (
+            watched.inserts,
+            watched.snapshots_at_insert,
+            watched.peak_pending,
+        )
+    };
+    let rebuilt = run(&mut worker, true);
+    for id in 1..=300 {
+        put(&store, id, 20);
+    }
+    let total = |worker: &Worker| {
+        let connection = worker.connection.as_ref().unwrap();
+        let sum = connection
+            .query_row("SELECT sum(amount)::BIGINT FROM test_metrics", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        (sum, checkpoint(connection).unwrap().order)
+    };
+    let before = total(&worker);
+    FAIL_ID.store(200, Ordering::Release);
+    let failed = worker.synchronize(&Cancellation::default(), Instant::now() + REPORT_DEADLINE);
+    FAIL_ID.store(0, Ordering::Release);
+    assert!(failed.is_err());
+    assert_eq!(total(&worker), before);
+    let updated = run(&mut worker, false);
+    assert_eq!(
+        (rebuilt, updated),
+        ((300, 0, BATCH_SIZE), (300, 0, BATCH_SIZE))
+    );
+    assert_eq!(total(&worker).0, 6000);
+}
 
 pub(super) fn arm_checkpoint_crash(armed: bool) {
     if CRASH_CHECKPOINT.load(Ordering::Acquire) {

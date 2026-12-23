@@ -1537,6 +1537,7 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "3": "explicit_unavailable",
     "4": "out_of_budget",
     "5": "offline",
+    "6": "denied",
   },
   "ycoding.v5.Recall_Kind": {
     "1": "memory",
@@ -2778,6 +2779,11 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
   },
   "ycoding.v5.RemoteEnrollmentPartialFailure__tag": {
     "1": "RemoteEnrollmentPartialFailure",
+  },
+  "ycoding.v5.Agent_Settings_runtime": {
+    "1": "shared",
+    "2": "private",
+    "3": "standalone",
   },
   "ycoding.v5.Agent_Info_mode": {
     "1": "subagent",

@@ -114,6 +114,249 @@ pub(super) fn task_detail(view: &View) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+impl Panel {
+    fn double_escape(&mut self, view: &View, now: std::time::Instant) -> Option<Generation> {
+        let generation = view.stoppable()?.clone();
+        self.escapes.press(now).then_some(generation)
+    }
+
+    fn leave_takeover(&mut self) {
+        if self.open_surface == Some(ScreenTarget::ManualTakeover) {
+            self.open_surface = None;
+        }
+    }
+
+    pub(super) fn close_more(&mut self) -> bool {
+        std::mem::take(&mut self.more_open)
+    }
+
+    fn choose_overflow(&mut self, action: Action) -> Option<(Owner, Command)> {
+        let chosen = match action {
+            Action::Pause(owner, generation) => (owner, Command::Pause(generation)),
+            Action::StopStep(owner, generation) => (owner, Command::StopAction(generation)),
+            _ => return None,
+        };
+        self.more_open = false;
+        self.clear_annotations();
+        Some(chosen)
+    }
+}
+
+fn pill_overflow(sender: &Sender<HostAction>, view: &View) -> Vec<gpui::Stateful<Div>> {
+    let mut overflow = Vec::new();
+    if let Read::Ready(Status::Active { generation, .. }) = &view.status
+        && view.busy.is_none()
+    {
+        let tx_pause = sender.clone();
+        let owner = view.owner.clone();
+        let grant = generation.clone();
+        overflow.push(
+            gpui_view::action_button_with_body(
+                "live-pill-pause".into(),
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(PillPaletteV3::INPUT_INK))
+                    .child("Pause"),
+                "Pause".into(),
+                None,
+                Rc::new(move || {
+                    let _ = tx_pause.try_send(HostAction::Live(Action::Pause(
+                        owner.clone(),
+                        grant.clone(),
+                    )));
+                }),
+            )
+            .px(px(6.))
+            .h(px(26.))
+            .rounded(px(13.)),
+        );
+    }
+    if let Some(generation) = view.controlled()
+        && !matches!(view.busy, Some(Mutation::Stop | Mutation::StopAction))
+    {
+        let tx_act = sender.clone();
+        let owner = view.owner.clone();
+        let grant = generation.clone();
+        overflow.push(
+            gpui_view::action_button_with_body(
+                "live-pill-stop-action".into(),
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(PillPaletteV3::INPUT_PLACEHOLDER_OPEN))
+                    .child("Cut step"),
+                "Stop current action".into(),
+                None,
+                Rc::new(move || {
+                    let _ = tx_act.try_send(HostAction::Live(Action::StopStep(
+                        owner.clone(),
+                        grant.clone(),
+                    )));
+                }),
+            )
+            .px(px(5.))
+            .h(px(24.))
+            .rounded(px(12.)),
+        );
+    }
+    overflow
+}
+
+const MENU_WIDTH: f32 = 132.;
+
+fn more_menu_origin(
+    pill: (f32, f32),
+    size: (f32, f32),
+    viewport_height: f32,
+    rows: usize,
+) -> (f32, f32) {
+    let height = rows as f32 * 30. + 10.;
+    let below = pill.1 + size.1 + 6.;
+    let top = if below + height > viewport_height {
+        (pill.1 - 6. - height).max(0.)
+    } else {
+        below
+    };
+    ((pill.0 + size.0 - MENU_WIDTH).max(0.), top)
+}
+
+fn pill_more_menu(rows: Vec<gpui::Stateful<Div>>, origin: (f32, f32)) -> gpui::Stateful<Div> {
+    div()
+        .id("live-pill-more-menu")
+        .debug_selector(|| "live-pill-more-menu".into())
+        .role(Role::Menu)
+        .aria_label("More Live Control actions")
+        .absolute()
+        .left(px(origin.0))
+        .top(px(origin.1))
+        .w(px(MENU_WIDTH))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p(px(6.))
+        .rounded(px(13.))
+        .bg(rgb(PillPaletteV3::GLASS_OPEN_FROM))
+        .border_1()
+        .border_color(super::shell::alpha(0xFFFFFF, 0.11))
+        .occlude()
+        .children(rows)
+}
+
+fn pill_stop_or_close(sender: &Sender<HostAction>, view: &View) -> gpui::Stateful<Div> {
+    if let Some(generation) = view.stoppable() {
+        let tx_stop = sender.clone();
+        let owner = view.owner.clone();
+        let grant = generation.clone();
+        gpui_view::action_button_with_body(
+            "live-pill-stop".into(),
+            super::icons::icon(super::icons::Icon::Stop, 14., PillPaletteV3::BLOCKED),
+            "Stop immediately".into(),
+            None,
+            Rc::new(move || {
+                let _ =
+                    tx_stop.try_send(HostAction::Live(Action::Stop(owner.clone(), grant.clone())));
+            }),
+        )
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .p_0()
+        .rounded(px(13.))
+        .bg(super::shell::alpha(0xFFFFFF, 0.06))
+    } else {
+        let tx_dismiss = sender.clone();
+        gpui_view::action_button_with_body(
+            "live-pill-dismiss".into(),
+            super::icons::icon(super::icons::Icon::Close, 14., PillPaletteV3::ICON_INK),
+            "Dismiss".into(),
+            None,
+            Rc::new(move || {
+                let _ = tx_dismiss.try_send(HostAction::Live(Action::DismissDone));
+            }),
+        )
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .p_0()
+        .rounded(px(13.))
+        .bg(super::shell::alpha(0xFFFFFF, 0.06))
+    }
+}
+
+fn card_stop(
+    id: &'static str,
+    sender: &Sender<HostAction>,
+    view: Option<&View>,
+) -> Option<gpui::Stateful<Div>> {
+    let view = view?;
+    let generation = view.stoppable()?.clone();
+    let owner = view.owner.clone();
+    let tx_stop = sender.clone();
+    Some(gpui_view::action_button(
+        id.into(),
+        "Stop".into(),
+        "Stop".into(),
+        None,
+        Rc::new(move || {
+            let _ = tx_stop.try_send(HostAction::Live(Action::Stop(
+                owner.clone(),
+                generation.clone(),
+            )));
+        }),
+    ))
+}
+
+pub(super) fn watch_escape(
+    sender: Sender<HostAction>,
+    spent: fn() -> bool,
+    current_press: fn() -> Option<u64>,
+    cx: &mut gpui::App,
+) -> gpui::Subscription {
+    let last: Rc<std::cell::Cell<Option<u64>>> = Rc::default();
+    let count = Rc::new(move |press: Option<u64>| {
+        if press.is_none() || last.replace(press) != press {
+            let _ = sender.try_send(HostAction::Live(Action::StopKey));
+        }
+    });
+    let field = count.clone();
+    crate::gpui_input::watch_field_escape(Rc::new(move |press| field(press)));
+    cx.intercept_keystrokes(move |event, _, _| {
+        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && !spent() {
+            count(current_press());
+        }
+    })
+}
+
+fn pill_more_button(sender: Sender<HostAction>, open: bool) -> gpui::Stateful<Div> {
+    gpui_view::action_button_with_body(
+        "live-pill-more".into(),
+        div()
+            .text_size(px(12.))
+            .text_color(rgb(PillPaletteV3::INPUT_INK))
+            .child("More"),
+        "More".into(),
+        Some(open),
+        Rc::new(move || {
+            let _ = sender.try_send(HostAction::Live(Action::ToggleMore));
+        }),
+    )
+    .px(px(6.))
+    .h(px(26.))
+    .rounded(px(13.))
+}
+
+pub(super) fn pill_title(view: &View) -> String {
+    let missing = view.missing_control_access();
+    if missing.contains(&Capability::ScreenRecording) {
+        "Screen access is off".into()
+    } else if let Some(capability) = missing.first() {
+        format!("{} access is off", capability.label())
+    } else {
+        pill_status_copy(view)
+    }
+}
+
 pub(super) fn pill_status_copy(view: &View) -> String {
     if let Some(busy) = view.busy {
         return match busy {
@@ -151,8 +394,8 @@ pub(super) fn pill_status_copy(view: &View) -> String {
                 Platform::Chrome => "Chrome",
             };
             match task_detail(view) {
-                Some(detail) => format!("{prefix} · {detail}"),
-                None if !target.is_empty() => format!("{prefix} · {target}"),
+                Some(detail) => detail.to_string(),
+                None if !target.is_empty() => target,
                 None => format!("{prefix} control active"),
             }
         }
@@ -206,14 +449,17 @@ pub(super) enum Action {
     Listen(Owner),
     EndVoice,
     Escape,
+    StopKey,
     OpenScreen(usize),
     CloseSurface,
     ToggleDraw,
+    ToggleMore,
     UndoDraw,
     ClearDraw,
     ResetPillAnchor,
     ToggleSetupFeature(SetupFeature),
     RecheckAccess,
+    AccessRead,
     OpenSettings(&'static str),
     OpenPane(Capability),
     ToggleHighlights,
@@ -268,6 +514,7 @@ pub(super) struct Panel {
     pub(super) open_surface: Option<ScreenTarget>,
     pub(super) expanded: bool,
     pub(super) draw_mode: bool,
+    pub(super) more_open: bool,
     pub(super) ink: Ink,
     pub(super) anchors: AnchorStore,
     drag: Option<DragState>,
@@ -583,7 +830,7 @@ impl Desktop {
     }
 
     pub(super) fn live_holds_voice(&self) -> bool {
-        self.live.active.is_some() || self.live_view().and_then(View::engaged).is_some()
+        self.live.active.is_some() || self.live_view().and_then(View::stoppable).is_some()
     }
 
     pub(super) fn open_screen(
@@ -628,6 +875,9 @@ impl Desktop {
     }
 
     pub(super) fn on_window_focus_recheck(&mut self) {
+        if self.access_card == Some(super::access::Card::MacSetup) {
+            self.read_mac_access();
+        }
         if let Some(view) = self.live_view().cloned()
             && (matches!(
                 self.live.open_surface,
@@ -636,7 +886,7 @@ impl Desktop {
                         | ScreenTarget::MacSetup
                         | ScreenTarget::ManualTakeover
                 )
-            ) || view.engaged().is_some()
+            ) || view.stoppable().is_some()
                 || !view.missing_control_access().is_empty())
         {
             self.dispatch(Intent::Interaction(view.owner, Command::Refresh));
@@ -801,6 +1051,10 @@ impl Desktop {
                 self.live.open_surface = None;
                 cx.notify();
             }
+            Action::ToggleMore => {
+                self.live.more_open = !self.live.more_open;
+                cx.notify();
+            }
             Action::ToggleDraw => {
                 self.live.draw_mode = !self.live.draw_mode;
                 if !self.live.draw_mode {
@@ -838,6 +1092,7 @@ impl Desktop {
                 cx.notify();
             }
             Action::OpenPane(capability) => {
+                self.request_mac_access(capability);
                 if let Some(url) = capability.settings_url() {
                     cx.open_url(url);
                 }
@@ -857,7 +1112,9 @@ impl Desktop {
                 }
                 cx.notify();
             }
+            Action::AccessRead => cx.notify(),
             Action::RecheckAccess => {
+                self.read_mac_access();
                 if let Some(view) = view {
                     self.dispatch(Intent::Interaction(view.owner, Command::Refresh));
                 }
@@ -885,7 +1142,7 @@ impl Desktop {
                 let lower = trimmed.to_lowercase();
                 if matches!(lower.as_str(), "stop" | "cancel") {
                     if let Some(view) = view
-                        && let Some(generation) = view.engaged().cloned()
+                        && let Some(generation) = view.stoppable().cloned()
                     {
                         self.live_action(Action::Stop(view.owner, generation), window, cx);
                     } else {
@@ -938,18 +1195,18 @@ impl Desktop {
                 }
                 cx.notify();
             }
-            Action::Pause(owner, generation) => {
-                self.live.clear_annotations();
-                self.dispatch(Intent::Interaction(owner, Command::Pause(generation)));
-            }
-            Action::StopStep(owner, generation) => {
-                self.live.clear_annotations();
-                self.dispatch(Intent::Interaction(owner, Command::StopAction(generation)));
+            action @ (Action::Pause(..) | Action::StopStep(..)) => {
+                if let Some((owner, command)) = self.live.choose_overflow(action) {
+                    self.dispatch(Intent::Interaction(owner, command));
+                }
             }
             Action::Resume(owner, generation) => {
+                self.live.leave_takeover();
+                cx.notify();
                 self.dispatch(Intent::Interaction(owner, Command::Resume(generation)));
             }
             Action::Stop(owner, generation) => {
+                self.live.more_open = false;
                 self.live.end_voice();
                 self.live.clear_annotations();
                 self.interaction_image = None;
@@ -991,29 +1248,37 @@ impl Desktop {
                 }
             }
             Action::Escape => {
-                let exited_draw = if self.live.draw_mode {
+                let closed_more = self.live.close_more();
+                if closed_more {
+                    cx.notify();
+                }
+                let exited_draw = if closed_more {
+                    true
+                } else if self.live.draw_mode {
                     self.live.clear_annotations();
                     cx.notify();
                     true
                 } else {
                     false
                 };
-                if let Some(view) = view
-                    && let Some(generation) = view.engaged()
+                if !exited_draw
+                    && view.as_ref().and_then(View::stoppable).is_none()
+                    && self.live.open_surface.is_some()
                 {
-                    if self.live.escapes.press(std::time::Instant::now()) {
-                        self.live.end_voice();
-                        self.live.clear_annotations();
-                        self.interaction_image = None;
-                        self.companion.preview = None;
-                        self.dispatch(Intent::Interaction(
-                            view.owner.clone(),
-                            Command::Stop(generation.clone()),
-                        ));
-                    }
-                } else if !exited_draw && self.live.open_surface.is_some() {
                     self.live.open_surface = None;
                     cx.notify();
+                }
+            }
+            Action::StopKey => {
+                if let Some(view) = view
+                    && let Some(generation) =
+                        self.live.double_escape(&view, std::time::Instant::now())
+                {
+                    self.live.end_voice();
+                    self.live.clear_annotations();
+                    self.interaction_image = None;
+                    self.companion.preview = None;
+                    self.dispatch(Intent::Interaction(view.owner, Command::Stop(generation)));
                 }
             }
             _ => {}
@@ -1291,10 +1556,15 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) -> Option<AnyElement> {
+        #[cfg(feature = "visual-fixture")]
+        if super::visual_fixture::overlay_hidden() {
+            return None;
+        }
         let view = self.live_view().cloned();
         let target = self.live.open_surface;
-        let engaged = view.as_ref().and_then(|v| v.engaged().cloned());
+        let engaged = view.as_ref().and_then(|v| v.stoppable().cloned());
         if target.is_none() && engaged.is_none() {
+            self.live.close_more();
             return None;
         }
         let viewport_sz = window.viewport_size();
@@ -1329,6 +1599,7 @@ impl Desktop {
         let visual = view.as_ref().map_or(PillVisual::Idle, pill_visual_state);
         let is_open = self.live.expanded
             || visual != PillVisual::Idle
+            || view.as_ref().is_some_and(|view| view.stoppable().is_some())
             || matches!(
                 target,
                 Some(ScreenTarget::ActivePill | ScreenTarget::DrawOnScreen)
@@ -1349,6 +1620,9 @@ impl Desktop {
             || "Live Control is idle · no active capture".to_owned(),
             pill_status_copy,
         );
+        let shown_title = view
+            .as_ref()
+            .map_or_else(|| status_text.clone(), pill_title);
         let draw_mode = self.live.draw_mode;
         let strokes = self.live.ink.strokes.clone();
         let is_dragging = self.live.drag.is_some();
@@ -1542,6 +1816,10 @@ impl Desktop {
         .p_0()
         .rounded(px(16.));
 
+        let more_open = self.live.more_open;
+        let overflow = view
+            .as_ref()
+            .map_or_else(Vec::new, |view| pill_overflow(&sender, view));
         let status_row = is_open.then(|| {
             let mut actions = div().flex().flex_none().items_center().gap(px(4.));
             if let Some(ref current_view) = view {
@@ -1569,62 +1847,8 @@ impl Desktop {
                         .rounded(px(13.)),
                     );
                 }
-                if let Read::Ready(Status::Active { generation, .. }) = &current_view.status
-                    && current_view.busy.is_none()
-                {
-                    let tx_pause = sender.clone();
-                    let owner = current_view.owner.clone();
-                    let grant = generation.clone();
-                    actions = actions.child(
-                        gpui_view::action_button_with_body(
-                            "live-pill-pause".into(),
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(PillPaletteV3::INPUT_INK))
-                                .child("Pause"),
-                            "Pause".into(),
-                            None,
-                            Rc::new(move || {
-                                let _ = tx_pause.try_send(HostAction::Live(Action::Pause(
-                                    owner.clone(),
-                                    grant.clone(),
-                                )));
-                            }),
-                        )
-                        .px(px(6.))
-                        .h(px(26.))
-                        .rounded(px(13.)),
-                    );
-                }
-                if let Some(generation) = current_view.controlled()
-                    && !matches!(
-                        current_view.busy,
-                        Some(Mutation::Stop | Mutation::StopAction)
-                    )
-                {
-                    let tx_act = sender.clone();
-                    let owner = current_view.owner.clone();
-                    let grant = generation.clone();
-                    actions = actions.child(
-                        gpui_view::action_button_with_body(
-                            "live-pill-stop-action".into(),
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(PillPaletteV3::INPUT_PLACEHOLDER_OPEN))
-                                .child("Cut step"),
-                            "Stop current action".into(),
-                            None,
-                            Rc::new(move || {
-                                let _ = tx_act.try_send(HostAction::Live(Action::StopStep(
-                                    owner.clone(),
-                                    grant.clone(),
-                                )));
-                            }),
-                        )
-                        .px(px(5.))
-                        .h(px(24.))
-                        .rounded(px(12.)),
-                    );
+                if !overflow.is_empty() {
+                    actions = actions.child(pill_more_button(sender.clone(), more_open));
                 }
                 if let Read::Ready(Status::Paused { generation, .. }) = &current_view.status
                     && current_view.busy.is_none()
@@ -1654,62 +1878,7 @@ impl Desktop {
                         .rounded(px(13.)),
                     );
                 }
-                if let Some(generation) = current_view.engaged()
-                    && current_view.busy != Some(Mutation::Stop)
-                {
-                    let tx_stop = sender.clone();
-                    let owner = current_view.owner.clone();
-                    let grant = generation.clone();
-                    actions = actions.child(
-                        gpui_view::action_button_with_body(
-                            "live-pill-stop".into(),
-                            super::icons::icon(
-                                super::icons::Icon::Stop,
-                                14.,
-                                PillPaletteV3::BLOCKED,
-                            ),
-                            "Stop immediately".into(),
-                            None,
-                            Rc::new(move || {
-                                let _ = tx_stop.try_send(HostAction::Live(Action::Stop(
-                                    owner.clone(),
-                                    grant.clone(),
-                                )));
-                            }),
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(26.))
-                        .p_0()
-                        .rounded(px(13.))
-                        .bg(super::shell::alpha(0xFFFFFF, 0.06)),
-                    );
-                } else {
-                    let tx_dismiss = sender.clone();
-                    actions = actions.child(
-                        gpui_view::action_button_with_body(
-                            "live-pill-dismiss".into(),
-                            super::icons::icon(
-                                super::icons::Icon::Close,
-                                14.,
-                                PillPaletteV3::ICON_INK,
-                            ),
-                            "Dismiss".into(),
-                            None,
-                            Rc::new(move || {
-                                let _ = tx_dismiss.try_send(HostAction::Live(Action::DismissDone));
-                            }),
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(26.))
-                        .p_0()
-                        .rounded(px(13.))
-                        .bg(super::shell::alpha(0xFFFFFF, 0.06)),
-                    );
-                }
+                actions = actions.child(pill_stop_or_close(&sender, current_view));
             }
             let lead: AnyElement = if visual == PillVisual::Done {
                 super::icons::icon(super::icons::Icon::Check, 18., PillPaletteV3::INK_STROKE)
@@ -1771,9 +1940,22 @@ impl Desktop {
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgb(PillPaletteV3::INPUT_INK))
                         .overflow_hidden()
-                        .child(status_text),
+                        .child(shown_title),
                 )
                 .child(actions)
+        });
+
+        if overflow.is_empty() {
+            self.live.close_more();
+        }
+        let more_menu = (more_open && !overflow.is_empty()).then(|| {
+            let origin = more_menu_origin(
+                (left_x, top_y),
+                (pill_w, pill_h),
+                viewport.1,
+                overflow.len(),
+            );
+            pill_more_menu(overflow, origin)
         });
 
         let pill = div()
@@ -2035,7 +2217,11 @@ impl Desktop {
                 .child(
                     gpui_view::action_button_with_body(
                         "live-draw-clear".into(),
-                        super::icons::icon(super::icons::Icon::Close, 16., PillPaletteV3::ICON_INK),
+                        super::icons::icon(
+                            super::icons::Icon::Eraser,
+                            16.,
+                            PillPaletteV3::ICON_INK,
+                        ),
                         "Clear annotations".into(),
                         None,
                         Rc::new(move || {
@@ -2080,6 +2266,7 @@ impl Desktop {
                 .children(ink_layer)
                 .children(drag_listener)
                 .child(pill)
+                .children(more_menu)
                 .children(draw_tools)
                 .into_any_element(),
         )
@@ -2135,7 +2322,7 @@ impl Desktop {
         let highlights = self.live.anchors.highlights();
         let highlight_state = if highlights { "On" } else { "Off" };
         let highlight_hint = if self.live.helper_supports_highlights {
-            "Marks on Mac apps that show where YCoding is working."
+            "Show where YCoding is working."
         } else {
             "This Mac helper has not reported this setting. An older helper keeps showing highlights until it is updated."
         };
@@ -2153,27 +2340,31 @@ impl Desktop {
                 "live-takeover",
                 "Pause when I take over",
                 "Always on",
-                "Input to the controlled app always pauses automation. This safety rule cannot be turned off.",
-                value("Always on"),
+                "Stop automated input when you start typing.",
+                super::settings_pages::pref_toggle_button(
+                    "live-takeover-switch".into(),
+                    "Pause when I take over".into(),
+                    true,
+                    false,
+                    palette,
+                    Rc::new(|| {}),
+                )
+                .into_any_element(),
             ))
             .child(row(
                 "live-highlights",
                 "Screen highlights",
                 highlight_state,
                 highlight_hint,
-                super::panels::choice(
-                    gpui_view::action_button(
-                        "live-highlights-switch".into(),
-                        highlight_state.into(),
-                        "Screen highlights".into(),
-                        Some(highlights),
-                        Rc::new(move || {
-                            let _ = tx_highlights
-                                .try_send(HostAction::Live(Action::ToggleHighlights));
-                        }),
-                    ),
+                super::settings_pages::pref_toggle_button(
+                    "live-highlights-switch".into(),
+                    "Screen highlights".into(),
                     highlights,
+                    true,
                     palette,
+                    Rc::new(move || {
+                        let _ = tx_highlights.try_send(HostAction::Live(Action::ToggleHighlights));
+                    }),
                 )
                 .into_any_element(),
             ))
@@ -2181,7 +2372,7 @@ impl Desktop {
                 "live-stop",
                 "Stop immediately",
                 "Esc twice",
-                "Press Escape twice while Live Control is active.",
+                "",
                 value("Esc twice"),
             ))
             .child(pref_heading("On this Mac", false, palette));
@@ -2376,6 +2567,9 @@ impl Desktop {
         let tx_privacy = sender.clone();
         let tx_recheck = sender.clone();
         let tx_close = sender.clone();
+        if let Some(stop) = card_stop("mac-setup-stop", &sender, view) {
+            card = card.child(super::shell::text_action(stop, palette));
+        }
         div()
             .absolute()
             .inset_0()
@@ -2510,6 +2704,9 @@ impl Desktop {
                 ),
                 palette,
             ));
+        if let Some(stop) = card_stop("mac-access-stop", &sender, view) {
+            actions = actions.child(super::shell::text_action(stop, palette));
+        }
         let message = notice.map(|(text, _)| text).unwrap_or_else(|| {
             "No missing Mac permissions reported. Last uncertain action is not replayed.".into()
         });
@@ -2597,7 +2794,6 @@ impl Desktop {
             }
             let missing_notice = view.and_then(missing_capability_notice);
             let can_resume = view.is_some_and(|v| v.busy.is_none()) && missing_notice.is_none();
-            let can_stop = view.is_some_and(|v| v.busy != Some(Mutation::Stop));
             if let Some((notice, url)) = missing_notice {
                 body = body.child(div().text_color(rgb(palette.warning_ink)).child(notice));
                 let tx = sender.clone();
@@ -2635,49 +2831,26 @@ impl Desktop {
             let tx_res = sender.clone();
             let o1 = owner.clone();
             let g1 = generation.clone();
-            let tx_stop = sender.clone();
-            actions = actions
-                .child(
-                    super::shell::text_action(
-                        gpui_view::action_button(
-                            "takeover-resume".into(),
-                            "Resume".into(),
-                            "Resume".into(),
-                            None,
-                            Rc::new(move || {
-                                if can_resume {
-                                    let _ = tx_res.try_send(HostAction::Live(Action::Resume(
-                                        o1.clone(),
-                                        g1.clone(),
-                                    )));
-                                }
-                            }),
-                        ),
-                        palette,
-                    )
-                    .when(!can_resume, |btn| btn.opacity(0.55)),
+            actions = actions.child(
+                super::shell::text_action(
+                    gpui_view::action_button(
+                        "takeover-resume".into(),
+                        "Resume".into(),
+                        "Resume".into(),
+                        None,
+                        Rc::new(move || {
+                            if can_resume {
+                                let _ = tx_res.try_send(HostAction::Live(Action::Resume(
+                                    o1.clone(),
+                                    g1.clone(),
+                                )));
+                            }
+                        }),
+                    ),
+                    palette,
                 )
-                .child(
-                    super::shell::text_action(
-                        gpui_view::action_button(
-                            "takeover-stop".into(),
-                            "Stop".into(),
-                            "Stop".into(),
-                            None,
-                            Rc::new(move || {
-                                if can_stop {
-                                    let _ = tx_stop.try_send(HostAction::Live(Action::Stop(
-                                        owner.clone(),
-                                        generation.clone(),
-                                    )));
-                                }
-                            }),
-                        ),
-                        palette,
-                    )
-                    .text_color(rgb(palette.danger_ink))
-                    .when(!can_stop, |btn| btn.opacity(0.55)),
-                );
+                .when(!can_resume, |btn| btn.opacity(0.55)),
+            );
         } else {
             let status = view
                 .map(pill_status_copy)
@@ -2686,6 +2859,11 @@ impl Desktop {
                 div()
                     .text_color(rgb(palette.secondary_ink))
                     .child(format!("No manual takeover is active. {status}")),
+            );
+        }
+        if let Some(stop) = card_stop("takeover-stop", &sender, view) {
+            actions = actions.child(
+                super::shell::text_action(stop, palette).text_color(rgb(palette.danger_ink)),
             );
         }
         let tx_return = sender.clone();
@@ -2722,30 +2900,6 @@ impl Desktop {
             .child(body.child(actions))
             .into_any_element()
     }
-}
-
-pub(super) fn live_entry(
-    hint: String,
-    palette: presentation::ShellPalette,
-    on_toggle: Rc<dyn Fn()>,
-) -> gpui::Stateful<Div> {
-    gpui_view::action_button_with_body(
-        "live-control-entry".into(),
-        super::icons::icon(super::icons::Icon::Hand, 16., palette.secondary_ink),
-        ENTRY_LABEL.into(),
-        None,
-        on_toggle,
-    )
-    .flex()
-    .items_center()
-    .justify_center()
-    .size(px(26.))
-    .p_0()
-    .rounded(px(6.))
-    .bg(rgb(palette.sheet))
-    .hover(move |style| super::shell::raise(style, palette))
-    .focus_visible(move |style| style.shadow(super::shell::glow(palette)))
-    .tooltip(super::icons::hint(&hint, palette))
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+mod page;
+
 use crate::{
     project_form::scrollbar,
     projects::{
@@ -59,7 +61,7 @@ pub(crate) struct Home {
     result: Option<Result<Brief, String>>,
     selected: Option<Entry>,
     scroll: Cell<usize>,
-    hits: RefCell<Vec<(usize, usize)>>,
+    hits: RefCell<Vec<(usize, usize, usize, usize)>>,
 }
 
 impl Drop for Home {
@@ -195,8 +197,8 @@ impl Home {
                     .hits
                     .borrow()
                     .iter()
-                    .find(|(y, _)| y == row)
-                    .map(|(_, index)| *index)
+                    .find(|(y, from, to, _)| y == row && (*from..*to).contains(col))
+                    .map(|(_, _, _, index)| *index)
                 else {
                     return Outcome::None;
                 };
@@ -382,9 +384,18 @@ impl Home {
                 }
             }
         }
-        let selected = lines
+        canvas.text(
+            5,
+            5,
+            right,
+            &truncate(&page::buttons(project.inbox.len()), width - 10),
+            INFO,
+            false,
+        );
+        let rows = page::arrange(&lines, width);
+        let selected = rows
             .iter()
-            .position(|(id, _, _)| *id == Some(cursor))
+            .position(|row| row.iter().any(|cell| cell.line.0 == Some(cursor)))
             .unwrap_or(0);
         let detail = self
             .selected
@@ -405,28 +416,35 @@ impl Home {
         let viewport = available - shown;
         let first = selected
             .saturating_sub(viewport / 2)
-            .min(lines.len().saturating_sub(viewport));
-        for (row, (id, text, color)) in lines.iter().skip(first).take(viewport).enumerate() {
+            .min(rows.len().saturating_sub(viewport));
+        for (row, cells) in rows.iter().skip(first).take(viewport).enumerate() {
             let y = 6 + row;
-            if let Some(id) = id {
-                self.hits.borrow_mut().push((y, *id));
+            for cell in cells {
+                let (id, text, color) = cell.line;
+                let end = (cell.x + cell.width).min(right);
+                if let Some(id) = id {
+                    self.hits
+                        .borrow_mut()
+                        .push((y, cell.x, cell.x + cell.width, *id));
+                }
+                let active = *id == Some(cursor);
+                if active {
+                    canvas.band(cell.x, y, cell.width, SELECTED);
+                    canvas.text(cell.x + 1, y, end, "▸", INFO, true);
+                }
+                let indent = if id.is_some() { 4 } else { 2 };
+                canvas.text(
+                    cell.x + indent,
+                    y,
+                    end,
+                    &truncate(text, cell.width.saturating_sub(indent + 1)),
+                    *color,
+                    active || id.is_none(),
+                );
             }
-            let active = *id == Some(cursor);
-            if active {
-                canvas.band(3, y, width - 6, SELECTED);
-                canvas.text(4, y, right, "▸", INFO, true);
-            }
-            canvas.text(
-                if id.is_some() { 7 } else { 5 },
-                y,
-                right,
-                text,
-                *color,
-                active || id.is_none(),
-            );
         }
-        if lines.len() > viewport {
-            scrollbar(&mut canvas, (width - 4, 6, viewport), lines.len(), first);
+        if rows.len() > viewport {
+            scrollbar(&mut canvas, (width - 4, 6, viewport), rows.len(), first);
         }
         for (row, text) in detail.iter().skip(top).take(shown).enumerate() {
             canvas.text(

@@ -7,7 +7,7 @@ import { createRemoteStore } from "../store"
 import { UsageDock } from "./usage-dock"
 import { UsagePage } from "./usage"
 import { reportKey, usageReportInputs, usageStageReportKey, type UsageReport, type UsageStage } from "./usage-model"
-import { nextPreparingSettleDelay, rebindTodayFilters, REPORT_PREPARING_SETTLE_DELAYS_MS, shouldRetainBreakdown, usageRowNavigation, usageViewForGroup } from "./usage-screens"
+import { nextPreparingSettleDelay, rebindTodayFilters, REPORT_PREPARING_SETTLE_DELAYS_MS, shouldRetainBreakdown, usageRowNavigation, usageTaskOwner, usageViewForGroup } from "./usage-screens"
 
 const now = Date.now()
 const nowDate = new Date(now)
@@ -550,7 +550,7 @@ describe("UsagePage real component rendering for #117, #122, #123, #124, #126, #
           phase: "ready",
           asOf: now,
           data: makeReport("task", [
-            makeReportRow("task:1", "ses_t1", { dimensions: { group: "task", sessionID: "ses_t1", attribution: "complete" } }),
+            makeReportRow("task:1", "ses_t1", { dimensions: { group: "task", sessionID: "ses_t1", attribution: "complete" }, owner: { sessionID: "ses_owner", title: "Release run" } }),
             makeReportRow("task:2", "Unattributed", { dimensions: { group: "task", attribution: "unattributed" } }),
           ]),
         },
@@ -558,6 +558,14 @@ describe("UsagePage real component rendering for #117, #122, #123, #124, #126, #
     }))
     expect(taskHtml).toContain('href="/remote/session?session_id=ses_t1&amp;device_id=dev_alpha"')
     expect(taskHtml.match(/Open task/g)?.length).toBe(2)
+    expect(taskHtml).toContain('href="/remote/session?session_id=ses_owner&amp;device_id=dev_alpha"')
+    expect(taskHtml.match(/aria-label="Open owner Release run"/g)?.length).toBe(2)
+  })
+
+  test("a task's owner opens the launching Session and a removed owner is named without a link", () => {
+    expect(usageTaskOwner({ owner: { sessionID: "ses_owner", title: "Release run" } }, "dev_alpha")).toEqual({ sessionID: "ses_owner", name: "Release run", href: "/remote/session?session_id=ses_owner&device_id=dev_alpha" })
+    expect(usageTaskOwner({ owner: { sessionID: "ses_gone" } }, "dev_alpha")).toEqual({ sessionID: "ses_gone", name: "ses_gone", href: undefined })
+    expect(usageTaskOwner({}, "dev_alpha")).toBeUndefined()
   })
 })
 

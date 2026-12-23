@@ -978,8 +978,64 @@ describe("usage dashboard staging", () => {
     await queries.loadUsageDashboard(scope, { breakdown: selected.breakdown }, "filter")
     held.resolve(answer({ status: "preparing" }))
     await entry
-    expect(calls[1]?.request?.input).toEqual({ ...selected, refresh: true })
+    expect(calls[1]?.request?.input).toEqual({ ...selected, refresh: false })
     expect(snapshot()).toMatchObject({ overview: { phase: "ready" }, quota: { phase: "ready" }, reports: { [daily]: { phase: "ready" } } })
+  })
+
+  test("opening, three filter changes and coming back read prepared state; only a press asks the providers", async () => {
+    const { queries, calls } = dashboard(() => answer(ready))
+    const checks = () => calls.filter((call) => (call.request?.input as { refresh?: boolean }).refresh === true).length
+    await queries.loadUsageDashboard(scope, input, "entry")
+    for (const sort of ["tokens", "cost", "key"] as const) {
+      await queries.loadUsageDashboard(scope, { breakdown: { ...input.breakdown, sort } }, "filter")
+    }
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, input, "stats")
+    expect(calls.length).toBeGreaterThanOrEqual(4)
+    expect(checks()).toBe(0)
+    await queries.loadUsageDashboard(scope, input, "refresh")
+    expect(checks()).toBe(1)
+    await queries.loadUsageDashboard(scope, input, "retry", "quota")
+    expect(checks()).toBe(2)
+  })
+
+  test("a Retry pressed during a running reread goes through and the older answer is dropped", async () => {
+    const held = Promise.withResolvers<RemoteRequestOutcome>()
+    const newer = { ...ready, quota: { ...ready.quota, forecast: { ...ready.quota.forecast, asOf: 9 } } }
+    const { queries, snapshot, calls } = dashboard((n) => n === 1 ? answer(ready) : n === 2 ? held.promise : answer(newer))
+    await queries.loadUsageDashboard(scope, input, "entry")
+    const reread = queries.loadUsageDashboard(scope, input, "reconnect", "quota")
+    expect(snapshot()?.quota?.phase).toBe("ready")
+    await queries.loadUsageDashboard(scope, input, "retry", "quota")
+    expect(calls.map((call) => (call.request?.input as { refresh: boolean }).refresh)).toEqual([false, false, true])
+    held.resolve(answer(ready))
+    await reread
+    expect(snapshot()?.quota?.data?.forecast.asOf).toBe(9)
+  })
+
+  test("the follow-up reread never cancels a slow Refresh", async () => {
+    const client = createRemoteQueryClient()
+    const held = Promise.withResolvers<RemoteRequestOutcome>()
+    const signals: (AbortSignal | undefined)[] = []
+    const listed = { status: "ok", value: { data: [] } } as unknown as RemoteRequestOutcome
+    const queries = createRemoteQueries({
+      recoveries: () => 0,
+      recovered: async () => false,
+      request: async (_, operation, request) => {
+        if (operation !== "providerUsage.list") return listed
+        signals.push(request?.signal)
+        return signals.length === 2 ? held.promise : listed
+      },
+    }, client)
+    await client.fetchQuery(queries.usageProviders(scope, true))
+    const pressed = queries.refreshUsage(scope)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const reread = queries.rereadUsage(scope)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(signals.length).toBe(2)
+    expect(signals[1]?.aborted).toBe(false)
+    held.resolve(listed)
+    await Promise.all([pressed, reread])
   })
 
   describe("dashboard deadline", () => {
@@ -1001,7 +1057,7 @@ describe("usage dashboard staging", () => {
       await new Promise<void>((resolve) => setImmediate(resolve))
       jest.advanceTimersByTime(1_000)
       await new Promise<void>((resolve) => setImmediate(resolve))
-      expect(requests).toEqual([["usage.dashboard", { ...input, refresh: true }], ["usage.dashboard", { ...input, refresh: false }]])
+      expect(requests).toEqual([["usage.dashboard", { ...input, refresh: false }], ["usage.dashboard", { ...input, refresh: false }]])
       await entry
       expect(client.getQueryData(queries.usageStage(scope).queryKey)).toMatchObject({ overview: { phase: "ready" }, quota: { phase: "ready" }, reports: { [daily]: { phase: "ready" } } })
     })
@@ -1035,7 +1091,7 @@ describe("usage dashboard staging", () => {
       reply.resolve(answer({ status: "error", message: "obsolete" }))
       await entry
       expect(snapshot()?.quota?.data).toEqual(ready.quota)
-      expect(requests.map((request) => request.input)).toEqual([{ ...input, refresh: true }, { refresh: false }])
+      expect(requests.map((request) => request.input)).toEqual([{ ...input, refresh: false }, { refresh: true }])
     })
   })
 
@@ -1059,7 +1115,7 @@ describe("usage dashboard staging", () => {
     }
     for (let i = 0; i < 500; i++) {
       await visit(i)
-      expect(calls[i]?.request?.input).toEqual({ ...(i === 0 ? input : {}), ...page(i), refresh: true })
+      expect(calls[i]?.request?.input).toEqual({ ...(i === 0 ? input : {}), ...page(i), refresh: false })
       expect(snapshot()?.reports[pageKey(i)]?.data?.rows[0]?.key).toBe(`${i}:0`)
     }
     const reports = snapshot()!.reports
@@ -1075,7 +1131,7 @@ describe("usage dashboard staging", () => {
     await visit(0)
     expect(calls.map((call) => call.operation).every((operation) => operation === "usage.dashboard")).toBe(true)
     expect(calls).toHaveLength(501)
-    expect(calls[500]?.request?.input).toEqual({ ...page(0), refresh: true })
+    expect(calls[500]?.request?.input).toEqual({ ...page(0), refresh: false })
     expect(snapshot()?.reports[pageKey(0)]?.data?.rows[0]?.key).toBe("0:0")
   })
 
@@ -1145,7 +1201,7 @@ describe("usage dashboard staging", () => {
     await quota
     expect(snapshot()?.quota).toMatchObject({ phase: "ready", data: { forecast: { asOf: 11 } } })
     expect(snapshot()?.reports[usageStageReportKey("breakdown", sorted.breakdown)]?.data?.rowCount).toBe(7)
-    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { refresh: false }, { breakdown: sorted.breakdown, refresh: true }])
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: false }, { refresh: true }, { breakdown: sorted.breakdown, refresh: false }])
   })
 
   test("a newer quota observation publishes independently of the accounting clock", async () => {
@@ -1156,7 +1212,7 @@ describe("usage dashboard staging", () => {
     expect(snapshot()?.quota?.data?.forecast.asOf).toBe(8)
   })
 
-  test("each entry and main Refresh send one forced dashboard read; observing and invalidating the cache alone send nothing", async () => {
+  test("each entry reads prepared state and only main Refresh forces a check; observing and invalidating the cache alone send nothing", async () => {
     const { calls, client, queries, snapshot } = dashboard(() => answer(ready))
     const observer = new QueryObserver(client, queries.usageStage(scope))
     const stop = observer.subscribe(() => undefined)
@@ -1166,7 +1222,7 @@ describe("usage dashboard staging", () => {
     await queries.loadUsageDashboard(scope, input, "entry")
     await queries.loadUsageDashboard(scope, input, "refresh")
     expect(calls.map((call) => [call.operation, call.request])).toEqual(
-      Array.from({ length: 3 }, () => ["usage.dashboard", { input: { ...input, refresh: true }, signal: expect.any(AbortSignal) }]),
+      [false, false, true].map((refresh) => ["usage.dashboard", { input: { ...input, refresh }, signal: expect.any(AbortSignal) }]),
     )
     expect(snapshot()).toMatchObject({ overview: { phase: "ready", data: { live } }, reports: { [daily]: { data: ready.daily }, [monthly]: { data: ready.monthly }, [breakdown]: { data: ready.breakdown } } })
     stop()
@@ -1196,7 +1252,7 @@ describe("usage dashboard staging", () => {
     await queries.loadUsageDashboard(scope, filtered, "settle")
     await queries.loadUsageDashboard(scope, filtered, "filter")
     expect(calls.map((call) => call.request?.input)).toEqual([
-      { ...input, refresh: true }, { breakdown: filtered.breakdown, refresh: true }, { ...filtered, refresh: false },
+      { ...input, refresh: false }, { breakdown: filtered.breakdown, refresh: false }, { ...filtered, refresh: false },
     ])
     held.resolve(answer(ready))
     await settling
@@ -1216,7 +1272,7 @@ describe("usage dashboard staging", () => {
     await queries.loadUsageDashboard(scope, input, "entry")
     await queries.loadUsageDashboard(scope, input, "settle")
     expect(calls.map((call) => call.request?.input)).toEqual([
-      { ...input, refresh: true }, { refresh: false }, { ...input, refresh: false },
+      { ...input, refresh: false }, { refresh: false }, { ...input, refresh: false },
     ])
     expect(snapshot()?.reports[breakdown]?.data?.total.logical).toBe(2)
     expect(snapshot()?.reports[daily]?.revision).toBe("r2")
@@ -1244,7 +1300,7 @@ describe("usage dashboard staging", () => {
     }, client)
     await queries.loadUsageDashboard(scope, input, "entry")
     await queries.loadUsageDashboard(scope, input, "settle")
-    expect(inputs).toEqual([{ ...input, refresh: true }, { refresh: false }, { refresh: false }, { ...input, refresh: false }])
+    expect(inputs).toEqual([{ ...input, refresh: false }, { refresh: false }, { refresh: false }, { ...input, refresh: false }])
     expect(client.getQueryData(queries.usageStage(scope).queryKey)?.reports[daily]).toMatchObject({ phase: "ready", revision: "r2" })
   })
 
@@ -1282,7 +1338,7 @@ describe("usage dashboard staging", () => {
     expect(snapshot()?.overview).toEqual(published?.overview)
     expect(snapshot()?.reports[daily]?.phase).toBe("error")
     expect(calls.map((call) => call.request?.input)).toEqual([
-      { ...input, refresh: true }, { daily: input.daily, refresh: false }, { daily: input.daily, refresh: false },
+      { ...input, refresh: false }, { daily: input.daily, refresh: false }, { daily: input.daily, refresh: false },
     ])
   })
 
@@ -1299,10 +1355,10 @@ describe("usage dashboard staging", () => {
     const second = queries.loadUsageDashboard(scope, filtered, "settle")
     expect(queries.selectUsageDashboardInput(scope, input)).toBe(true)
     const third = queries.loadUsageDashboard(scope, input, "settle")
-    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { refresh: false }])
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: false }, { refresh: false }])
     held.resolve(answer({ ...ready, asOf: 7 }))
     await Promise.all([first, second, third])
-    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { refresh: false }, { refresh: false }])
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: false }, { refresh: false }, { refresh: false }])
     expect(snapshot()?.quota?.data).toEqual(currentQuota)
   })
 
@@ -1316,7 +1372,7 @@ describe("usage dashboard staging", () => {
     expect(snapshot()?.quota?.data?.providers).toEqual([stale])
     await queries.loadUsageDashboard(scope, input, "publication")
     expect(snapshot()?.quota?.data?.providers).toEqual([replaced])
-    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { ...input, refresh: false }, { ...input, refresh: false }])
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: false }, { ...input, refresh: false }, { ...input, refresh: false }])
   })
 
   test("malformed or preparing sections do not prevent valid sections from settling", async () => {
@@ -1362,7 +1418,7 @@ describe("usage dashboard staging", () => {
     await queries.loadUsageDashboard(scope, input, "entry")
     expect(snapshot()).toMatchObject({ quota: { phase: "error", data: ready.quota }, reports: { [daily]: { phase: "error", data: ready.daily }, [breakdown]: { phase: "error", data: ready.breakdown } } })
     await queries.loadUsageDashboard(scope, input, "retry", "breakdown")
-    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { ...input, refresh: true }, { breakdown: input.breakdown, refresh: true }])
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: false }, { ...input, refresh: false }, { breakdown: input.breakdown, refresh: true }])
   })
 
   test("a publication invalidates an inactive filter even if the reporting clock did not advance", async () => {
@@ -1373,7 +1429,7 @@ describe("usage dashboard staging", () => {
     await queries.loadUsageDashboard(scope, input, "publication")
     await queries.loadUsageDashboard(scope, filtered, "filter")
     expect(calls.map((call) => call.request?.input)).toEqual([
-      { ...input, refresh: true }, { ...filtered, refresh: true }, { ...input, refresh: false }, { ...filtered, refresh: true },
+      { ...input, refresh: false }, { ...filtered, refresh: false }, { ...input, refresh: false }, { ...filtered, refresh: false },
     ])
     expect(snapshot()?.reports[usageStageReportKey("breakdown", filtered.breakdown)]?.data?.rowCount).toBe(2)
   })
@@ -1384,7 +1440,7 @@ describe("usage dashboard staging", () => {
     await queries.loadUsageDashboard(scope, input, "entry")
     await queries.loadUsageDashboard(scope, filtered, "filter")
     await queries.loadUsageDashboard(scope, input, "filter")
-    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { breakdown: filtered.breakdown, refresh: true }])
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: false }, { breakdown: filtered.breakdown, refresh: false }])
     expect(snapshot()).toMatchObject({ quota: { phase: "ready" }, reports: { [usageStageReportKey("breakdown", filtered.breakdown)]: { phase: "unsupported", message: expect.stringContaining("Update YCoding") } } })
   })
 
@@ -1424,4 +1480,11 @@ test("monitoring reads are scoped and unsupported operations settle without retr
   expect(fixture.calls).toHaveLength(1)
   expect(fixture.calls[0]?.operation).toBe("monitoring.get")
   expect(remoteKeys.monitoring(scope)).not.toEqual(remoteKeys.monitoring({ ...scope, generation: 2 }))
+})
+
+test("a read refused by the page's request budget is sent again instead of showing the limit", async () => {
+  let refused = 1
+  const h = incidents(() => refused-- > 0 ? { status: "unavailable", reason: "request-limit" } : { status: "ok", value: { data: note } })
+  await h.client.fetchQuery(h.queries.incidentGuidance(scope, true, { provider: "p", model: "m" }))
+  expect(h.calls.map((call) => call.operation)).toEqual(["incident.guidance.get", "incident.guidance.get"])
 })

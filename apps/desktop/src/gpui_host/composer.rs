@@ -19,6 +19,16 @@ fn composer_placeholder(stopping: bool) -> &'static str {
     }
 }
 
+fn model_menu_providers<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut providers = Vec::new();
+    for id in ids {
+        if !providers.contains(&id) {
+            providers.push(id);
+        }
+    }
+    providers
+}
+
 fn popup_width(id: usize, viewport_width: f32) -> f32 {
     let desired: f32 = if id == 36 { 248. } else { 207. };
     desired.min((viewport_width - 18.).max(0.))
@@ -50,11 +60,11 @@ fn popup_menu_items(id: usize, live: bool) -> Vec<MenuItemSpec> {
         34 => vec![
             item(20, "Artifacts", icons::Icon::Copy),
             item(19, "Rollout scenarios", icons::Icon::Chart),
-            item(18, "3D assembly", icons::Icon::Grid),
+            item(18, "Open 3D example", icons::Icon::Cube),
             item(7, "Projects", icons::Icon::Folder),
         ],
         36 => vec![
-            item(18, "Explore an assembly", icons::Icon::Microphone),
+            item(18, "Show a 3D example", icons::Icon::Microphone),
             item(31, "Open Live Control", icons::Icon::Microphone),
             if live {
                 item(26, "Ask about meeting", icons::Icon::Microphone)
@@ -67,11 +77,10 @@ fn popup_menu_items(id: usize, live: bool) -> Vec<MenuItemSpec> {
                 icon: icons::Icon::Lines,
                 divider_before: true,
             },
-            item(112, "Voice conversation", icons::Icon::Microphone),
         ],
         37 => vec![
             item(meeting.0, meeting.1, icons::Icon::Lines),
-            item(31, "Live Control", icons::Icon::Hand),
+            item(31, "Live Control", icons::Icon::Pointer),
             item(28, "Voice & audio", icons::Icon::Sliders),
         ],
         38 => vec![
@@ -159,6 +168,144 @@ fn popup_note(text: String, palette: presentation::ShellPalette) -> Div {
         .child(text)
 }
 
+fn popup_row(
+    sender: Sender<Action>,
+    id: String,
+    icon: icons::Icon,
+    label: String,
+    chosen: Option<bool>,
+    action: Action,
+    palette: presentation::ShellPalette,
+) -> gpui::Stateful<Div> {
+    let active = chosen == Some(true);
+    let text_ink = if active {
+        palette.current_ink
+    } else {
+        palette.ink
+    };
+    let icon_ink = if active {
+        palette.accent_graphic
+    } else {
+        palette.secondary_ink
+    };
+    let hover_fill = shell::alpha(
+        if palette.daylight() {
+            0x000000
+        } else {
+            0xffffff
+        },
+        0.05,
+    );
+    let body = div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .min_w_0()
+        .w_full()
+        .child(div().flex_none().child(icons::icon(icon, 16., icon_ink)))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(14.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(text_ink))
+                .child(label.clone()),
+        )
+        .when(active, |row| {
+            row.child(div().ml_auto().flex_none().child(icons::icon(
+                icons::Icon::Check,
+                16.,
+                palette.accent_graphic,
+            )))
+        });
+    gpui_view::action_button_with_body(
+        id,
+        body,
+        label,
+        chosen,
+        Rc::new(move || {
+            let _ = sender.try_send(action.clone());
+        }),
+    )
+    .w_full()
+    .min_h(px(41.))
+    .px(px(14.))
+    .py(px(9.))
+    .flex()
+    .items_center()
+    .justify_start()
+    .rounded(px(10.))
+    .when(!active, |button| {
+        button.hover(move |style| style.bg(hover_fill))
+    })
+    .focus_visible(move |style| style.bg(hover_fill).shadow(shell::glow(palette)))
+}
+
+fn attach_row(sender: Sender<Action>, palette: presentation::ShellPalette) -> gpui::Stateful<Div> {
+    popup_row(
+        sender,
+        "choose-files".into(),
+        icons::Icon::Clip,
+        "Attach a file".into(),
+        None,
+        Action::ComposerMenu(PICK_FILES),
+        palette,
+    )
+}
+
+fn destination_action(menu: usize, screen: usize) -> Action {
+    if menu == 37 && screen == 31 {
+        Action::Live(live_control::Action::Toggle)
+    } else {
+        Action::ComposerDestination(screen)
+    }
+}
+
+fn model_menu_rows(
+    sender: &Sender<Action>,
+    auto: bool,
+    new_chat: bool,
+    providers: Vec<(String, String)>,
+    palette: presentation::ShellPalette,
+) -> (Vec<gpui::Stateful<Div>>, gpui::Stateful<Div>) {
+    let auto_row = popup_row(
+        sender.clone(),
+        "model-menu-auto".into(),
+        icons::Icon::Cpu,
+        "Auto".into(),
+        Some(auto),
+        if new_chat {
+            Action::DefaultModel
+        } else {
+            Action::AutoModel
+        },
+        palette,
+    );
+    let rows = std::iter::once(auto_row)
+        .chain(providers.into_iter().map(|(id, name)| {
+            popup_row(
+                sender.clone(),
+                format!("model-menu-provider-{id}"),
+                icons::Icon::Cpu,
+                name,
+                None,
+                Action::ProviderModels(id),
+                palette,
+            )
+        }))
+        .collect();
+    let custom = popup_row(
+        sender.clone(),
+        "model-menu-custom".into(),
+        icons::Icon::Plus,
+        "Custom model".into(),
+        None,
+        Action::System(management::Tab::Providers),
+        palette,
+    );
+    (rows, custom)
+}
+
 impl Desktop {
     pub(super) fn composer(
         &self,
@@ -186,58 +333,6 @@ impl Desktop {
         }
         if !self.thumbnails.is_empty() {
             dock = dock.child(self.image_tray(palette));
-        }
-        if self.catalog_failed() {
-            let retry = self.sender.clone();
-            let retry_button = gpui_view::action_button(
-                "retry-catalog-spot".into(),
-                "Retry models".into(),
-                "Retry models".into(),
-                None,
-                Rc::new(move || {
-                    let _ = retry.try_send(Action::RetryComposer);
-                }),
-            )
-            .flex_none()
-            .h(px(24.))
-            .px_2()
-            .py_0()
-            .flex()
-            .items_center()
-            .rounded(px(presentation::tokens::RADIUS_CONTROL))
-            .text_size(px(12.))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(rgb(palette.danger_ink))
-            .bg(rgb(palette.danger_tonal))
-            .hover(move |style| style.shadow(shell::nudged(palette)))
-            .focus_visible(move |style| style.shadow(shell::glow(palette)));
-            dock = dock.child(
-                div()
-                    .id("composer-fault-spot")
-                    .role(Role::Status)
-                    .aria_label("Model catalog status")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.secondary_ink))
-                            .child(icons::icon(
-                                icons::Icon::Refresh,
-                                13.,
-                                palette.danger_graphic,
-                            ))
-                            .child(div().truncate().child(CATALOG_OFFLINE_NOTE)),
-                    )
-                    .child(retry_button),
-            );
         }
         dock = dock.child(glow::around(card, self.glow, palette));
         let anchor = anchor.clone();
@@ -471,7 +566,7 @@ impl Desktop {
             "Choose model".into(),
             None,
             Rc::new(move || {
-                let _ = model_tx.try_send(Action::Pane(Pane::Models));
+                let _ = model_tx.try_send(Action::ComposerMenu(35));
             }),
         )
         .flex()
@@ -549,12 +644,10 @@ impl Desktop {
         cx: &mut Context<Root>,
     ) {
         self.composer_menu = match id {
-            34 | 36..=38 | 44 if self.composer_menu != Some(id) => Some(id),
+            34..=38 | 44 if self.composer_menu != Some(id) => Some(id),
             _ => None,
         };
-        if id == 35 {
-            self.handle(Action::Pane(Pane::Models), window, cx);
-        } else if id == PICK_FILES && !self.dialog && !self.draft.locked() {
+        if id == PICK_FILES && !self.dialog && !self.draft.locked() {
             let revision = self.state.connection.revision();
             let source = self.model_source();
             let response = cx.prompt_for_paths(PathPromptOptions {
@@ -603,6 +696,42 @@ impl Desktop {
         cx.notify();
     }
 
+    fn model_provider_menu(
+        &self,
+        menu: gpui::Stateful<Div>,
+        palette: presentation::ShellPalette,
+    ) -> gpui::Stateful<Div> {
+        let revision = self.state.connection.revision();
+        let source = self.model_source();
+        let catalog =
+            view::visible(&self.state.models, revision).filter(|catalog| catalog.source == source);
+        let new_chat = matches!(source, ui::ModelSource::Directory(_));
+        let auto = if new_chat {
+            self.staged_model_choice().is_none()
+        } else {
+            catalog.is_some_and(|catalog| catalog.current.is_none())
+        };
+        let providers = model_menu_providers(
+            catalog
+                .into_iter()
+                .flat_map(|catalog| &catalog.items)
+                .map(|item| item.identity.provider_id.as_str()),
+        )
+        .into_iter()
+        .map(|provider| {
+            let name = view::safe_text(management::provider_display_name(
+                provider,
+                view::visible(&self.state.system, revision),
+            ));
+            (provider.to_owned(), name)
+        })
+        .collect();
+        let (rows, custom) = model_menu_rows(&self.sender, auto, new_chat, providers, palette);
+        menu.children(rows)
+            .child(popup_divider(palette))
+            .child(custom)
+    }
+
     fn popup_item(
         &self,
         id: impl Into<String>,
@@ -612,70 +741,15 @@ impl Desktop {
         action: Action,
         palette: presentation::ShellPalette,
     ) -> gpui::Stateful<Div> {
-        let sender = self.sender.clone();
-        let label = label.into();
-        let active = chosen == Some(true);
-        let text_ink = if active {
-            palette.current_ink
-        } else {
-            palette.ink
-        };
-        let icon_ink = if active {
-            palette.accent_graphic
-        } else {
-            palette.secondary_ink
-        };
-        let hover_fill = shell::alpha(
-            if palette.daylight() {
-                0x000000
-            } else {
-                0xffffff
-            },
-            0.05,
-        );
-        let body = div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .min_w_0()
-            .w_full()
-            .child(div().flex_none().child(icons::icon(icon, 16., icon_ink)))
-            .child(
-                div()
-                    .min_w_0()
-                    .text_size(px(14.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(text_ink))
-                    .child(label.clone()),
-            )
-            .when(active, |row| {
-                row.child(div().ml_auto().flex_none().child(icons::icon(
-                    icons::Icon::Check,
-                    16.,
-                    palette.accent_graphic,
-                )))
-            });
-        gpui_view::action_button_with_body(
+        popup_row(
+            self.sender.clone(),
             id.into(),
-            body,
-            label,
+            icon,
+            label.into(),
             chosen,
-            Rc::new(move || {
-                let _ = sender.try_send(action.clone());
-            }),
+            action,
+            palette,
         )
-        .w_full()
-        .min_h(px(41.))
-        .px(px(14.))
-        .py(px(9.))
-        .flex()
-        .items_center()
-        .justify_start()
-        .rounded(px(10.))
-        .when(!active, |button| {
-            button.hover(move |style| style.bg(hover_fill))
-        })
-        .focus_visible(move |style| style.bg(hover_fill).shadow(shell::glow(palette)))
     }
 
     fn shortcut_menu(&self, id: usize, palette: presentation::ShellPalette) -> impl IntoElement {
@@ -691,8 +765,8 @@ impl Desktop {
             .absolute()
             .bottom(gpui::relative(1.))
             .mb_2()
-            .when(id == 34, |menu| menu.left_0())
-            .when(id != 34, |menu| menu.right_0())
+            .when(matches!(id, 34 | 35), |menu| menu.left_0())
+            .when(!matches!(id, 34 | 35), |menu| menu.right_0())
             .occlude()
             .w(px(popup_width(id, self.viewport.get().0)))
             .max_h(px((self.viewport.get().1 - 240.).max(90.)))
@@ -709,24 +783,10 @@ impl Desktop {
             .shadow(shell::lifted(palette))
             .text_color(rgb(palette.ink));
         if id == 34 {
-            menu = menu
-                .child(self.popup_item(
-                    "choose-files",
-                    icons::Icon::Clip,
-                    "Attach a file",
-                    None,
-                    Action::ComposerMenu(PICK_FILES),
-                    palette,
-                ))
-                .child(self.popup_item(
-                    "mention",
-                    icons::Icon::Search,
-                    "Mention a file or agent",
-                    None,
-                    Action::Mention,
-                    palette,
-                ))
-                .child(popup_divider(palette));
+            menu = menu.child(attach_row(self.sender.clone(), palette));
+        }
+        if id == 35 {
+            menu = self.model_provider_menu(menu, palette);
         }
         if id == 36 {
             let prefs = &self.voice.prefs;
@@ -742,36 +802,9 @@ impl Desktop {
                 "Choose a voice account".to_owned()
             };
             menu = menu.child(popup_note(
-                format!("{label} · {}", prefs.persona.label()),
+                format!("{label} / {}", prefs.persona.label()),
                 palette,
             ));
-        }
-        if id == 37 {
-            let meeting_btn = self.meeting_entry(palette);
-            let live_btn = self.live_entry_hint().map(|hint| {
-                let tx = self.sender.clone();
-                live_control::live_entry(
-                    hint,
-                    palette,
-                    Rc::new(move || {
-                        let _ = tx.try_send(Action::Live(live_control::Action::Toggle));
-                    }),
-                )
-            });
-            if meeting_btn.is_some() || live_btn.is_some() {
-                menu = menu
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px(px(8.))
-                            .py(px(6.))
-                            .children(meeting_btn)
-                            .children(live_btn),
-                    )
-                    .child(popup_divider(palette));
-            }
         }
         if id == 44 {
             let failed = self.catalog_failed();
@@ -817,14 +850,21 @@ impl Desktop {
                     self.companion.usage_dock.is_some(),
                 )
             });
-            menu = menu.child(self.popup_item(
+            let live = id == 37 && item.screen == 31;
+            let row = self.popup_item(
                 format!("composer-destination-{}", item.screen),
                 item.icon,
                 item.label,
                 chosen,
-                Action::ComposerDestination(item.screen),
+                destination_action(id, item.screen),
                 palette,
-            ));
+            );
+            menu = menu.child(match self.live_entry_hint().filter(|_| live) {
+                Some(hint) => row
+                    .scene_probe("live-control-entry")
+                    .tooltip(icons::hint(&hint, palette)),
+                None => row,
+            });
         }
         gpui::deferred(menu).with_priority(1)
     }
@@ -844,15 +884,29 @@ pub(super) fn composer_frame(input: impl IntoElement, edge: u32) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
+        Action, PICK_FILES, attach_row, destination_action, live_control, management,
+        model_menu_rows, popup_row, presentation,
+    };
+    use super::{
         CATALOG_OFFLINE_NOTE, composer_menu_note_44, composer_placeholder,
         is_more_destination_active, popup_menu_items, popup_width,
     };
     use crate::{companion::Tab, files::Screen, gpui_host::icons::Icon, ui::Page};
+    use async_channel::Sender;
+    use gpui::{Context, IntoElement, Render, Window, prelude::*, px};
 
     #[test]
     fn composer_placeholder_switches_between_idle_and_stopping() {
         assert_eq!(composer_placeholder(false), "Message YCoding…");
         assert_eq!(composer_placeholder(true), "Steer or add a message…");
+    }
+
+    #[test]
+    fn the_model_menu_lists_each_provider_once_in_catalog_order() {
+        assert_eq!(
+            super::model_menu_providers(["openai", "google", "openai", "local"].into_iter()),
+            vec!["openai", "google", "local"]
+        );
     }
 
     #[test]
@@ -873,7 +927,7 @@ mod tests {
             vec![
                 (20, "Artifacts", Icon::Copy),
                 (19, "Rollout scenarios", Icon::Chart),
-                (18, "3D assembly", Icon::Grid),
+                (18, "Open 3D example", Icon::Cube),
                 (7, "Projects", Icon::Folder),
             ]
         );
@@ -881,11 +935,8 @@ mod tests {
         assert_eq!(voice[2].screen, 26);
         assert!(voice[3].divider_before);
         assert_eq!(voice[3].icon, Icon::Lines);
-        assert!(
-            voice
-                .iter()
-                .any(|item| item.screen == 112 && item.label == "Voice conversation")
-        );
+        assert_eq!(voice.len(), 4);
+        assert_eq!(voice[0].label, "Show a 3D example");
         let more = popup_menu_items(38, false);
         assert_eq!(more.len(), 10);
         assert_eq!(more[0].icon, Icon::Chat);
@@ -1007,5 +1058,106 @@ mod tests {
             composer_menu_note_44(false, false),
             "Waiting for workspace connection"
         );
+    }
+
+    struct Rows {
+        sender: Sender<Action>,
+        menu: usize,
+    }
+
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let palette = presentation::shell_palette("light", false);
+            let mut rows = super::column().w(px(240.));
+            if self.menu == 35 {
+                let (providers, custom) = model_menu_rows(
+                    &self.sender,
+                    true,
+                    false,
+                    vec![("openai".into(), "OpenAI".into())],
+                    palette,
+                );
+                return rows.children(providers).child(custom);
+            }
+            if self.menu == 34 {
+                rows = rows.child(attach_row(self.sender.clone(), palette));
+            }
+            rows.children(popup_menu_items(self.menu, false).into_iter().map(|item| {
+                popup_row(
+                    self.sender.clone(),
+                    format!("composer-destination-{}", item.screen),
+                    item.icon,
+                    item.label.into(),
+                    None,
+                    destination_action(self.menu, item.screen),
+                    palette,
+                )
+            }))
+        }
+    }
+
+    fn clicked(cx: &mut gpui::TestAppContext, menu: usize, ids: &[&'static str]) -> Vec<Action> {
+        let (sender, receiver) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| Rows { sender, menu });
+        for id in ids {
+            let row = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(row.center(), Default::default());
+        }
+        std::iter::from_fn(|| receiver.try_recv().ok()).collect()
+    }
+
+    #[gpui::test]
+    fn each_plus_menu_entry_starts_its_own_action(cx: &mut gpui::TestAppContext) {
+        let actions = clicked(
+            cx,
+            34,
+            &[
+                "choose-files",
+                "composer-destination-20",
+                "composer-destination-19",
+                "composer-destination-18",
+                "composer-destination-7",
+            ],
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::ComposerMenu(PICK_FILES),
+                Action::ComposerDestination(20),
+                Action::ComposerDestination(19),
+                Action::ComposerDestination(18),
+                Action::ComposerDestination(7),
+            ]
+        ));
+    }
+
+    #[gpui::test]
+    fn each_model_menu_entry_starts_its_own_action(cx: &mut gpui::TestAppContext) {
+        let actions = clicked(
+            cx,
+            35,
+            &[
+                "model-menu-auto",
+                "model-menu-provider-openai",
+                "model-menu-custom",
+            ],
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::AutoModel,
+                Action::ProviderModels(provider),
+                Action::System(management::Tab::Providers),
+            ] if provider == "openai"
+        ));
+    }
+
+    #[gpui::test]
+    fn the_shortcut_menu_live_control_row_toggles_live_control(cx: &mut gpui::TestAppContext) {
+        let actions = clicked(cx, 37, &["composer-destination-31"]);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Live(live_control::Action::Toggle)]
+        ));
     }
 }

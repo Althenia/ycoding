@@ -77,14 +77,14 @@ pub async fn get(
         .snapshot()
         .await
         .map_err(|_| target::error(10, "Skill catalog unavailable"))?;
-    let mcp = invocation
+    let resolver = invocation
         .core()?
         .mcp
         .as_ref()
-        .ok_or_else(|| target::error(10, "Location MCP services are not composed"))?(
-        &location.info,
-    )
-    .map_err(|_| target::error(10, "MCP catalog unavailable"))?;
+        .ok_or_else(|| target::error(10, "Location MCP services are not composed"))?;
+    let mcp = crate::services::off_core(resolver, &location.info)
+        .await
+        .map_err(|_| target::error(10, "MCP catalog unavailable"))?;
     let resources = mcp
         .resource_catalog_typed()
         .await

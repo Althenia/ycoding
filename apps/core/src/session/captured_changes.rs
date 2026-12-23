@@ -25,6 +25,15 @@ const PAGE: usize = 128;
 const FILE_TOOLS: [&str; 4] = ["edit", "write", "patch", "apply_patch"];
 const SUBAGENT: &str = "subagent";
 const SUBAGENT_CONTROL: &str = "subagent_control";
+const CAPTURED_INDEX: &str = "session_message_captured_idx";
+const STORED_CAPTURED_TOOLS: [&str; 6] = [
+    "edit",
+    "patch",
+    "apply_patch",
+    SUBAGENT,
+    SUBAGENT_CONTROL,
+    "execute",
+];
 
 #[derive(Debug)]
 pub struct MessageDecodeError {
@@ -156,19 +165,27 @@ impl Attribution {
         }
         for &seq in dirty {
             let exact = tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::I64(seq)]);
-            let row = snapshot
-                .index_range::<MessageTable>(
-                    "session_message_captured_idx",
-                    IndexQuery {
-                        lower: Bound::Included(&exact),
-                        upper: Bound::Included(&exact),
-                        prefix: None,
-                        order: IndexOrder::Ascending,
-                        after: None,
-                        limit: 1,
-                    },
-                )?
-                .pop();
+            let at = |index: &'static str| {
+                snapshot
+                    .index_range::<MessageTable>(
+                        index,
+                        IndexQuery {
+                            lower: Bound::Included(&exact),
+                            upper: Bound::Included(&exact),
+                            prefix: None,
+                            order: IndexOrder::Ascending,
+                            after: None,
+                            limit: 1,
+                        },
+                    )
+                    .map(|mut rows| rows.pop())
+            };
+            let row = match at(CAPTURED_INDEX)? {
+                Some(row) => Some(row),
+                None => {
+                    at("session_message_session_seq_idx")?.filter(|row| unstored_write(&row.record))
+                }
+            };
             if let Some(row) = row {
                 self.put(seq, decode(&row.record)?, budget)?;
             } else {
@@ -247,34 +264,50 @@ impl Service {
             result = prior.clone();
             result.refresh(&snapshot, id, dirty, budget)?;
         } else {
-            let mut after = None;
-            let mut next_user = Some(i64::MIN);
-            loop {
-                let page = snapshot.index_range::<MessageTable>(
-                    "session_message_captured_idx",
-                    IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&prefix),
-                        order: IndexOrder::Ascending,
-                        after: after.as_ref(),
-                        limit: PAGE,
-                    },
-                )?;
-                after = page.last().map(|row| row.cursor.clone());
-                let done = page.len() < PAGE;
-                for row in page {
-                    let seq = row.record.seq;
-                    let record = decode(&row.record)?;
-                    if record.kind == InputType::Assistant
-                        && next_user.is_some_and(|next| seq >= next)
-                    {
-                        next_user = result.position(&snapshot, id, seq, budget)?;
+            let assistant = LosslessString::from("assistant");
+            let sources = [
+                (CAPTURED_INDEX, prefix.clone()),
+                (
+                    "session_message_session_type_seq_idx",
+                    tuple_key(&[
+                        KeyPart::String(id.as_lossless()),
+                        KeyPart::String(&assistant),
+                    ]),
+                ),
+            ];
+            for (index, prefix) in sources {
+                let mut after = None;
+                let mut next_user = Some(i64::MIN);
+                loop {
+                    let page = snapshot.index_range::<MessageTable>(
+                        index,
+                        IndexQuery {
+                            lower: Bound::Unbounded,
+                            upper: Bound::Unbounded,
+                            prefix: Some(&prefix),
+                            order: IndexOrder::Ascending,
+                            after: after.as_ref(),
+                            limit: PAGE,
+                        },
+                    )?;
+                    after = page.last().map(|row| row.cursor.clone());
+                    let done = page.len() < PAGE;
+                    for row in page {
+                        if index != CAPTURED_INDEX && !unstored_write(&row.record) {
+                            continue;
+                        }
+                        let seq = row.record.seq;
+                        let record = decode(&row.record)?;
+                        if record.kind == InputType::Assistant
+                            && next_user.is_some_and(|next| seq >= next)
+                        {
+                            next_user = result.position(&snapshot, id, seq, budget)?;
+                        }
+                        result.put(seq, record, budget)?;
                     }
-                    result.put(seq, record, budget)?;
-                }
-                if done {
-                    break;
+                    if done {
+                        break;
+                    }
                 }
             }
         }
@@ -418,6 +451,26 @@ fn decode(row: &Message) -> Result<Input, Error> {
             source,
         }))
     })
+}
+
+fn unstored_write(row: &Message) -> bool {
+    let Some(JsonValue::Array(parts)) = field(&row.data, &["content"]) else {
+        return false;
+    };
+    let names = || {
+        parts
+            .iter()
+            .filter(|part| {
+                string(part, &["type"]).is_some_and(|kind| kind.as_str() == Some("tool"))
+            })
+            .filter_map(|part| string(part, &["name"]))
+    };
+    row.type_.as_str() == Some("assistant")
+        && names().any(|name| name.as_str() == Some("write"))
+        && !names().any(|name| {
+            name.as_str()
+                .is_some_and(|name| STORED_CAPTURED_TOOLS.contains(&name))
+        })
 }
 
 fn input(row: &Message) -> JsonValue {

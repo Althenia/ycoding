@@ -10,10 +10,12 @@ pub(super) struct RecallEntry {
     pub turn_message_id: Option<String>,
     pub title: String,
     pub meta: String,
-    pub record: serde_json::Value,
+    pub record: std::sync::Arc<serde_json::Value>,
     pub injected_count: usize,
     pub withheld_count: usize,
 }
+
+const LISTED: usize = 200;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum RecallState {
@@ -24,6 +26,9 @@ pub(super) enum RecallState {
     Ready {
         entries: Vec<RecallEntry>,
         stale: bool,
+        left_out: bool,
+        incomplete: bool,
+        loading: bool,
     },
 }
 
@@ -84,12 +89,20 @@ pub(super) fn collect_recall(state: &State) -> RecallState {
     let messages = view::displayable(&state.chat.transcript, &state.connection)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let mut left_out = crate::workspace::marked(notices, "olderLeftOut");
+    let incomplete = crate::workspace::has_gap(notices);
+    let loading = crate::workspace::marked(notices, "loading");
     let mut entries = Vec::new();
-    for notice in notices {
+    let receipts = notices.partition_point(|notice| matches!(notice, TranscriptNotice::Recall(_)));
+    for notice in notices[..receipts].iter().rev() {
         let TranscriptNotice::Recall(record) = notice else {
             continue;
         };
-        let Some(summary) = recall::summary(record) else {
+        if entries.len() == LISTED {
+            left_out = true;
+            break;
+        }
+        let Some(summary) = recall::listed(record) else {
             continue;
         };
         let Some(id) = record["id"].as_str().filter(|id| !id.is_empty()) else {
@@ -133,11 +146,33 @@ pub(super) fn collect_recall(state: &State) -> RecallState {
             .total_cmp(&b.created)
             .then_with(|| a.id.cmp(&b.id))
     });
-    if entries.is_empty() {
+    if entries.is_empty() && loading {
+        RecallState::Loading
+    } else if entries.is_empty() && !incomplete {
         RecallState::Empty
     } else {
-        RecallState::Ready { entries, stale }
+        RecallState::Ready {
+            entries,
+            stale,
+            left_out,
+            incomplete,
+            loading,
+        }
     }
+}
+
+fn gap_notes(
+    loading: bool,
+    incomplete: bool,
+    left_out: bool,
+) -> impl Iterator<Item = &'static str> {
+    [
+        (loading, "Older recalls are still loading."),
+        (incomplete, "Some recalls could not be read."),
+        (left_out, "Older recalls are not listed here."),
+    ]
+    .into_iter()
+    .filter_map(|(shown, note)| shown.then_some(note))
 }
 
 pub(super) fn format_copy_text(entry: &RecallEntry, withheld: bool) -> String {
@@ -152,6 +187,25 @@ pub(super) fn format_copy_text(entry: &RecallEntry, withheld: bool) -> String {
     lines.join("\n")
 }
 
+type Rows = Vec<(String, String)>;
+
+fn group_sources(rows: Rows) -> (Option<String>, Vec<(String, Rows)>) {
+    let mut withheld = None;
+    let mut sources: Vec<(String, Rows)> = Vec::new();
+    for (label, value) in rows {
+        if label == "withheld" {
+            withheld = Some(value);
+        } else if label.is_empty() {
+            sources.push((value, Vec::new()));
+        } else if let Some(source) = sources.last_mut() {
+            source.1.push((label, value));
+        } else {
+            sources.push((String::new(), vec![(label, value)]));
+        }
+    }
+    (withheld, sources)
+}
+
 pub(super) fn render(
     state: &State,
     expanded: &[String],
@@ -160,13 +214,6 @@ pub(super) fn render(
 ) -> AnyElement {
     let palette = buttons.palette;
     let mut body = column().gap_3();
-
-    body = body.child(
-        div()
-            .text_size(px(12.))
-            .text_color(rgb(palette.secondary_ink))
-            .child("Recall sources recorded per turn. Private reasoning is never exposed here."),
-    );
 
     match collect_recall(state) {
         RecallState::Loading => {
@@ -204,31 +251,50 @@ pub(super) fn render(
                 ),
             );
         }
-        RecallState::Ready { entries, stale } => {
+        RecallState::Ready {
+            entries,
+            stale,
+            left_out,
+            incomplete,
+            loading,
+        } => {
+            for note in gap_notes(loading, incomplete, left_out) {
+                body = body.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child(note),
+                );
+            }
             let total_injected: usize = entries.iter().map(|entry| entry.injected_count).sum();
             let total_withheld: usize = entries.iter().map(|entry| entry.withheld_count).sum();
+            let session = state
+                .chat
+                .session
+                .as_ref()
+                .map_or_else(|| "Session".to_owned(), |row| view::safe_text(&row.title));
             body = body.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
+                card(palette)
                     .child(
-                        shell::mono()
-                            .text_size(px(11.5))
-                            .text_color(rgb(palette.tertiary_ink))
-                            .child(format!(
-                                "{} receipt{} · {} source{} injected{}",
-                                entries.len(),
-                                if entries.len() == 1 { "" } else { "s" },
-                                total_injected,
-                                if total_injected == 1 { "" } else { "s" },
-                                if total_withheld > 0 {
-                                    format!(" · {total_withheld} withheld")
-                                } else {
-                                    String::new()
-                                },
-                            )),
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child(if total_injected == 1 {
+                                "1 source recalled".to_owned()
+                            } else {
+                                format!("{total_injected} sources recalled")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.secondary_ink))
+                            .child(if total_withheld > 0 {
+                                format!("{session} · This project · {total_withheld} withheld")
+                            } else {
+                                format!("{session} · This project")
+                            }),
                     )
                     .when(stale, |row| {
                         row.child(status_badge("Last confirmed", palette.warning_ink, palette))
@@ -236,7 +302,6 @@ pub(super) fn render(
             );
 
             for entry in entries {
-                let is_open = expanded.iter().any(|id| id == &entry.id);
                 let show_withheld = withheld_open.iter().any(|id| id == &entry.id);
                 let mut item_card = card(palette)
                     .id(format!("recall-card-{}", entry.id))
@@ -280,30 +345,15 @@ pub(super) fn render(
                     );
                 item_card = item_card.child(head);
 
-                let mut actions = div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(buttons.choice_id(
-                        format!("recall-toggle-{}", entry.id),
-                        if is_open {
-                            "Hide sources"
-                        } else {
-                            "Expand sources"
-                        },
-                        is_open,
-                        true,
-                        Event::ToggleRecall(entry.id.clone()),
-                    ))
-                    .child(buttons.action_id(
-                        format!("recall-copy-{}", entry.id),
-                        "Copy receipt",
-                        true,
-                        Event::CopyText(
-                            format_copy_text(&entry, show_withheld),
-                            "Recall receipt copied.",
-                        ),
-                    ));
+                let mut actions = div().flex().flex_wrap().gap_2().child(buttons.action_id(
+                    format!("recall-copy-{}", entry.id),
+                    "Copy receipt",
+                    true,
+                    Event::CopyText(
+                        format_copy_text(&entry, show_withheld),
+                        "Recall receipt copied.",
+                    ),
+                ));
                 if let Some(turn_id) = &entry.turn_message_id {
                     actions = actions.child(buttons.action_id(
                         format!("recall-jump-{}", entry.id),
@@ -317,42 +367,41 @@ pub(super) fn render(
                 }
                 item_card = item_card.child(actions);
 
-                if is_open {
-                    let mut details_col = div()
-                        .id(format!("recall-details-{}", entry.id))
-                        .debug_selector({
-                            let id = format!("recall-details-{}", entry.id);
-                            move || id
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(rgb(palette.divider));
-                    for detail in recall::details(&entry.record, show_withheld) {
-                        if detail.label == "withheld" {
-                            details_col = details_col.child(buttons.choice_id(
-                                format!("recall-withheld-{}", entry.id),
-                                &format!(
-                                    "{} ({})",
-                                    view::safe_text(&detail.value),
-                                    if show_withheld { "hide" } else { "show" }
-                                ),
-                                show_withheld,
-                                true,
-                                Event::ToggleRecallWithheld(entry.id.clone()),
-                            ));
-                        } else if detail.label.is_empty() {
-                            details_col = details_col.child(
-                                div()
-                                    .pt_1()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.ink))
-                                    .child(view::safe_text(&detail.value)),
-                            );
-                        } else {
+                let mut details_col = div()
+                    .id(format!("recall-details-{}", entry.id))
+                    .debug_selector({
+                        let id = format!("recall-details-{}", entry.id);
+                        move || id
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(palette.divider));
+                let rows = recall::details(&entry.record, show_withheld)
+                    .into_iter()
+                    .map(|detail| (detail.label.to_string(), detail.value.to_string()))
+                    .collect::<Vec<_>>();
+                let (withheld, sources) = group_sources(rows);
+                for (index, (title, rows)) in sources.into_iter().enumerate() {
+                    let key = format!("{}#{index}", entry.id);
+                    let open = expanded.iter().any(|id| id == &key || id == &entry.id);
+                    if !title.is_empty() {
+                        details_col = details_col.child(buttons.choice_id(
+                            format!("recall-source-{key}"),
+                            &format!(
+                                "{} {}",
+                                if open { "▾" } else { "▸" },
+                                view::safe_text(&title)
+                            ),
+                            open,
+                            true,
+                            Event::ToggleRecall(key),
+                        ));
+                    }
+                    if open || title.is_empty() {
+                        for (label, value) in rows {
                             details_col = details_col.child(
                                 div()
                                     .flex()
@@ -362,19 +411,32 @@ pub(super) fn render(
                                         shell::mono()
                                             .text_size(px(11.5))
                                             .text_color(rgb(palette.tertiary_ink))
-                                            .child(view::safe_text(&detail.label)),
+                                            .child(view::safe_text(&label)),
                                     )
                                     .child(
                                         shell::mono()
                                             .text_size(px(11.5))
                                             .text_color(rgb(palette.secondary_ink))
-                                            .child(view::safe_text(&detail.value)),
+                                            .child(view::safe_text(&value)),
                                     ),
                             );
                         }
                     }
-                    item_card = item_card.child(details_col);
                 }
+                if let Some(value) = withheld {
+                    details_col = details_col.child(buttons.choice_id(
+                        format!("recall-withheld-{}", entry.id),
+                        &format!(
+                            "{} ({})",
+                            view::safe_text(&value),
+                            if show_withheld { "hide" } else { "show" }
+                        ),
+                        show_withheld,
+                        true,
+                        Event::ToggleRecallWithheld(entry.id.clone()),
+                    ));
+                }
+                item_card = item_card.child(details_col);
 
                 body = body.child(item_card);
             }
@@ -387,6 +449,74 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sheet_says_what_is_still_loading_or_could_not_be_read() {
+        let receipt = || TranscriptNotice::Recall(std::sync::Arc::new(sample_recall()));
+        let marker = |name: &str| {
+            TranscriptNotice::Recall(std::sync::Arc::new(serde_json::json!({name: true})))
+        };
+        let notes = |rows: Vec<TranscriptNotice>| match collect_recall(&state_with_history(
+            Read::Ready(rows),
+        )) {
+            RecallState::Ready {
+                loading,
+                incomplete,
+                left_out,
+                ..
+            } => gap_notes(loading, incomplete, left_out).collect::<Vec<_>>(),
+            other => panic!("expected a list, got {other:?}"),
+        };
+        assert_eq!(
+            notes(vec![marker("loading"), receipt()]),
+            ["Older recalls are still loading."]
+        );
+        assert_eq!(
+            notes(vec![marker("incomplete"), receipt()]),
+            ["Some recalls could not be read."]
+        );
+        assert!(notes(vec![receipt()]).is_empty());
+        assert_eq!(
+            collect_recall(&state_with_history(Read::Ready(vec![marker("loading")]))),
+            RecallState::Loading
+        );
+    }
+
+    #[test]
+    fn the_recall_view_says_why_nothing_was_shown() {
+        let record = serde_json::json!({"type":"session.recall.recorded","id":"rec_none","created":150,"data":{"key":"none","trigger":"prompt","methods":[],"outcome":"abstained","abstention":"out_of_budget","items":[],"elapsedMs":2,"injectedTokens":0}});
+        let state = state_with_history(Read::Ready(vec![TranscriptNotice::Recall(
+            std::sync::Arc::new(record),
+        )]));
+        match collect_recall(&state) {
+            RecallState::Ready { entries, .. } => {
+                assert_eq!(entries[0].title, "Nothing shown: no space");
+            }
+            other => panic!("expected a list, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recall_rows_group_under_their_source_and_keep_the_withheld_toggle() {
+        let row = |label: &str, value: &str| (label.to_owned(), value.to_owned());
+        let (withheld, sources) = group_sources(vec![
+            row("cue", "fonts"),
+            row("", "Keep the composer anchored"),
+            row("method", "semantic"),
+            row("withheld", "1 withheld"),
+        ]);
+        assert_eq!(withheld, Some("1 withheld".into()));
+        assert_eq!(
+            sources,
+            vec![
+                (String::new(), vec![row("cue", "fonts")]),
+                (
+                    "Keep the composer anchored".into(),
+                    vec![row("method", "semantic")]
+                ),
+            ]
+        );
+    }
     use serde_json::json;
 
     fn sample_recall() -> serde_json::Value {
@@ -469,17 +599,20 @@ mod tests {
             session_id: "ses_1".into(),
             revision: 9,
             generation: 2,
+            list: 0,
             notices,
+            position: None,
         });
         state
     }
 
     #[test]
     fn collect_recall_binds_turns_counts_withheld_and_excludes_reasoning() {
-        let state =
-            state_with_history(Read::Ready(vec![TranscriptNotice::Recall(sample_recall())]));
+        let state = state_with_history(Read::Ready(vec![TranscriptNotice::Recall(
+            std::sync::Arc::new(sample_recall()),
+        )]));
         match collect_recall(&state) {
-            RecallState::Ready { entries, stale } => {
+            RecallState::Ready { entries, stale, .. } => {
                 assert!(!stale);
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].turn_index, Some(1));
@@ -505,8 +638,9 @@ mod tests {
 
     #[gpui::test]
     fn recall_panel_expands_sources_and_withheld_toggle(cx: &mut gpui::TestAppContext) {
-        let state =
-            state_with_history(Read::Ready(vec![TranscriptNotice::Recall(sample_recall())]));
+        let state = state_with_history(Read::Ready(vec![TranscriptNotice::Recall(
+            std::sync::Arc::new(sample_recall()),
+        )]));
         struct View {
             state: State,
         }

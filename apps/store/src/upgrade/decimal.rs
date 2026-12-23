@@ -1471,7 +1471,7 @@ mod tests {
             != 0
         {}
         assert!(matches!(
-            facts::retire_batch(&client, 0, |_| Ok(u64::MAX)).unwrap(),
+            facts::retire_batch(&client, 0, None, |_| Ok(u64::MAX)).unwrap(),
             facts::Retirement::Retired(_)
         ));
         client

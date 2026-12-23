@@ -305,7 +305,7 @@ fn a_request_without_a_session_title_is_grouped_under_the_open_sessions_title() 
     app.run(Command::Reviews);
     let shown = screen(&app);
 
-    let page = &shown[shown.find("Pending decisions").unwrap()..];
+    let page = &shown[shown.find("Notifications inbox").unwrap()..];
     assert!(page.contains("Blocked member"), "{shown}");
     assert!(!shown.contains("ses_root"), "{shown}");
 }

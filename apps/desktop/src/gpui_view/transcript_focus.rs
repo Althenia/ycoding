@@ -75,7 +75,7 @@ enum Entry<'a> {
         lead: bool,
     },
     Captured(&'a ui::Message),
-    Notice(&'a ui::TranscriptNotice),
+    Notices(super::transcript_notice::Slot),
     Gate {
         request: &'a ui::PendingRequest,
         first: bool,
@@ -158,7 +158,7 @@ fn tool(message: &ui::Message, item: ToolItem) -> Tool {
 
 fn entries<'a>(
     messages: &'a [ui::Message],
-    slots: &[Vec<&'a ui::TranscriptNotice>],
+    slots: &[super::transcript_notice::Slot],
     presentation: Presentation,
     gates: &[&'a ui::PendingRequest],
 ) -> Vec<Entry<'a>> {
@@ -171,7 +171,7 @@ fn entries<'a>(
     let mut out = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         if let Some(slot) = slots.get(index) {
-            out.extend(slot.iter().copied().map(Entry::Notice));
+            out.extend((!slot.is_empty()).then(|| Entry::Notices(slot.clone())));
         }
         if let Some(compaction) = message.compaction() {
             out.push(Entry::Compaction {
@@ -222,7 +222,7 @@ fn entries<'a>(
         out.push(Entry::Captured(message));
     }
     if let Some(slot) = slots.get(messages.len()) {
-        out.extend(slot.iter().copied().map(Entry::Notice));
+        out.extend((!slot.is_empty()).then(|| Entry::Notices(slot.clone())));
     }
     out.extend(
         gates
@@ -728,6 +728,21 @@ fn mono_caps(text: impl Into<String>, color: u32) -> Div {
 
 fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn entry_key(entry: &Entry<'_>) -> Option<String> {
+    Some(match entry {
+        Entry::Compaction { message, .. } | Entry::Prompt(message) => {
+            format!("message-{}", message.id)
+        }
+        Entry::Thought { message, index, .. } => format!("thought-{}-{index}", message.id),
+        Entry::Tool { message, tool, .. } => format!("tool-{}-{}", message.id, tool.item.id),
+        Entry::Reply { message, index, .. } => format!("reply-{}-{index}", message.id),
+        Entry::Failure { message, .. } => format!("failure-{}", message.id),
+        Entry::Captured(message) => format!("captured-{}", message.id),
+        Entry::Gate { request, .. } => format!("gate-{}", request.id),
+        Entry::Notices(_) => return None,
+    })
 }
 
 fn row(top_gap: f32) -> Div {
@@ -1315,7 +1330,8 @@ pub fn focus_sheet(
             && history.page.before.is_some()
     });
     let floor = transcript_notice::window_floor(values, has_older_history);
-    let slots = transcript_notice::placements_with_floor(values, records, floor);
+    let listed = history.map_or(0, |history| history.list);
+    let slots = transcript_notice::slots(scope.unwrap_or_default(), listed, values, records, floor);
     let mut list = entries(values, &slots, presentation, &gates);
     let outgoing = state
         .chat
@@ -1424,6 +1440,7 @@ pub fn focus_sheet(
         .into_values()
         .collect::<HashSet<_>>();
     for (position, entry) in list.iter().enumerate() {
+        let pushed = rows.len();
         match entry {
             Entry::Compaction {
                 message,
@@ -1854,11 +1871,16 @@ pub fn focus_sheet(
                     );
                 }
             }
-            Entry::Notice(notice) => {
-                if let Some(row_view) =
-                    scope.and_then(|scope| transcript_notice::Row::new(scope, notice))
-                {
-                    rows.push(row(0.).child(div().child(row_view)));
+            Entry::Notices(notices) => {
+                if let Some(stack) = scope.and_then(|scope| {
+                    transcript_notice::Stack::new(
+                        scope,
+                        notices.clone(),
+                        interaction.scroll(),
+                        listed,
+                    )
+                }) {
+                    rows.push(row(0.).child(stack));
                 }
             }
             Entry::Gate { request, first } => {
@@ -1885,6 +1907,16 @@ pub fn focus_sheet(
                 };
                 rows.push(row(4.).child(div().min_w_0().child(body)));
             }
+        }
+        if rows.len() > pushed
+            && let Some(key) = entry_key(entry)
+            && let Some(row) = rows.pop()
+        {
+            rows.push(row.child(transcript_notice::anchor_probe(
+                key,
+                listed,
+                interaction.scroll(),
+            )));
         }
         if jump_row == Some(position)
             && let Some(row) = rows.pop()
@@ -1970,9 +2002,10 @@ pub fn focus_sheet(
                         .child(tracker(interaction)),
                 ),
         )
-        .children(super::artifact_viewer::artifact_drawer_view(
-            state, submit, palette,
-        ))
+        .children(
+            super::artifact_viewer::artifact_drawer_view(state, submit, palette)
+                .filter(|_| interaction.drawer_floats()),
+        )
         .children(feedback_view(interaction, palette))
         .children(jump_to_live(interaction, palette))
         .into_any_element()

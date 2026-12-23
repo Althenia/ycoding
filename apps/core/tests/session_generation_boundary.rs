@@ -45,6 +45,7 @@ fn session_row(store: &Store, session: &str, selected: &model::Ref, revert: Opti
             message_id: message_id(boundary),
             snapshot: None,
             files: None,
+            skipped: None,
         })
         .unwrap()
     });

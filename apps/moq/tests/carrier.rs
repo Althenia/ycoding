@@ -252,6 +252,42 @@ async fn qmux_unread_streams_leave_control_and_late_stream_credit() {
 }
 
 #[compio::test]
+async fn qmux_dropping_the_control_stream_never_stops_the_peer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}{LOCAL_PATH}", listener.local_addr().unwrap());
+    let (client, server) = join(dial_qmux(&url, &[]), async {
+        let (socket, _) = listener.accept().await.unwrap();
+        accept_qmux(socket).await
+    })
+    .await;
+    let client = client.unwrap();
+    let server = server.unwrap();
+    let mut pairs = Vec::new();
+    for _ in 0..2 {
+        let (mut send, receive) = client.open_bi().await.unwrap();
+        send.write_all(b"open").await.unwrap();
+        let (peer_send, peer_receive) = timeout(WAIT, server.accept_bi()).await.unwrap().unwrap();
+        pairs.push((send, receive, peer_send, peer_receive));
+    }
+    let (_sibling_send, sibling_receive, mut sibling_peer, _sibling_peer_receive) =
+        pairs.pop().unwrap();
+    let (_control_send, control_receive, mut control_peer, _control_peer_receive) =
+        pairs.pop().unwrap();
+    drop(control_receive);
+    drop(sibling_receive);
+    assert!(
+        timeout(WAIT, sibling_peer.closed()).await.unwrap().is_err(),
+        "a dropped data stream stops its sender"
+    );
+    assert!(
+        timeout(Duration::from_millis(250), control_peer.closed())
+            .await
+            .is_err(),
+        "the peer received STOP_SENDING for control stream 0"
+    );
+}
+
+#[compio::test]
 async fn qmux_returns_credit_when_finished_streams_are_dropped_unread() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}{LOCAL_PATH}", listener.local_addr().unwrap());

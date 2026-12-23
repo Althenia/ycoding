@@ -133,6 +133,13 @@ struct Services {
     authorizations: Mutex<Vec<std::sync::Weak<TestAuthorization>>>,
     authorization_pause: Pause,
     fail: AtomicBool,
+    project_lookup: Mutex<
+        Option<(
+            futures_channel::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+    project_lookup_released: AtomicBool,
 }
 impl ScopeServices for Services {
     fn open_directory(
@@ -148,6 +155,12 @@ impl ScopeServices for Services {
         })
     }
     fn project_root(&self, _: &str) -> Option<String> {
+        if let Some((entered, release)) = self.project_lookup.lock().unwrap().take() {
+            let _ = entered.send(());
+            let released = release.recv_timeout(std::time::Duration::from_secs(5));
+            self.project_lookup_released
+                .store(released.is_ok(), Ordering::Release);
+        }
         None
     }
     fn projects(&self) -> BoxFuture<'_, Result<Vec<CatalogProject>, ExecutorError>> {
@@ -587,6 +600,7 @@ async fn direct_authority_is_connection_bound_without_creating_a_session() {
             &crate::session::store::Service::new(fixture.store.client()),
             Some(&fixture.root),
         )
+        .await
         .unwrap();
 
     first_authority.retire();
@@ -1130,4 +1144,33 @@ async fn executor_scope_created_session_emits_bound_scope() {
         "{created_json}"
     );
     handle.close().await.unwrap();
+}
+
+#[compio::test]
+async fn a_new_thread_waiting_on_its_project_lookup_leaves_the_core_free() {
+    let fixture = Fixture::new().await;
+    let (entered, entering) = futures_channel::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *fixture.services.project_lookup.lock().unwrap() = Some((entered, released));
+    let scopes = fixture.scopes.clone();
+    let cwd = fixture.directory.to_str().unwrap().to_owned();
+    let thread = compio::runtime::spawn(async move {
+        scopes
+            .scope("new-thread".into(), Kind::Thread, Some(cwd))
+            .await
+            .map(drop)
+    });
+    crate::exec::timeout(std::time::Duration::from_secs(30), entering)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = release.send(());
+    let _ = thread.await;
+    assert!(
+        fixture
+            .services
+            .project_lookup_released
+            .load(Ordering::Acquire),
+        "the core ran nothing else while the project lookup waited"
+    );
 }

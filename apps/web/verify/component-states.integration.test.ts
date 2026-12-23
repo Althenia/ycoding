@@ -148,13 +148,13 @@ test("131 switches real view tabs, 132 marks exactly one live recovery slot, 133
     await until(page, `document.querySelector('dialog[open]') === null && document.activeElement?.textContent?.trim() === 'Open dialog'`, "focus returned after Escape")
 
     await page.evaluate(`(() => {
-      const btn = [...document.querySelectorAll('.component-state button')].find(b => b.textContent.trim() === 'Open sheet')
+      const btn = [...document.querySelectorAll('.component-state button')].find(b => b.textContent.trim() === 'Bottom sheet')
       btn.focus()
       btn.click()
     })()`)
     await until(page, `document.querySelector('dialog.overlay--sheet[open]') !== null`, "sheet open")
     await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].find(b => b.textContent.trim() === 'Done').click()`)
-    await until(page, `document.querySelector('dialog[open]') === null && document.activeElement?.textContent?.trim() === 'Open sheet'`, "focus returned after Done")
+    await until(page, `document.querySelector('dialog[open]') === null && document.activeElement?.textContent?.trim() === 'Bottom sheet'`, "focus returned after Done")
 
     await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-navigate', { detail: 134 }))`)
     await until(page, `document.querySelector('.component-state')?.dataset.componentState === '134'`, "screen 134 mounted")

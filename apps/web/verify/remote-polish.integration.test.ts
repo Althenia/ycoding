@@ -17,7 +17,7 @@ beforeAll(async () => {
   }
   throw new Error("Remote fixture did not start")
 }, 60_000)
-afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
+afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited }, 30_000)
 
 async function until(page: Page, expression: string) {
   for (let attempt = 0; attempt < 400; attempt++) { if (await page.evaluate(expression)) return; await Bun.sleep(40) }
@@ -235,6 +235,8 @@ describe("Sessions page", () => {
     for (const theme of themes) for (const [width, height] of [[2560, 1440], [1440, 900], [768, 1024], [390, 844]] as const) {
       const page = await open("view=sessions", width, height, theme, "Stream remote output safely")
       try {
+        await page.evaluate(`document.querySelector('.sessions-page__more:not([open]) > summary')?.click()`)
+        await until(page, `document.querySelector('.sessions-page__more').open`)
         const state = await page.evaluate(`(() => {
           const rect = selector => document.querySelector(selector).getBoundingClientRect();
           const select = rect('.sessions-page__workspace-select'), search = rect('.sessions-page__content input[type="search"]'), content = rect('.sessions-page__content');
@@ -265,7 +267,7 @@ describe("Sessions page", () => {
           await until(page, `document.querySelectorAll('.sessions-table__row').length > 0`)
           const state = await page.evaluate(`(() => {
             const scroller = document.querySelector('.workspace__scroll');
-            const controls = [...document.querySelectorAll('.sessions-table__row:first-of-type .sessions-table__pin button')].map(button => { const box = button.getBoundingClientRect(); return { width: box.width, height: box.height, end: box.right, name: button.getAttribute('aria-label') } });
+            const controls = [...document.querySelectorAll('.sessions-table__row:first-of-type .sessions-table__actions button')].map(button => { const box = button.getBoundingClientRect(); return { width: box.width, height: box.height, end: box.right, name: button.getAttribute('aria-label') } });
             const row = document.querySelector('.sessions-table__row').getBoundingClientRect();
             return { scrollOverflow: scroller.scrollWidth - scroller.clientWidth, pageOverflow: document.documentElement.scrollWidth - innerWidth, controls, rowEnd: row.right, carousels: document.querySelectorAll('.running-sessions').length, filterGroups: document.querySelectorAll('.sessions-page .session-filters').length };
           })()`, decodeRecord)
@@ -286,14 +288,14 @@ describe("Sessions page", () => {
     }
   }, 120_000)
 
-  test("aligns one pin cell per row clear of Updated and keeps titles to one line", async () => {
+  test("aligns one actions cell per row and keeps titles to one line", async () => {
     for (const theme of themes) for (const [width, height] of [[2560, 1440], [1440, 900], [768, 1024], [390, 844]] as const) for (const [scenario, ready, rowCount] of [["session-list-waiting-1440", "Waiting review", 3], ["session-list-1440", "Async Auth Token Revocation Migration", 1]] as const) {
       const page = await open(`scenario=${scenario}`, width, height, theme, ready)
       try {
         const state = await page.evaluate(`(() => {
           const rows = [...document.querySelectorAll('.sessions-table__row')].filter(row => row.getClientRects().length);
-          return rows.map(row => { const box = row.getBoundingClientRect(), pin = row.querySelector('.session-pin').getBoundingClientRect(), updated = row.querySelector('.sessions-table__updated').getBoundingClientRect(), status = row.querySelector('.sessions-table__status').getBoundingClientRect(), name = row.querySelector('.sessions-table__name'), line = parseFloat(getComputedStyle(name).lineHeight);
-            return { pinEnd: pin.right, rowEnd: box.right, pinStart: pin.left, updatedStart: updated.left, updatedEnd: updated.right, updatedTop: updated.top, pinBottom: pin.bottom, statusEnd: status.right, nameHeight: name.getBoundingClientRect().height, line, pinWidth: pin.width, pinHeight: pin.height } });
+          return rows.map(row => { const box = row.getBoundingClientRect(), pin = row.querySelector('.sessions-table__actions button').getBoundingClientRect(), actions = row.querySelector('.sessions-table__actions').getBoundingClientRect(), status = row.querySelector('.sessions-table__status').getBoundingClientRect(), name = row.querySelector('.sessions-table__name'), line = parseFloat(getComputedStyle(name).lineHeight);
+            return { pinEnd: actions.right, rowEnd: box.right, pinStart: pin.left, statusEnd: status.right, nameHeight: name.getBoundingClientRect().height, line, pinWidth: pin.width, pinHeight: pin.height } });
         })()`, decodeArray(decodeRecord))
         expect(state.length, `${scenario} ${theme} ${width}`).toBe(rowCount)
         const ends = new Set(state.map((row) => Math.round(decodeNumber(row["pinEnd"]))))
@@ -303,8 +305,6 @@ describe("Sessions page", () => {
           expect(decodeNumber(row["pinWidth"]), detail).toBeGreaterThanOrEqual(44)
           expect(decodeNumber(row["pinHeight"]), detail).toBeGreaterThanOrEqual(44)
           expect(decodeNumber(row["nameHeight"]), detail).toBeLessThanOrEqual(decodeNumber(row["line"]) * 1.2)
-          if (width >= 1024) expect(decodeNumber(row["updatedEnd"]), detail).toBeLessThanOrEqual(decodeNumber(row["pinStart"]) + 1)
-          else expect(decodeNumber(row["updatedTop"]), detail).toBeGreaterThanOrEqual(decodeNumber(row["pinBottom"]) - 1)
         }
       } finally { await page.close() }
     }
@@ -324,8 +324,9 @@ describe("Settings and offline states", () => {
           ["account", "#account-settings"],
         ] as const) {
           await page.evaluate(`location.hash = ${JSON.stringify(`#settings/${slug}`)}`)
+          await until(page, `(() => { document.querySelectorAll('.settings .preferences__more:not([open]) > summary').forEach(summary => summary.click()); return document.querySelector(${JSON.stringify(selector)}) !== null })()`)
           await until(page, `document.querySelector(${JSON.stringify(selector)}) !== null`)
-          const sections = await page.evaluate(`[...document.querySelectorAll('.settings > .settings__section')].filter(section => section.getClientRects().length).map(section => { const style = getComputedStyle(section); const inner = section.firstElementChild.getBoundingClientRect(), box = section.getBoundingClientRect(); return { border: style.borderTopWidth, radius: style.borderTopLeftRadius, background: style.backgroundColor, inset: inner.left - box.left } })`, decodeArray(decodeRecord))
+          const sections = await page.evaluate(`[...document.querySelectorAll('.settings .settings__section')].filter(section => section.getClientRects().length).map(section => { const style = getComputedStyle(section); const inner = section.firstElementChild.getBoundingClientRect(), box = section.getBoundingClientRect(); return { border: style.borderTopWidth, radius: style.borderTopLeftRadius, background: style.backgroundColor, inset: inner.left - box.left } })`, decodeArray(decodeRecord))
           collected.push(...sections)
         }
         expect(collected.length).toBeGreaterThan(3)

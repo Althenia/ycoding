@@ -28,7 +28,7 @@ pub struct DecisionServices {
     pub is_current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 pub struct Decisions {
-    services: DecisionServices,
+    services: Arc<DecisionServices>,
 }
 #[derive(Clone)]
 pub(crate) enum Kind {
@@ -58,7 +58,9 @@ pub(crate) struct Pending {
 }
 impl Decisions {
     pub fn new(services: DecisionServices) -> Self {
-        Self { services }
+        Self {
+            services: Arc::new(services),
+        }
     }
     pub(crate) fn identity(&self) -> [usize; 4] {
         [
@@ -276,6 +278,15 @@ impl Decisions {
             .iter()
             .any(|current| current.id == pending.id && current.fingerprint == pending.fingerprint))
     }
+    async fn off_core(
+        &self,
+        work: impl FnOnce(&DecisionServices) -> Result<(), Error> + Send + 'static,
+    ) -> Result<(), Error> {
+        let services = self.services.clone();
+        crate::exec::spawn_blocking(move || work(&services))
+            .await
+            .map_err(|_| Error::Unavailable)?
+    }
     pub(crate) fn settle(
         &self,
         pending: Pending,
@@ -288,51 +299,61 @@ impl Decisions {
             }
             gate.current = Some(self.services.is_current.clone());
             match pending.kind {
-                Kind::Form(id) => self
-                    .services
-                    .forms
-                    .reply_native(
-                        &id,
-                        &pending.fingerprint,
-                        answer
-                            .map(|answer| {
-                                form::Answer::decode(&answer).map_err(|_| Error::InvalidInput)
-                            })
-                            .transpose()?,
-                        &gate,
-                    )
-                    .map_err(|_| Error::InvalidInput),
-                Kind::Question(id) => self
-                    .services
-                    .questions
-                    .reply_native(
-                        &id,
-                        &pending.fingerprint,
-                        answer
-                            .map(|answer| {
-                                Vec::<question::Answer>::decode(&answer)
-                                    .map_err(|_| Error::InvalidInput)
-                            })
-                            .transpose()?,
-                        &gate,
-                    )
-                    .map_err(|_| Error::InvalidInput),
-                Kind::Permission(id) => self
-                    .services
-                    .permissions
-                    .reply_native(&id, &pending.fingerprint, reply(answer)?, &gate)
-                    .map_err(|_| Error::InvalidInput),
-                Kind::Guardrail(id) => self
-                    .services
-                    .guardrails
-                    .reply_native(
-                        &pending.session_id,
-                        &id,
-                        &pending.fingerprint,
-                        reply(answer)?,
-                        &gate,
-                    )
-                    .map_err(|_| Error::InvalidInput),
+                Kind::Form(id) => {
+                    let answer = answer
+                        .map(|answer| {
+                            form::Answer::decode(&answer).map_err(|_| Error::InvalidInput)
+                        })
+                        .transpose()?;
+                    self.off_core(move |services| {
+                        services
+                            .forms
+                            .reply_native(&id, &pending.fingerprint, answer, &gate)
+                            .map_err(|_| Error::InvalidInput)
+                    })
+                    .await
+                }
+                Kind::Question(id) => {
+                    let answer = answer
+                        .map(|answer| {
+                            Vec::<question::Answer>::decode(&answer)
+                                .map_err(|_| Error::InvalidInput)
+                        })
+                        .transpose()?;
+                    self.off_core(move |services| {
+                        services
+                            .questions
+                            .reply_native(&id, &pending.fingerprint, answer, &gate)
+                            .map_err(|_| Error::InvalidInput)
+                    })
+                    .await
+                }
+                Kind::Permission(id) => {
+                    let allow = reply(answer)?;
+                    self.off_core(move |services| {
+                        services
+                            .permissions
+                            .reply_native(&id, &pending.fingerprint, allow, &gate)
+                            .map_err(|_| Error::InvalidInput)
+                    })
+                    .await
+                }
+                Kind::Guardrail(id) => {
+                    let allow = reply(answer)?;
+                    self.off_core(move |services| {
+                        services
+                            .guardrails
+                            .reply_native(
+                                &pending.session_id,
+                                &id,
+                                &pending.fingerprint,
+                                allow,
+                                &gate,
+                            )
+                            .map_err(|_| Error::InvalidInput)
+                    })
+                    .await
+                }
                 Kind::Review { item_id, payload } => {
                     let Some(decision) = review_decision(&payload, answer)? else {
                         return Ok(());

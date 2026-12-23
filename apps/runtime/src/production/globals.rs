@@ -35,6 +35,8 @@ pub(super) struct Globals {
     pub preparation: auth::Preparation,
     pub accounts: maitake_sync::Mutex<catalog::AccountCatalog>,
     pub account_discovery: maitake_sync::Mutex<()>,
+    #[cfg(test)]
+    pub after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub claude: model::ClaudeHost,
     pub antigravity: ycoding_core::tools::builtin::antigravity::CatalogSource,
     pub wellknown: Arc<auth::integration::WellKnown>,
@@ -283,6 +285,8 @@ impl Globals {
             preparation,
             accounts: maitake_sync::Mutex::new(account_catalog),
             account_discovery: maitake_sync::Mutex::new(()),
+            #[cfg(test)]
+            after_read: Mutex::new(None),
             claude,
             antigravity,
             wellknown,

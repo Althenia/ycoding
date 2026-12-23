@@ -116,7 +116,8 @@ impl Policy for CallPolicy {
         Box::pin(async move {
             let target = self
                 .paths
-                .resolve(path, directory)
+                .resolve_off_core(path, directory)
+                .await
                 .map_err(|error| error.to_string())?;
             Ok(Resolved {
                 canonical: path_text(&target.mutation.canonical),

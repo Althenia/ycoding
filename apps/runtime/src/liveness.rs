@@ -12,6 +12,7 @@ use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
 
 pub(crate) const STALL_BOUND: Duration = Duration::from_secs(15);
 pub(crate) const CRITICAL_STALL: Duration = Duration::from_secs(60);
+pub(crate) const CRITICAL_STALL_CEILING: Duration = Duration::from_secs(300);
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(60);
 const EXIT_SOFTWARE: i32 = 70;
 const SAMPLE: Duration = Duration::from_secs(1);
@@ -55,10 +56,13 @@ pub(crate) fn exclusive() -> Exclusive {
 /// or `None` while it is live.
 pub(crate) type Check = Arc<dyn Fn(Duration) -> Option<&'static str> + Send + Sync>;
 
+type Detail = Arc<dyn Fn() -> String + Send + Sync>;
+
 struct Probe {
     id: u64,
     name: &'static str,
     check: Check,
+    detail: Option<Detail>,
 }
 
 static PROBES: Mutex<Vec<Probe>> = Mutex::new(Vec::new());
@@ -77,11 +81,52 @@ impl Drop for ProbeGuard {
 }
 
 pub(crate) fn register_probe(name: &'static str, check: Check) -> ProbeGuard {
+    register(name, check, None)
+}
+
+pub(crate) fn register_store_probe(client: ycoding_core::ycoding_store::Client) -> ProbeGuard {
+    let writer = client.clone();
+    register(
+        "store",
+        Arc::new(move |bound| {
+            if client.is_fenced() {
+                Some("store_fenced")
+            } else {
+                client.writer_stalled(bound).then_some("writer_stalled")
+            }
+        }),
+        Some(Arc::new(move || match writer.write_in_progress() {
+            Some(write) => format!(
+                "{} age_ms={} waiting={}",
+                write.operation,
+                write.age.as_millis(),
+                write.waiting
+            ),
+            None => "idle".to_owned(),
+        })),
+    )
+}
+
+fn store_write() -> String {
+    let detail = PROBES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find_map(|probe| probe.detail.clone());
+    detail.map_or_else(|| "unknown".to_owned(), |detail| detail())
+}
+
+fn register(name: &'static str, check: Check, detail: Option<Detail>) -> ProbeGuard {
     let id = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
     PROBES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push(Probe { id, name, check });
+        .push(Probe {
+            id,
+            name,
+            check,
+            detail,
+        });
     ProbeGuard(id)
 }
 
@@ -217,6 +262,38 @@ fn stalls(pool: Option<&CorePool>, bound: Duration) -> Vec<Stall> {
         .collect()
 }
 
+fn core_stalls(pool: Option<&CorePool>, bound: Duration) -> Vec<exec::CoreStall> {
+    pool.map(|pool| pool.stall_details(bound))
+        .unwrap_or_default()
+        .into_iter()
+        .chain(
+            ReadPool::global()
+                .map(|pool| pool.stall_details(bound))
+                .unwrap_or_default(),
+        )
+        .collect()
+}
+
+fn report_core(stall: &exec::CoreStall, moment: &'static str, tick_late: Duration, load: f64) {
+    let cpu = stall
+        .cpu
+        .map_or_else(|| "unknown".to_owned(), |cpu| cpu.as_millis().to_string());
+    tracing::warn!(
+        moment,
+        role = stall.role,
+        core = stall.core,
+        running = stall.running.unwrap_or("unlabelled task"),
+        running_ms = stall.running_for.as_millis() as u64,
+        last = stall.last.unwrap_or("none"),
+        thread_state = stall.thread_state,
+        cpu_ms = %cpu,
+        tick_late_ms = tick_late.as_millis() as u64,
+        load_per_core = load,
+        lifecycle = crate::locations::lifecycle_uses().as_str(),
+        "core stopped beating"
+    );
+}
+
 pub(crate) fn stalled() -> bool {
     #[cfg(test)]
     if TEST_STALLED.load(Ordering::Acquire) {
@@ -306,10 +383,27 @@ pub(crate) struct Supervisor {
     thread: Option<exec::WorkerThread<()>>,
 }
 
+pub(crate) type Load = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+fn host_load() -> f64 {
+    #[cfg(unix)]
+    {
+        let mut average = [0.0_f64; 1];
+        if unsafe { libc::getloadavg(average.as_mut_ptr(), 1) } == 1 {
+            let processors =
+                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+            return average[0] / processors as f64;
+        }
+    }
+    0.0
+}
+
 pub(crate) struct Bounds {
     pub stall: Duration,
     pub critical: Duration,
+    pub ceiling: Duration,
     pub sample: Duration,
+    pub load: Load,
 }
 
 impl Bounds {
@@ -317,8 +411,17 @@ impl Bounds {
         Self {
             stall: STALL_BOUND,
             critical: CRITICAL_STALL,
+            ceiling: CRITICAL_STALL_CEILING,
             sample: SAMPLE,
+            load: Arc::new(host_load),
         }
+    }
+
+    fn stop_bound(&self, load: f64) -> Duration {
+        let stretch = if load > 1.0 { load.min(1_000.0) } else { 1.0 };
+        self.critical
+            .mul_f64(stretch)
+            .min(self.ceiling.max(self.critical))
     }
 }
 
@@ -330,11 +433,14 @@ impl Supervisor {
         request_stop: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         let (stop, stopped) = mpsc::channel::<()>();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let thread = exec::WorkerThread::spawn(
             std::thread::Builder::new().name("ycoding-liveness".into()),
             move || {
+                let _dispatch = tracing::dispatcher::set_default(&dispatch);
                 let mut request_stop = Some(request_stop);
                 let mut reported = Vec::new();
+                let mut reported_cores = Vec::new();
                 let mut sampled = Instant::now();
                 let mut suspected = false;
                 loop {
@@ -362,12 +468,15 @@ impl Supervisor {
                     }
                     // Measured before the probes run: a slow probe is not a paused process.
                     let wake_elapsed = sampled.elapsed();
+                    let tick_late = wake_elapsed.saturating_sub(wait);
                     let probing = Instant::now();
                     let stalled = stalls(pool.as_deref(), bounds.stall);
                     if !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                         break;
                     }
-                    let wedged = stalls(pool.as_deref(), bounds.critical);
+                    let load = (bounds.load)();
+                    let stop_bound = bounds.stop_bound(load);
+                    let wedged = stalls(pool.as_deref(), stop_bound);
                     if !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                         break;
                     }
@@ -410,6 +519,14 @@ impl Supervisor {
                         );
                     }
                     let confirmed = std::mem::replace(&mut suspected, !wedged.is_empty());
+                    let cores = core_stalls(pool.as_deref(), bounds.stall);
+                    for stall in cores
+                        .iter()
+                        .filter(|stall| !reported_cores.contains(&(stall.role, stall.core)))
+                    {
+                        report_core(stall, "late", tick_late, load);
+                    }
+                    reported_cores = cores.iter().map(|stall| (stall.role, stall.core)).collect();
                     if stalled != reported {
                         if stalled.is_empty() {
                             operations::record(Metric::RuntimeStall, 1, Outcome::Ok);
@@ -422,6 +539,9 @@ impl Supervisor {
                                 reason = stall.reason(),
                                 detail = ?stall,
                                 bound_ms = bounds.stall.as_millis() as u64,
+                                stop_bound_ms = stop_bound.as_millis() as u64,
+                                load_per_core = load,
+                                store_write = store_write().as_str(),
                                 "runtime component stalled"
                             );
                         }
@@ -431,12 +551,16 @@ impl Supervisor {
                         && !wedged.is_empty()
                         && let Some(request_stop) = request_stop.take()
                     {
+                        for stall in &core_stalls(pool.as_deref(), stop_bound) {
+                            report_core(stall, "stop", tick_late, load);
+                        }
                         for stall in &wedged {
                             tracing::error!(
                                 component = stall.component(),
                                 reason = stall.reason(),
                                 detail = ?stall,
-                                bound_ms = bounds.critical.as_millis() as u64,
+                                bound_ms = stop_bound.as_millis() as u64,
+                                load_per_core = load,
                                 "runtime component wedged; stopping the runtime"
                             );
                         }
@@ -467,7 +591,7 @@ impl Drop for Supervisor {
 #[cfg(test)]
 mod tests {
     use super::{
-        Bounds, Deadline, Heartbeat, Supervisor, Tripwire, exclusive, register_probe, stalled,
+        Bounds, Deadline, Heartbeat, Load, Supervisor, Tripwire, exclusive, register_probe, stalled,
     };
     use std::{
         sync::{
@@ -478,6 +602,389 @@ mod tests {
         time::{Duration, Instant},
     };
     use ycoding_core::exec::CorePool;
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logs {
+        fn lines(&self, message: &str) -> Vec<String> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(message))
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn reports(&self) -> Vec<String> {
+            self.lines("core stopped beating")
+        }
+    }
+
+    async fn holds_the_lifecycle_and_blocks(
+        lifecycle: Arc<crate::locations::Lifecycle>,
+        started: mpsc::Sender<()>,
+        released: mpsc::Receiver<()>,
+    ) {
+        let _held = lifecycle.write();
+        started.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(20)).unwrap();
+    }
+
+    #[test]
+    fn a_blocked_core_is_reported_once_with_its_work_and_the_lifecycle_holder() {
+        let _exclusive = exclusive();
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let pool = CorePool::new(2).unwrap();
+        let (started, running) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let blocked = pool.spawn_on_core(
+            1,
+            holds_the_lifecycle_and_blocks(Arc::default(), started, released),
+        );
+        running.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (deadline, _exits) = counting_deadline(Duration::from_secs(60));
+        let supervisor = Supervisor::start(
+            Some(pool.clone()),
+            Bounds {
+                stall: Duration::from_millis(500),
+                critical: Duration::from_secs(60),
+                ceiling: Duration::from_secs(60),
+                load: load_of(0.0),
+                sample: Duration::from_millis(20),
+            },
+            deadline,
+            || {},
+        )
+        .unwrap();
+        let waited = Instant::now();
+        while logs.reports().is_empty() && waited.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let reports = logs.reports();
+        release.send(()).unwrap();
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(blocked)
+            .unwrap();
+        drop(supervisor);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let age = reports[0]
+            .split("running_ms=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok());
+        assert!(age.is_some_and(|age| age >= 500), "{}", reports[0]);
+        for expected in [
+            "role=\"write\"",
+            "core=1",
+            "running=\"ycoding_runtime::liveness::tests::holds_the_lifecycle_and_blocks\"",
+            "running_ms=",
+            "ycoding-core-1 holds write",
+            "moment=\"late\"",
+            "tick_late_ms=",
+            "load_per_core=",
+            if cfg!(target_os = "macos") {
+                "thread_state=\"waiting\""
+            } else {
+                "thread_state=\"unknown\""
+            },
+        ] {
+            assert!(reports[0].contains(expected), "{expected}: {}", reports[0]);
+        }
+        let cpu = reports[0]
+            .split("cpu_ms=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next());
+        assert_eq!(
+            cpu.is_some_and(|value| value.parse::<u64>().is_ok()),
+            cfg!(target_os = "macos"),
+            "{}",
+            reports[0]
+        );
+    }
+
+    #[test]
+    fn a_held_store_write_is_named_with_its_age_and_the_writes_waiting_behind_it() {
+        use ycoding_core::ycoding_store::{Catalog, Options, Store};
+
+        let _exclusive = exclusive();
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let path = std::env::temp_dir().join(format!(
+            "ycoding-liveness-write-{}.redb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path, Options::core(), Catalog::EMPTY).unwrap();
+        let (started, running) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let held = store
+            .client()
+            .submit(move |_| {
+                started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(20)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        running.recv_timeout(Duration::from_secs(10)).unwrap();
+        let queued = store.client().submit(|_| Ok(())).unwrap();
+        let _probe = super::register_store_probe(store.client());
+        let (deadline, _exits) = counting_deadline(Duration::from_secs(60));
+        let supervisor = Supervisor::start(
+            None,
+            Bounds {
+                stall: Duration::from_millis(100),
+                critical: Duration::from_secs(60),
+                ceiling: Duration::from_secs(60),
+                load: load_of(0.0),
+                sample: Duration::from_millis(20),
+            },
+            deadline,
+            || {},
+        )
+        .unwrap();
+        let named = || {
+            logs.lines("runtime component stalled")
+                .into_iter()
+                .find(|line| line.contains("component=\"store\""))
+        };
+        let waited = Instant::now();
+        while named().is_none() && waited.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let report = named();
+        release.send(()).unwrap();
+        held.wait().unwrap();
+        queued.wait().unwrap();
+        drop(supervisor);
+        store.shutdown().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let report = report.expect("the held write was never reported");
+        for expected in [
+            "store_write=\"ycoding_runtime::liveness::tests::a_held_store_write_is_named",
+            "age_ms=",
+            "waiting=1",
+        ] {
+            assert!(report.contains(expected), "{expected}: {report}");
+        }
+    }
+
+    fn load_of(load_per_core: f64) -> Load {
+        Arc::new(move || load_per_core)
+    }
+
+    struct Watched {
+        logs: Logs,
+        stopped: mpsc::Receiver<()>,
+        started: Instant,
+        _subscriber: tracing::subscriber::DefaultGuard,
+        _supervisor: Supervisor,
+    }
+
+    fn watch(critical: u64, ceiling: u64, load_per_core: f64) -> Watched {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let (deadline, _exits) = counting_deadline(Duration::from_secs(60));
+        let (stop, stopped) = mpsc::channel();
+        let started = Instant::now();
+        let _supervisor = Supervisor::start(
+            None,
+            Bounds {
+                stall: Duration::from_millis(500),
+                critical: Duration::from_millis(critical),
+                ceiling: Duration::from_millis(ceiling),
+                sample: Duration::from_millis(20),
+                load: load_of(load_per_core),
+            },
+            deadline,
+            move || {
+                let _ = stop.send(());
+            },
+        )
+        .unwrap();
+        Watched {
+            logs,
+            stopped,
+            started,
+            _subscriber,
+            _supervisor,
+        }
+    }
+
+    fn silent_component(name: &'static str) -> (Arc<Heartbeat>, super::ProbeGuard) {
+        let heartbeat = Heartbeat::new();
+        heartbeat.beat();
+        let probe = register_probe(name, {
+            let heartbeat = heartbeat.clone();
+            Arc::new(move |bound| heartbeat.stalled(bound).then_some("consumer_stalled"))
+        });
+        (heartbeat, probe)
+    }
+
+    fn assert_names(lines: &[String], expected: &[&str]) {
+        for expected in expected {
+            assert!(
+                lines.first().is_some_and(|line| line.contains(expected)),
+                "{expected}: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn production_stops_after_one_minute_without_load_and_never_later_than_five() {
+        let bounds = Bounds::production();
+        for (load_per_core, seconds) in [
+            (0.0, 60),
+            (1.0, 60),
+            (2.0, 120),
+            (5.0, 300),
+            (80.0, 300),
+            (f64::NAN, 60),
+        ] {
+            assert_eq!(
+                bounds.stop_bound(load_per_core),
+                Duration::from_secs(seconds),
+                "{load_per_core}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_slow_component_that_keeps_moving_under_load_is_not_stopped() {
+        let _liveness = exclusive();
+        let (heartbeat, _probe) = silent_component("slow_lane");
+        let watched = watch(1_000, 5_000, 3.0);
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(1_500));
+            heartbeat.beat();
+        }
+        assert!(watched.stopped.try_recv().is_err());
+        assert_names(
+            &watched.logs.lines("runtime component stalled"),
+            &["slow_lane", "stop_bound_ms=3000", "load_per_core=3"],
+        );
+    }
+
+    #[test]
+    fn a_rebuild_that_keeps_reading_outlives_the_stop_bound() {
+        let _liveness = exclusive();
+        let (heartbeat, _probe) = silent_component("session_index_recovery");
+        let watched = watch(1_000, 5_000, 1.0);
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(400));
+            heartbeat.beat();
+        }
+        assert!(watched.started.elapsed() > Duration::from_millis(3_000));
+        assert!(watched.stopped.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_rebuild_that_stops_reading_is_stopped_at_the_bound() {
+        let _liveness = exclusive();
+        let (heartbeat, _probe) = silent_component("session_index_recovery");
+        let watched = watch(1_000, 5_000, 1.0);
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(400));
+            heartbeat.beat();
+        }
+        watched
+            .stopped
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a rebuild that stops reading must stop the runtime");
+        assert_names(
+            &watched.logs.lines("runtime component wedged"),
+            &["session_index_recovery", "bound_ms=1000"],
+        );
+    }
+
+    #[test]
+    fn a_stuck_component_without_load_stops_at_the_bound() {
+        let _liveness = exclusive();
+        let (_heartbeat, _probe) = silent_component("stuck_lane");
+        let watched = watch(1_000, 5_000, 0.5);
+        watched
+            .stopped
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a stuck component must stop the runtime");
+        let waited = watched.started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(900) && waited < Duration::from_millis(2_500),
+            "{waited:?}"
+        );
+        assert_names(
+            &watched.logs.lines("runtime component wedged"),
+            &["stuck_lane", "bound_ms=1000", "load_per_core=0.5"],
+        );
+    }
+
+    #[test]
+    fn a_stuck_component_under_heavy_load_stops_by_the_ceiling() {
+        let _liveness = exclusive();
+        let (_heartbeat, _probe) = silent_component("stuck_lane");
+        let watched = watch(1_000, 2_000, 40.0);
+        watched
+            .stopped
+            .recv_timeout(Duration::from_secs(10))
+            .expect("load must not keep a stuck component alive");
+        let waited = watched.started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(1_900) && waited < Duration::from_millis(3_500),
+            "{waited:?}"
+        );
+        assert_names(
+            &watched.logs.lines("runtime component wedged"),
+            &["stuck_lane", "bound_ms=2000", "load_per_core=40"],
+        );
+    }
+
+    #[test]
+    fn a_stuck_component_is_stopped_while_another_one_keeps_writing() {
+        let _liveness = exclusive();
+        let (_stuck, _stuck_probe) = silent_component("stuck_lane");
+        let (moving, _moving_probe) = silent_component("moving_lane");
+        let watched = watch(1_000, 5_000, 0.0);
+        let waited = Instant::now();
+        while watched.stopped.try_recv().is_err() {
+            assert!(waited.elapsed() < Duration::from_secs(10), "never stopped");
+            moving.beat();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let wedged = watched.logs.lines("runtime component wedged");
+        assert_names(&wedged, &["stuck_lane"]);
+        assert!(
+            !wedged.iter().any(|line| line.contains("moving_lane")),
+            "{wedged:?}"
+        );
+    }
 
     fn counting_deadline(limit: Duration) -> (Arc<Deadline>, Arc<AtomicUsize>) {
         let exits = Arc::new(AtomicUsize::new(0));
@@ -530,6 +1037,14 @@ mod tests {
     #[test]
     fn a_wedged_core_requests_one_stop_and_arms_the_deadline() {
         let _liveness = exclusive();
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
         let pool = CorePool::new(2).unwrap();
         let (deadline, exits) = counting_deadline(Duration::from_millis(200));
         let (stopped_tx, stopped_rx) = mpsc::channel();
@@ -538,6 +1053,8 @@ mod tests {
             Bounds {
                 stall: Duration::from_secs(1),
                 critical: Duration::from_secs(2),
+                ceiling: Duration::from_secs(2),
+                load: load_of(0.0),
                 sample: Duration::from_millis(50),
             },
             deadline.clone(),
@@ -560,6 +1077,9 @@ mod tests {
             .expect("a wedged core must request the managed stop");
         assert!(stopped_at.duration_since(wedged_at) >= Duration::from_millis(1500));
         assert_eq!(pool.stalled_cores(Duration::from_secs(1)), vec![1]);
+        let at_stop = logs.lines("moment=\"stop\"");
+        assert_eq!(at_stop.len(), 1, "{at_stop:?}");
+        assert!(at_stop[0].contains("core=1"), "{}", at_stop[0]);
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(exits.load(Ordering::SeqCst), 1);
         assert!(stopped_rx.recv_timeout(Duration::from_millis(300)).is_err());
@@ -594,6 +1114,8 @@ mod tests {
             Bounds {
                 stall: Duration::from_secs(2),
                 critical: Duration::from_secs(3),
+                ceiling: Duration::from_secs(3),
+                load: load_of(0.0),
                 sample: Duration::from_millis(50),
             },
             deadline,
@@ -666,6 +1188,8 @@ mod tests {
             Bounds {
                 stall: Duration::from_secs(1),
                 critical: Duration::from_secs(2),
+                ceiling: Duration::from_secs(2),
+                load: load_of(0.0),
                 sample: Duration::from_millis(50),
             },
             deadline,
@@ -739,6 +1263,7 @@ mod tests {
             None,
             Bounds {
                 sample: Duration::from_millis(10),
+                load: load_of(0.0),
                 ..Bounds::production()
             },
             deadline,
@@ -782,6 +1307,8 @@ mod tests {
             Bounds {
                 stall: Duration::from_millis(500),
                 critical: Duration::from_secs(1),
+                ceiling: Duration::from_secs(1),
+                load: load_of(0.0),
                 sample: Duration::from_millis(50),
             },
             deadline,

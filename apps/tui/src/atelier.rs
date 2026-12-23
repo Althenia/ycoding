@@ -27,6 +27,9 @@ pub(crate) enum Intent {
     Unit(String),
     Gate(crate::decision::Identity, String),
     Run(Command),
+    Tasks(usize),
+    Classic,
+    Column(usize),
     Keys(Vec<Key>),
     KeysPane,
     ToggleGraphics,
@@ -229,12 +232,12 @@ pub(crate) fn top_bar(
     let strip = page.is_none() && session_header_rows(app, height) > bar_rows(height);
     let mut tabs: Vec<Seg> = Vec::new();
     let mut active: Option<Range<usize>> = None;
-    if tabbed {
+    if session {
         for (index, (_, label, view)) in VIEWS.into_iter().enumerate() {
             if index > 0 {
                 tabs.push(seg(GAP, bar(TEXT, false), None));
             }
-            let on = app.sheets.view == view;
+            let on = tabbed && app.sheets.view == view;
             if on {
                 let at = measure(&tabs);
                 active = Some(at..at + label.len());
@@ -282,7 +285,10 @@ pub(crate) fn top_bar(
         let mut left = vec![seg(" ", bar(TEXT, false), None)];
         left.extend(brand(app, show_word));
         if show_title && let Some(title) = &title {
-            left.push(seg(GAP, bar(TEXT, false), None));
+            left.push(match page {
+                Some(_) => seg(" / ", bar(LABEL, false), None),
+                None => seg(GAP, bar(TEXT, false), None),
+            });
             left.push(seg(
                 terminal::trim_cells(title, title_room.max(1)),
                 bar(TEXT, true),
@@ -540,10 +546,95 @@ pub(crate) fn top_bar(
     (lines, spots)
 }
 
-/// The page behind a management sheet: the top bar naming the page without view tabs, the
-/// desk, and the status footer.
+/// The second header row of a management page: the pages beside the conversation on the left
+/// with their running counts, context, usage and the command list on the right.
+fn nav(app: &App, width: usize, row: usize, name: &str, background: Color) -> (Line, Vec<Hotspot>) {
+    let link = |label: String, current: bool, intent: Intent| {
+        seg(
+            label,
+            style(if current { SUCCESS } else { SUBDUED }, background, current),
+            Some(intent),
+        )
+    };
+    let gap = || seg(GAP, style(TEXT, background, false), None);
+    let counted = |word: &str, count: usize| match count {
+        0 => word.to_owned(),
+        count => format!("{word} {count}"),
+    };
+    let shells = app
+        .shells
+        .iter()
+        .filter(|shell| shell.status() == "running")
+        .count();
+    let mut left = vec![
+        seg(" ", style(TEXT, background, false), None),
+        link(
+            "Projects".into(),
+            name == "Projects",
+            Intent::Run(Command::Projects),
+        ),
+        gap(),
+        link("Team".into(), name == "Team", Intent::Run(Command::Swarm)),
+        gap(),
+        link(
+            counted("Subagents", app.subagents),
+            name == "Subagents",
+            Intent::Tasks(1),
+        ),
+        gap(),
+        link(
+            counted("Shells", shells),
+            name == "Shells",
+            Intent::Tasks(2),
+        ),
+    ];
+    let mut right = Vec::new();
+    if app.id.is_some()
+        && let Some((percent, prefix)) = crate::rail::context_percent(app)
+    {
+        right.push(link(
+            format!("Context {prefix}{}%", percent.round()),
+            name == "Context",
+            Intent::Run(Command::Context),
+        ));
+        right.push(gap());
+    }
+    if let Some(intent) = usage_intent(app) {
+        right.push(link("Usage".into(), name == "Usage", intent));
+        right.push(gap());
+    }
+    right.push(link(
+        "Commands".into(),
+        false,
+        Intent::Run(Command::Commands),
+    ));
+    right.push(seg(" ", style(TEXT, background, false), None));
+    if measure(&left) + measure(&right) > width {
+        right.clear();
+    }
+    let filler = width.saturating_sub(measure(&left) + measure(&right));
+    left.push(seg(
+        " ".repeat(filler),
+        style(TEXT, background, false),
+        None,
+    ));
+    left.extend(right);
+    let mut spots = Vec::new();
+    let cells = lay(left, 0, row, &mut spots);
+    (chrome::line(cells, width, background), spots)
+}
+
+/// The page behind a management sheet: the top bar naming the page with the view tabs, the
+/// page links, and the status footer.
 pub(crate) fn page(app: &App, (width, height): (usize, usize), name: &str, tick: usize) -> Frame {
-    let (mut lines, _) = top_bar(app, (width, height), tick, Some(name));
+    let (mut lines, mut spots) = top_bar(app, (width, height), tick, Some(name));
+    if width >= 60 && height >= 20 {
+        let row = bar_rows(height) - 1;
+        let (line, links) = nav(app, width, row, name, inner_padding(height));
+        lines[row] = line;
+        spots.extend(links);
+    }
+    *app.page_spots.borrow_mut() = spots;
     let (footer, _) = footer(app, (width, height), None);
     lines.truncate(height.saturating_sub(footer.len()));
     lines.resize_with(height.saturating_sub(footer.len()), || chrome::empty(width));
@@ -587,6 +678,23 @@ pub(crate) fn page_frame(
     let rows = size.1.saturating_sub(top + bottom);
     for (at, line) in body.lines.into_iter().skip(skip).take(rows).enumerate() {
         frame.lines[top + at] = line;
+    }
+    if app.id.is_some() && rows > 0 && size.0 >= 60 && size.1 >= 20 {
+        const BACK: &str = "← Focus";
+        let col = size.0.saturating_sub(terminal::cell_width(BACK) + 3);
+        let clear = terminal::cells(&frame.lines[top], size.0)
+            .iter()
+            .skip(col.saturating_sub(1))
+            .all(|(_, text)| text.trim().is_empty());
+        if clear {
+            let ink = style(SUBDUED, BACKGROUND, false);
+            frame.lines[top] = overlay(&frame.lines[top], size.0, col, BACK, ink);
+            app.page_spots.borrow_mut().push(Hotspot {
+                row: top,
+                cols: col..col + terminal::cell_width(BACK),
+                intent: Intent::View(View::Focus),
+            });
+        }
     }
     frame.cursor = body.cursor.and_then(|(col, row)| {
         let row = usize::from(row);
@@ -1248,7 +1356,13 @@ pub(crate) fn composer(
     let controls = [
         ("model", Command::Models),
         ("sessions", Command::Sessions),
-        ("voice", Command::Voice),
+        (
+            "meeting",
+            Command::Tool(crate::tool_page::Kind::MeetingMenu),
+        ),
+        ("voice", Command::Tool(crate::tool_page::Kind::VoiceMenu)),
+        ("attach", Command::Tool(crate::tool_page::Kind::Attach)),
+        ("more", Command::Tool(crate::tool_page::Kind::More)),
     ]
     .into_iter()
     .flat_map(|(label, command)| {

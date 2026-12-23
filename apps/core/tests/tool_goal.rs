@@ -712,19 +712,30 @@ fn verification_summary_tracks_completed_changes_opened_rework_and_later_shell_c
     f.cleanup();
 }
 
-#[compio::test]
-async fn set_respects_a_stop_during_authorization_pending_generation_and_child_ownership() {
-    let f = ToolFixture::new();
-    let tool = tool(&f);
-    let root = id("ses_tool");
-    let child = f
-        .authority
-        .session("ses_child", Some("ses_tool"), 0, false, None);
+fn notices(f: &ToolFixture, session: &str) -> Vec<String> {
     f.authority
         .store
-        .submit(|tx| {
-            for name in ["ses_tool", "ses_child"] {
-                let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&name.into())]);
+        .client()
+        .snapshot()
+        .unwrap()
+        .scan::<ycoding_store::session::PendingTable>(
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            100,
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.session_id == session.into())
+        .map(|row| ycoding_schema::stringify_json(&row.data))
+        .collect()
+}
+async fn blank(f: &ToolFixture, sessions: &'static [&'static str]) {
+    f.authority
+        .store
+        .submit(move |tx| {
+            for name in sessions {
+                let key =
+                    ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&(*name).into())]);
                 let mut row = tx
                     .get::<ycoding_store::session::SessionTable>(&key)?
                     .unwrap();
@@ -736,9 +747,211 @@ async fn set_respects_a_stop_during_authorization_pending_generation_and_child_o
         .unwrap()
         .await
         .unwrap();
-    let set = serde_json::json!({"action":"set","text":"Verify parser"});
-    assert!(call(&tool, "ses_child", set.clone()).await.is_err());
-    assert!(tool.autonomy.get(&child).unwrap().goal.is_none());
+}
+async fn said(tool: &Goal, session: &str, input: serde_json::Value) -> serde_json::Value {
+    let output = call(tool, session, input).await.unwrap();
+    serde_json::from_str(&ycoding_schema::stringify_json(&output.structured)).unwrap()
+}
+fn set(text: &str) -> serde_json::Value {
+    serde_json::json!({"action":"set","text":text})
+}
+fn act(action: &str) -> serde_json::Value {
+    serde_json::json!({"action":action})
+}
+
+#[compio::test]
+async fn set_replaces_an_active_goal_once_and_shows_the_old_objective() {
+    let f = ToolFixture::new();
+    let tool = tool(&f);
+    let root = id("ses_tool");
+    blank(&f, &["ses_tool"]).await;
+
+    call(&tool, "ses_tool", set("Release 0.3.3")).await.unwrap();
+    assert!(notices(&f, "ses_tool").is_empty());
+    tool.autonomy.advance(&root).await.unwrap();
+    let revision = tool.autonomy.snapshot(&root).unwrap().sequence;
+    call(&tool, "ses_tool", set("  Release 0.3.3 "))
+        .await
+        .unwrap();
+    assert_eq!(tool.autonomy.snapshot(&root).unwrap().sequence, revision);
+
+    call(&tool, "ses_tool", set("Second objective"))
+        .await
+        .unwrap();
+    let goal = tool.autonomy.get(&root).unwrap().goal.unwrap();
+    assert_eq!(goal.text.as_str(), Some("Second objective"));
+    assert_eq!((goal.status, goal.iteration), (GoalStatus::Active, 0));
+    let shown = notices(&f, "ses_tool");
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].contains("Goal · replaced") && shown[0].contains("Release 0.3.3"));
+    f.cleanup();
+}
+
+#[compio::test]
+async fn update_changes_the_goal_and_keeps_counters_open_rework_and_named_checks() {
+    let f = ToolFixture::new();
+    let tool = tool(&f);
+    let root = id("ses_tool");
+    blank(&f, &["ses_tool"]).await;
+    call(&tool, "ses_tool", set("Fix parser and pass ./verify.sh"))
+        .await
+        .unwrap();
+    tool.autonomy.advance(&root).await.unwrap();
+    call(&tool, "ses_tool", act("report")).await.unwrap();
+    call(&tool, "ses_tool", serde_json::json!({"action":"rework","unit":"parser","state":"opened","reason":"check failed"})).await.unwrap();
+
+    let update =
+        serde_json::json!({"action":"update","text":"Fix the parser and lexer","maxNoProgress":5});
+    call(&tool, "ses_tool", update.clone()).await.unwrap();
+    let goal = tool.autonomy.get(&root).unwrap().goal.unwrap();
+    assert_eq!(goal.text.as_str(), Some("Fix the parser and lexer"));
+    assert_eq!(
+        (
+            goal.status,
+            goal.iteration,
+            goal.no_progress,
+            goal.max_no_progress,
+            goal.rework
+        ),
+        (GoalStatus::Active, 1, 1, 5, Some(1))
+    );
+    assert_eq!(goal.rework_open.as_ref().unwrap().len(), 1);
+    assert_eq!(
+        autonomy::verification::required_checks(goal.raw_text.as_ref().unwrap().as_str().unwrap()),
+        ["./verify.sh"]
+    );
+    let revision = tool.autonomy.snapshot(&root).unwrap().sequence;
+    call(&tool, "ses_tool", update).await.unwrap();
+    assert_eq!(tool.autonomy.snapshot(&root).unwrap().sequence, revision);
+    let shown = notices(&f, "ses_tool");
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(
+        shown[0].contains("Goal · updated") && shown[0].contains("Fix parser and pass ./verify.sh")
+    );
+
+    call(
+        &tool,
+        "ses_tool",
+        serde_json::json!({"action":"update","maxNoProgress":7}),
+    )
+    .await
+    .unwrap();
+    let goal = tool.autonomy.get(&root).unwrap().goal.unwrap();
+    assert_eq!(
+        (
+            goal.max_no_progress,
+            goal.no_progress,
+            notices(&f, "ses_tool").len()
+        ),
+        (7, 1, 1)
+    );
+    assert!(
+        call(
+            &tool,
+            "ses_tool",
+            serde_json::json!({"action":"update","text":"x","status":"completed"})
+        )
+        .await
+        .is_err()
+    );
+    f.cleanup();
+}
+
+#[compio::test]
+async fn stop_keeps_and_clear_removes_the_goal_and_repeats_change_nothing() {
+    let f = ToolFixture::new();
+    let tool = tool(&f);
+    let root = id("ses_tool");
+    blank(&f, &["ses_tool"]).await;
+    let revision = tool.autonomy.snapshot(&root).unwrap().sequence;
+    call(&tool, "ses_tool", act("clear")).await.unwrap();
+    call(&tool, "ses_tool", act("stop")).await.unwrap();
+    assert_eq!(tool.autonomy.snapshot(&root).unwrap().sequence, revision);
+
+    call(&tool, "ses_tool", set("Verify parser")).await.unwrap();
+    for request in [
+        act("stop"),
+        act("stop"),
+        serde_json::json!({"action":"update","status":"stopped"}),
+    ] {
+        call(&tool, "ses_tool", request).await.unwrap();
+        assert_eq!(
+            tool.autonomy.get(&root).unwrap().goal.unwrap().status,
+            GoalStatus::Stopped
+        );
+    }
+    let stopped = tool.autonomy.snapshot(&root).unwrap().sequence;
+    assert_eq!(stopped, revision + 2);
+    call(
+        &tool,
+        "ses_tool",
+        serde_json::json!({"action":"update","status":"active"}),
+    )
+    .await
+    .unwrap();
+    assert!(tool.autonomy.get(&root).unwrap().goal.unwrap().is_active());
+
+    call(&tool, "ses_tool", act("clear")).await.unwrap();
+    assert!(tool.autonomy.get(&root).unwrap().goal.is_none());
+    let shown = said(&tool, "ses_tool", act("get")).await;
+    assert!(shown.get("goal").is_none(), "{shown}");
+    let cleared = tool.autonomy.snapshot(&root).unwrap().sequence;
+    call(&tool, "ses_tool", act("clear")).await.unwrap();
+    assert_eq!(tool.autonomy.snapshot(&root).unwrap().sequence, cleared);
+    let history = notices(&f, "ses_tool");
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert!(history[0].contains("Goal · cleared") && history[0].contains("Verify parser"));
+
+    call(
+        &tool,
+        "ses_tool",
+        serde_json::json!({"action":"update","text":"Made by update"}),
+    )
+    .await
+    .unwrap();
+    assert!(tool.autonomy.get(&root).unwrap().goal.unwrap().is_active());
+    f.cleanup();
+}
+
+#[compio::test]
+async fn a_pending_user_goal_request_refuses_set_update_stop_and_clear() {
+    let f = ToolFixture::new();
+    let tool = tool(&f);
+    let root = id("ses_tool");
+    blank(&f, &["ses_tool"]).await;
+    call(&tool, "ses_tool", set("Mine")).await.unwrap();
+    let revision = tool.autonomy.snapshot(&root).unwrap().sequence;
+    let pending = tool
+        .autonomy
+        .accept_goal(&root, revision, None, "User request".into(), 3)
+        .await
+        .unwrap();
+    assert!(pending.applied);
+    for request in [
+        set("Racing objective"),
+        set("Mine"),
+        serde_json::json!({"action":"update","text":"Racing"}),
+        serde_json::json!({"action":"update","status":"stopped"}),
+        act("stop"),
+        act("clear"),
+    ] {
+        let refusal = error(call(&tool, "ses_tool", request.clone()).await);
+        assert!(
+            refusal.contains("/goal request from the user is still pending"),
+            "{request}: {refusal}"
+        );
+        assert!(refusal.contains("settled"), "{refusal}");
+        assert_eq!(tool.autonomy.get(&root).unwrap(), pending.state);
+    }
+    f.cleanup();
+}
+
+#[compio::test]
+async fn a_stop_during_authorization_is_not_overwritten_by_set() {
+    let f = ToolFixture::new();
+    let tool = tool(&f);
+    let root = id("ses_tool");
+    blank(&f, &["ses_tool"]).await;
     let mut context = f.context();
     let stop = tool.autonomy.clone();
     let once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -753,91 +966,166 @@ async fn set_respects_a_stop_during_authorization_pending_generation_and_child_o
         })
     }));
     assert!(
-        tool.settle(parse_json(&set.to_string()).unwrap(), context)
-            .await
-            .is_err()
+        tool.settle(
+            parse_json(&set("Verify parser").to_string()).unwrap(),
+            context
+        )
+        .await
+        .is_err()
     );
     let after = tool.autonomy.snapshot(&root).unwrap();
     assert!(after.state.goal.is_none());
     assert_eq!(after.sequence, 1);
-    let accepted = tool
-        .autonomy
-        .accept_goal(
-            &root,
-            after.sequence,
-            Some(1),
-            "New client request".into(),
-            3,
-        )
-        .await
-        .unwrap();
-    assert!(accepted.applied);
-    assert!(call(&tool, "ses_tool", set).await.is_err());
-    assert_eq!(tool.autonomy.get(&root).unwrap(), accepted.state);
     f.cleanup();
 }
 
 #[compio::test]
-async fn set_replaces_a_finished_goal_but_never_an_active_goal_or_pending_request() {
+async fn every_session_manages_its_own_goal_and_leaves_its_parent_goal_alone() {
+    use ycoding_core::session::lifecycle::Change;
+    let f = ToolFixture::new();
+    let tool = tool(&f);
+    f.authority
+        .session("ses_child", Some("ses_tool"), 0, false, None);
+    f.authority
+        .session("ses_grandchild", Some("ses_child"), 0, false, None);
+    f.authority.session("ses_archived", None, 2, false, None);
+    blank(
+        &f,
+        &["ses_tool", "ses_child", "ses_grandchild", "ses_archived"],
+    )
+    .await;
+    tool.sessions
+        .change(&id("ses_archived"), Change::Archive)
+        .await
+        .unwrap();
+    call(&tool, "ses_tool", set("Parent objective"))
+        .await
+        .unwrap();
+    let parent = tool.autonomy.snapshot(&id("ses_tool")).unwrap();
+
+    let shown = said(&tool, "ses_child", act("get")).await;
+    assert_eq!(shown["owner"], "ses_tool");
+    assert_eq!(shown["goal"]["text"], "Parent objective");
+    assert!(
+        shown["message"].as_str().unwrap().contains("ses_tool"),
+        "{shown}"
+    );
+    assert!(error(call(&tool, "ses_child", act("complete")).await).contains("No active goal"));
+    assert!(error(call(&tool, "ses_child", act("report")).await).contains("No active goal"));
+
+    for session in ["ses_child", "ses_grandchild", "ses_archived"] {
+        call(&tool, session, set("Own objective")).await.unwrap();
+        call(
+            &tool,
+            session,
+            serde_json::json!({"action":"update","text":"Narrower objective"}),
+        )
+        .await
+        .unwrap();
+        let shown = said(&tool, session, act("get")).await;
+        assert_eq!(shown["goal"]["text"], "Narrower objective", "{session}");
+        assert!(shown.get("owner").is_none(), "{shown}");
+        call(&tool, session, act("stop")).await.unwrap();
+        call(&tool, session, set("Another objective"))
+            .await
+            .unwrap();
+        call(&tool, session, act("complete")).await.unwrap();
+        call(&tool, session, set("After completion")).await.unwrap();
+        call(&tool, session, act("clear")).await.unwrap();
+        assert!(
+            tool.autonomy.get(&id(session)).unwrap().goal.is_none(),
+            "{session}"
+        );
+        assert_eq!(
+            tool.autonomy.snapshot(&id("ses_tool")).unwrap(),
+            parent,
+            "{session}"
+        );
+    }
+    f.cleanup();
+}
+
+#[compio::test]
+async fn rework_from_a_child_with_its_own_goal_still_gates_the_parent() {
+    let f = ToolFixture::new();
+    let tool = tool(&f);
+    f.authority
+        .session("ses_child", Some("ses_tool"), 0, false, None);
+    blank(&f, &["ses_tool", "ses_child"]).await;
+    call(&tool, "ses_tool", set("Parent objective"))
+        .await
+        .unwrap();
+    call(&tool, "ses_child", set("Child objective"))
+        .await
+        .unwrap();
+    call(&tool, "ses_child", serde_json::json!({"action":"rework","unit":"parser","state":"opened","reason":"check failed"})).await.unwrap();
+    for session in ["ses_child", "ses_tool"] {
+        assert!(
+            error(call(&tool, session, act("complete")).await).contains("open rework parser"),
+            "{session}"
+        );
+    }
+    call(&tool, "ses_child", act("clear")).await.unwrap();
+    assert!(error(call(&tool, "ses_tool", act("complete")).await).contains("open rework parser"));
+    call(&tool, "ses_child", serde_json::json!({"action":"rework","unit":"parser","state":"resolved","evidence":"check passed"})).await.unwrap();
+    call(&tool, "ses_tool", act("complete")).await.unwrap();
+    f.cleanup();
+}
+
+#[compio::test]
+async fn the_goal_records_who_set_it_and_older_records_count_as_the_users() {
     let f = ToolFixture::new();
     let tool = tool(&f);
     let root = id("ses_tool");
-    f.authority
-        .store
-        .submit(|tx| {
-            let key =
-                ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"ses_tool".into())]);
-            let mut row = tx
-                .get::<ycoding_store::session::SessionTable>(&key)?
-                .unwrap();
-            row.autonomy = None;
-            ycoding_store::session::SessionTable::put(tx, &row)
-        })
-        .unwrap()
+    blank(&f, &["ses_tool"]).await;
+    let stored = || {
+        let state = tool.autonomy.get(&root).unwrap().encode();
+        let value: serde_json::Value =
+            serde_json::from_str(&ycoding_schema::stringify_json(&state)).unwrap();
+        value["goal"].clone()
+    };
+    let origin = || (stored()["setBy"].clone(), stored()["userText"].clone());
+    let none = serde_json::Value::Null;
+
+    call(&tool, "ses_tool", set("Own objective")).await.unwrap();
+    assert_eq!(origin(), ("session".into(), none.clone()));
+    tool.autonomy
+        .change(
+            &root,
+            autonomy::GoalChange::Replace {
+                text: "Own objective".into(),
+                raw_text: None,
+                max_no_progress: None,
+            },
+        )
         .await
         .unwrap();
-    let set = |text: &str| serde_json::json!({"action":"set","text":text});
+    assert_eq!(origin(), (none.clone(), none.clone()));
 
-    call(&tool, "ses_tool", set("Release 0.3.3")).await.unwrap();
-    assert!(error(call(&tool, "ses_tool", set("Second objective")).await).contains("active goal"));
-
-    let mut finished = tool.autonomy.get(&root).unwrap().goal.unwrap();
-    finished.status = GoalStatus::Completed;
-    tool.autonomy.set_goal(&root, finished).await.unwrap();
-    call(&tool, "ses_tool", set("Implement live control"))
+    for text in ["Rewritten once", "Rewritten twice"] {
+        call(
+            &tool,
+            "ses_tool",
+            serde_json::json!({"action":"update","text":text}),
+        )
         .await
         .unwrap();
-    let goal = tool.autonomy.get(&root).unwrap().goal.unwrap();
-    assert!(goal.is_active());
-    assert_eq!(goal.text.as_str(), Some("Implement live control"));
-    assert_eq!(goal.iteration, 0);
+        assert_eq!(origin(), (none.clone(), "Own objective".into()));
+    }
+    call(&tool, "ses_tool", act("stop")).await.unwrap();
+    call(
+        &tool,
+        "ses_tool",
+        serde_json::json!({"action":"update","status":"active"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(origin().0, "session");
 
-    tool.autonomy.stop(&root).await.unwrap();
-    call(&tool, "ses_tool", set("After a stop")).await.unwrap();
-    assert_eq!(
-        tool.autonomy
-            .get(&root)
-            .unwrap()
-            .goal
-            .unwrap()
-            .text
-            .as_str(),
-        Some("After a stop")
-    );
-
-    tool.autonomy.stop(&root).await.unwrap();
-    let revision = tool.autonomy.snapshot(&root).unwrap().sequence;
-    let pending = tool
-        .autonomy
-        .accept_goal(&root, revision, None, "User request".into(), 3)
-        .await
-        .unwrap();
-    assert!(pending.applied);
-    assert!(
-        error(call(&tool, "ses_tool", set("Racing objective")).await)
-            .contains("goal request is pending")
-    );
-    assert_eq!(tool.autonomy.get(&root).unwrap(), pending.state);
+    let old = parse_json(r#"{"mode":"normal","permissions":"manual","guardrails":"manual","answers":"manual","goal":{"text":"Old","status":"active","iteration":2,"noProgress":0,"maxNoProgress":3}}"#).unwrap();
+    let loaded = autonomy::State::read(Some(&old));
+    assert_eq!(loaded.goal.as_ref().unwrap().iteration, 2);
+    assert_eq!(loaded.encode(), old);
     f.cleanup();
 }
 
@@ -925,6 +1213,8 @@ async fn goal_mutations_do_not_skip_guardrail_denials() {
         .unwrap();
     let before = goal.autonomy.snapshot(&root).unwrap();
     for request in [
+        serde_json::json!({"action":"set","text":"Other"}),
+        serde_json::json!({"action":"update","text":"Other"}),
         serde_json::json!({"action":"report"}),
         serde_json::json!({"action":"rework","unit":"parser","state":"opened","reason":"check failed"}),
         serde_json::json!({"action":"complete"}),

@@ -39,6 +39,7 @@ export type RecallEntry = {
   readonly key: string
   readonly created: number
   readonly trigger: string
+  readonly cueID?: string
   readonly cue?: RecallCue
   readonly methods: readonly RecallMethod[]
   readonly outcome: RecallOutcome
@@ -50,7 +51,10 @@ export type RecallEntry = {
 }
 
 export type RecallState = {
-  readonly cues: Readonly<Record<string, RecallCue>>
+  readonly leftOut?: boolean
+  readonly olderMissing?: boolean
+  readonly whole?: boolean
+  readonly cues: Readonly<Record<string, RecallCue & { readonly created?: number }>>
   readonly entries: readonly RecallEntry[]
 }
 
@@ -93,6 +97,7 @@ const stages: readonly string[] = ["candidate", "rejected", "selected", "injecte
 const delivered = new Set<RecallStage>(["injected", "restored"])
 const chosen = new Set<RecallStage>(["selected", "injected", "restored"])
 const cueLimit = 256
+export const recallEntryLimit = 20_000
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
@@ -148,7 +153,7 @@ function readCue(data: Record<string, unknown>): RecallCue | undefined {
   return { id, kind, ...(text(data.subject) ? { subject: text(data.subject)! } : {}) }
 }
 
-function readRecall(event: Record<string, unknown>, data: Record<string, unknown>, cues: RecallState["cues"]): RecallEntry | undefined {
+function readRecall(event: Record<string, unknown>, data: Record<string, unknown>): RecallEntry | undefined {
   const id = text(event.id)
   const key = text(data.key)
   const trigger = text(data.trigger)
@@ -159,13 +164,12 @@ function readRecall(event: Record<string, unknown>, data: Record<string, unknown
   if (outcome !== "injected" && outcome !== "abstained" && outcome !== "restored") return undefined
   if (typeof event.created !== "number" || !Array.isArray(data.items) || !Array.isArray(data.methods)) return undefined
   const cueID = text(data.cueID)
-  const cue = cueID === undefined ? undefined : cues[cueID]
   return {
     id,
     key,
     created: event.created,
     trigger,
-    ...(cue ? { cue } : {}),
+    ...(cueID === undefined ? {} : { cueID }),
     methods: data.methods.filter((method): method is RecallMethod => typeof method === "string" && methods.includes(method)),
     outcome,
     ...(text(data.abstention) ? { abstention: text(data.abstention)! } : {}),
@@ -176,27 +180,90 @@ function readRecall(event: Record<string, unknown>, data: Record<string, unknown
   }
 }
 
-export function foldRecallEvent(state: RecallState, value: unknown): RecallState {
-  const event = record(value)
-  const data = record(event?.data)
-  if (!event || !data) return state
-  if (event.type === "session.cue.detected") {
-    const cue = readCue(data)
-    if (!cue) return state
-    const kept = Object.entries(state.cues).filter(([id]) => id !== cue.id).slice(-(cueLimit - 1))
-    return { ...state, cues: Object.fromEntries([...kept, [cue.id, cue]]) }
+export function foldRecallEvents(events: readonly unknown[], state: RecallState = emptyRecall): RecallState {
+  const cues = new Map(Object.entries(state.cues))
+  const added: RecallEntry[] = []
+  let cued = false
+  let leftOut = state.leftOut === true
+  let olderMissing = state.olderMissing === true
+  let whole = state.whole === true
+  for (const value of events) {
+    const event = record(value)
+    if (event?.type === "session.recall.older_left_out") leftOut = true
+    if (event?.type === "session.recall.older_missing") olderMissing = true
+    if (event?.type === "session.recall.older_read") {
+      olderMissing = false
+      whole = true
+    }
+    const data = record(event?.data)
+    if (!event || !data) continue
+    if (event.type === "session.cue.detected") {
+      const cue = readCue(data)
+      if (!cue) continue
+      cues.set(cue.id, { ...cue, ...(typeof event.created === "number" ? { created: event.created } : {}) })
+      cued = true
+      continue
+    }
+    if (event.type !== "session.recall.recorded") continue
+    const entry = readRecall(event, data)
+    if (entry) added.push(entry)
   }
-  if (event.type !== "session.recall.recorded") return state
-  const entry = readRecall(event, data, state.cues)
-  if (!entry) return state
-  const entries = [...state.entries.filter((item) => item.id !== entry.id && item.key !== entry.key), entry].toSorted(
-    (a, b) => a.created - b.created || a.id.localeCompare(b.id),
-  )
-  return { ...state, entries }
+  const missingChanged = olderMissing !== (state.olderMissing === true)
+  if (added.length === 0 && !cued && !missingChanged && whole === (state.whole === true) && leftOut === (state.leftOut === true)) return state
+  const known = new Map(state.entries.flatMap((entry) => (entry.cue ? [[entry.cue.id, entry.cue] as const] : [])))
+  const withCue = (entry: RecallEntry) => {
+    if (entry.cue || entry.cueID === undefined) return entry
+    const found = cues.get(entry.cueID)
+    const cue = found ? { id: found.id, kind: found.kind, ...(found.subject ? { subject: found.subject } : {}) } : known.get(entry.cueID)
+    return cue ? { ...entry, cue } : entry
+  }
+  const next = cued ? Object.fromEntries(newestCues([...cues.values()]).map((cue) => [cue.id, cue])) : state.cues
+  const flags = { ...(leftOut ? { leftOut } : {}), ...(olderMissing ? { olderMissing } : {}), ...(whole ? { whole } : {}) }
+  if (added.length === 0) {
+    const attached = state.entries.map(withCue)
+    const same = attached.every((entry, index) => entry === state.entries[index])
+    return { ...flags, cues: next, entries: same ? state.entries : attached }
+  }
+  const ids = new Set<string>()
+  const keys = new Set<string>()
+  const entries = [...state.entries, ...added]
+    .reverse()
+    .filter((entry) => {
+      const fresh = !ids.has(entry.id) && !keys.has(entry.key)
+      ids.add(entry.id)
+      keys.add(entry.key)
+      return fresh
+    })
+    .map(withCue)
+    .sort((a, b) => a.created - b.created || a.id.localeCompare(b.id))
+  if (entries.length > recallEntryLimit) return { ...flags, leftOut: true, cues: next, entries: entries.slice(-recallEntryLimit) }
+  return { ...flags, cues: next, entries }
 }
 
-export const foldRecallEvents = (events: readonly unknown[], state: RecallState = emptyRecall) =>
-  events.reduce<RecallState>(foldRecallEvent, state)
+const newestCues = (cues: (RecallCue & { readonly created?: number })[]) =>
+  cues.length <= cueLimit ? cues : cues.sort((a, b) => (a.created ?? 0) - (b.created ?? 0)).slice(-cueLimit)
+
+export function recallNotice(state: RecallState, capped: boolean) {
+  return recallReading(state) ?? (capped || state.leftOut ? "Older recalls are not listed here." : undefined)
+}
+
+export function recallReading(state: RecallState) {
+  const held = state.entries.length
+  if (state.olderMissing) return held ? "Some recalls could not be read." : "Recalls could not be read"
+  if (state.whole) return undefined
+  return held ? `Still loading recalls · ${held} so far` : "Recalls are still loading"
+}
+
+export function recallHint(state: RecallState) {
+  const entries = state.entries.length
+  const cues = Object.keys(state.cues).length
+  const counts = entries ? `${plural(entries, "recall event", "recall events")} · ${plural(cues, "cue", "cues")}` : undefined
+  const reading = recallReading(state)
+  if (!reading) return counts ?? "No recall events recorded in this session yet."
+  return state.olderMissing && counts ? `${counts} · ${reading}` : reading
+}
+
+export const foldRecallEvent = (state: RecallState, value: unknown) => foldRecallEvents([value], state)
 
 export const recallVisible = (entry: RecallEntry) =>
   entry.outcome === "abstained" ? entry.cue !== undefined : entry.items.some((item) => delivered.has(item.stage))
@@ -207,7 +274,24 @@ const formatElapsed = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(
 
 const shownNames = 3
 
-const cueLabel = (cue: RecallCue) => [cue.kind, cue.subject].filter(Boolean).join(" ")
+const cueName = (kind: string) => (kind === "tool_error" ? "tool error" : kind === "path" ? "file path" : kind)
+
+const reasonName = (reason: string) => (reason === "tool-error" ? "tool error" : reason === "path" ? "file path" : reason)
+
+const cueLabel = (cue: RecallCue) => [cueName(cue.kind), cue.subject].filter(Boolean).join(cue.kind === "tool_error" ? " in " : " ")
+
+const nothingShownReasons: Readonly<Record<string, string>> = {
+  denied: "no permission",
+  below_threshold: "too little evidence",
+  out_of_budget: "no space",
+  explicit_unavailable: "the requested item is unavailable",
+  offline: "offline",
+}
+
+export const recallNothingShown = (entry: RecallEntry) =>
+  entry.outcome === "abstained" && entry.cue === undefined && entry.cueID === undefined
+    ? `Nothing shown: ${nothingShownReasons[entry.abstention ?? ""] ?? "no hit"}`
+    : undefined
 
 const explicitReuse = (entry: RecallEntry) =>
   entry.outcome === "abstained" && entry.trigger === "explicit" && entry.items.length > 0 &&
@@ -260,7 +344,7 @@ function itemDetail(item: RecallItem, withheld: boolean): RecallItemDetail {
     ["outcome", withheld ? outcome : undefined],
     ["method", item.method],
     ["relevance", relevance(item)],
-    ["reason", item.reason || undefined],
+    ["reason", item.reason ? reasonName(item.reason) : undefined],
     ["source", `${item.source.id} @ ${item.source.revision}`],
     ["type", item.okf?.type],
     ["trust", item.okf?.trust],
@@ -276,7 +360,7 @@ function itemDetail(item: RecallItem, withheld: boolean): RecallItemDetail {
 }
 
 export function recallDetails(entry: RecallEntry): RecallDetails {
-  const cue = entry.cue ? [entry.cue.kind, entry.cue.subject].filter(Boolean).join(" · ") : undefined
+  const cue = entry.cue ? [cueName(entry.cue.kind), entry.cue.subject].filter(Boolean).join(" · ") : undefined
   const used = entry.methods.join(", ")
   const header: [string, string | undefined][] = [
     ["outcome", explicitReuse(entry) ? "already present" : entry.outcome === "abstained" ? ["no match", entry.abstention].filter(Boolean).join(" · ") : undefined],

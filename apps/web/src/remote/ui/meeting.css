@@ -236,3 +236,4 @@
   .meeting-empty-band, .meeting-translation__card, .meeting-notes-pane, .meeting-controls-card { background:Canvas; border-color:CanvasText; box-shadow:none; }
   .meeting-led, .meeting-meta-sep { forced-color-adjust:none; background:CanvasText; }
 }
+.meeting .overlay__body { padding: 0; }

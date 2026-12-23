@@ -26,6 +26,17 @@ pub(super) struct ReviewScope {
     location: Option<String>,
 }
 
+impl RequestEditor {
+    fn answer_failed(&mut self, error: &crate::workspace::WorkspaceError) {
+        if matches!(self.item.kind, RequestKind::ChildQuestion { .. }) {
+            self.child_failure = Some(error.to_string());
+        } else {
+            self.review_status = Some(error.to_string());
+            self.review_sent = !error.never_applied();
+        }
+    }
+}
+
 pub(super) struct ReviewSubmission {
     scope: ReviewScope,
     key: RequestKey,
@@ -479,10 +490,10 @@ impl Desktop {
             return;
         };
         let scope = self.review_submissions[index].scope.clone();
-        let not_sent = matches!(
-            result.outcome,
-            Err(crate::workspace::WorkspaceError::NotSent(_))
-        );
+        let not_sent = result
+            .outcome
+            .as_ref()
+            .is_err_and(crate::workspace::WorkspaceError::never_applied);
         let status = match &result.outcome {
             Ok(()) => "Review decision accepted.".to_owned(),
             Err(error) => error.to_string(),
@@ -623,10 +634,11 @@ impl Desktop {
         if !self.sent_child_answers.contains(&key) {
             return;
         }
-        if matches!(
-            result.outcome,
-            Err(crate::workspace::WorkspaceError::NotSent(_))
-        ) {
+        if result
+            .outcome
+            .as_ref()
+            .is_err_and(crate::workspace::WorkspaceError::never_applied)
+        {
             self.sent_child_answers
                 .retain(|candidate| candidate != &key);
         }
@@ -642,13 +654,7 @@ impl Desktop {
                 }
                 Err(error) => {
                     if let Some(editor) = &mut self.request {
-                        if matches!(editor.item.kind, RequestKind::ChildQuestion { .. }) {
-                            editor.child_failure = Some(error.to_string());
-                        } else {
-                            editor.review_status = Some(error.to_string());
-                            editor.review_sent =
-                                !matches!(error, crate::workspace::WorkspaceError::NotSent(_));
-                        }
+                        editor.answer_failed(&error);
                     }
                 }
             }
@@ -662,7 +668,7 @@ impl Desktop {
                     self.suspended_answer = None;
                     self.suspended_answer_field = None;
                 }
-                Err(error) => editor.child_failure = Some(error.to_string()),
+                Err(error) => editor.answer_failed(&error),
             }
         }
     }
@@ -703,7 +709,14 @@ impl Desktop {
             .child(answer_box(field, palette))
             .child(self.button("cancel-child-answer", "Cancel", None, Action::CloseRequest));
         if let Some(failure) = failure {
-            panel = panel.child(failure);
+            panel = panel.child(
+                div()
+                    .id("child-answer-feedback")
+                    .role(Role::Status)
+                    .aria_label(failure.clone())
+                    .scene_probe("child-answer-feedback")
+                    .child(failure),
+            );
         } else if sent {
             panel = panel.child("Sending answer…");
         } else if refreshing {
@@ -952,7 +965,7 @@ impl Desktop {
                 });
             let field = self.field(
                 &format!("request-field-{index}"),
-                "Type answer…",
+                &format!("{label}: your own answer"),
                 "",
                 enter,
                 window,
@@ -1091,6 +1104,7 @@ impl Desktop {
                 div()
                     .id("decision-feedback")
                     .role(Role::Status)
+                    .aria_label(view::safe_text(status))
                     .scene_probe("decision-feedback")
                     .child(view::safe_text(status)),
             );
@@ -1154,6 +1168,7 @@ impl Desktop {
                 }
                 for (index, field) in fields.iter().enumerate() {
                     let label = view::safe_text(&field.title);
+                    let accessible = form_field_label(field);
                     body = body.child(
                         div()
                             .pt_2()
@@ -1176,7 +1191,7 @@ impl Desktop {
                         FieldKind::Text | FieldKind::Number { .. } => {
                             let field = self.field(
                                 &format!("request-field-{index}"),
-                                &label,
+                                &accessible,
                                 "",
                                 None,
                                 window,
@@ -1321,7 +1336,14 @@ impl Desktop {
                 }
                 panel = panel.child(answer_box(field, palette));
                 if let Some(failure) = failure {
-                    panel = panel.child(failure);
+                    panel = panel.child(
+                        div()
+                            .id("child-answer-feedback")
+                            .role(Role::Status)
+                            .aria_label(failure.clone())
+                            .scene_probe("child-answer-feedback")
+                            .child(failure),
+                    );
                 } else if sent {
                     panel = panel.child("Sending answer…");
                 } else if blocked {
@@ -1497,6 +1519,15 @@ fn choice_row(
     })
 }
 
+fn form_field_label(field: &ui::FormField) -> String {
+    let requirement = if field.required {
+        "required"
+    } else {
+        "optional"
+    };
+    format!("{}, {requirement}", view::safe_text(&field.title))
+}
+
 /// A recessed text box around a native answer field.
 fn answer_box(field: AnyElement, palette: presentation::ShellPalette) -> Div {
     div()
@@ -1531,18 +1562,24 @@ pub(super) fn next_dockable_key(
         })
 }
 
-fn request_matches_screen(kind: &RequestKind, id: usize) -> bool {
+fn request_matches_screen(item: &ui::PendingRequest, id: usize) -> bool {
+    let kind = &item.kind;
+    let question_form = item.is_question_form();
     match id {
+        89 if question_form => true,
         89 => matches!(
             kind,
             RequestKind::Question(_)
                 | RequestKind::ChildQuestion { .. }
                 | RequestKind::Review(ReviewKind::Question(_) | ReviewKind::SubagentQuestion)
         ),
-        90 => matches!(
-            kind,
-            RequestKind::Form(_) | RequestKind::Review(ReviewKind::Form(_))
-        ),
+        90 => {
+            !question_form
+                && matches!(
+                    kind,
+                    RequestKind::Form(_) | RequestKind::Review(ReviewKind::Form(_))
+                )
+        }
         91 => matches!(
             kind,
             RequestKind::Guardrail | RequestKind::Review(ReviewKind::Guardrail)
@@ -1569,7 +1606,7 @@ pub(super) fn request_key_for_screen(
         .iter()
         .filter(|item| {
             !view::is_suppressed_recovery_question(item, items)
-                && request_matches_screen(&item.kind, id)
+                && request_matches_screen(item, id)
                 && (!matches!(item.kind, RequestKind::ChildQuestion { .. }) || !child_blocked)
         })
         .collect();
@@ -1585,6 +1622,11 @@ pub(super) fn request_key_for_screen(
 
 fn decision_fact_rows(item: &ui::PendingRequest, secondary: u32, compact: bool) -> Option<Div> {
     let mut fact_rows = view::request_fact_rows(item);
+    if matches!(item.kind, RequestKind::Review(ReviewKind::Recovery)) {
+        fact_rows.retain(|(label, value)| {
+            !(label == "Session" && value == &view::safe_text(&item.owner_session_id))
+        });
+    }
     if compact {
         fact_rows.retain(|(label, value)| {
             label != "Session" && !(label == "Action" && value == &view::safe_text(&item.title))
@@ -2304,5 +2346,121 @@ mod tests {
 
         let sent_q = RequestKey::new(7, &question);
         assert_eq!(request_key_for_screen(&state, &[sent_q], &[], 89), None);
+    }
+
+    fn forms(screen: usize) -> Option<String> {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 7,
+            version: "test".into(),
+            pid: 1,
+        };
+        let form = |id: &str, details: ui::DisplayValue, created: u64| ui::PendingRequest {
+            id: id.into(),
+            owner_session_id: "ses_a".into(),
+            title: "Questions".into(),
+            details,
+            kind: RequestKind::Form(Vec::new()),
+            created: Some(created),
+        };
+        let question = ui::DisplayValue::Fields(
+            [("kind".into(), ui::DisplayValue::Text("question".into()))]
+                .into_iter()
+                .collect(),
+        );
+        state.chat.requests = Read::Ready(ui::AtRevision {
+            revision: 7,
+            value: vec![
+                form("frm_question", question, 10),
+                form("frm_structured", ui::DisplayValue::Empty, 20),
+            ],
+        });
+        request_key_for_screen(&state, &[], &[], screen).map(|(key, _)| key.id)
+    }
+
+    #[test]
+    fn a_question_form_opens_on_the_question_screen() {
+        assert_eq!(forms(89).as_deref(), Some("frm_question"));
+    }
+
+    #[test]
+    fn a_structured_form_opens_on_the_structured_screen() {
+        assert_eq!(forms(90).as_deref(), Some("frm_structured"));
+    }
+
+    fn submitted_form() -> RequestEditor {
+        let item = ui::PendingRequest {
+            id: "frm_1".into(),
+            owner_session_id: "ses_a".into(),
+            title: "Release".into(),
+            details: ui::DisplayValue::Empty,
+            kind: RequestKind::Form(Vec::new()),
+            created: None,
+        };
+        RequestEditor {
+            key: RequestKey::new(7, &item),
+            item,
+            values: HashMap::from([(0, AnswerValue::Text("1.2".into()))]),
+            opener: None,
+            prior_pane: Pane::Transcript,
+            child_failure: None,
+            inline_question: false,
+            docked: false,
+            field_index: 0,
+            review_status: Some("Submitting decision\u{2026}".into()),
+            review_sent: true,
+            inspector: false,
+            review_scope: None,
+        }
+    }
+
+    #[test]
+    fn a_refused_form_keeps_its_values_and_unlocks_with_the_reason() {
+        let mut editor = submitted_form();
+        editor.answer_failed(&crate::workspace::WorkspaceError::Refused(
+            "Missing required form field".into(),
+        ));
+        assert!(!editor.review_sent);
+        assert_eq!(
+            editor.review_status.as_deref(),
+            Some("Not sent: Missing required form field")
+        );
+        assert_eq!(
+            editor.values.get(&0),
+            Some(&AnswerValue::Text("1.2".into()))
+        );
+    }
+
+    #[test]
+    fn a_lost_reply_stays_locked() {
+        let mut editor = submitted_form();
+        editor.answer_failed(&crate::workspace::WorkspaceError::NotConfirmed(
+            "Reply lost.",
+        ));
+        assert!(editor.review_sent);
+    }
+
+    #[test]
+    fn a_text_and_a_number_field_are_named_with_their_title_and_requirement() {
+        let field = |title: &str, required, kind| ui::FormField {
+            key: title.into(),
+            title: title.into(),
+            description: None,
+            required,
+            when: Vec::new(),
+            kind,
+        };
+        assert_eq!(
+            form_field_label(&field("Version", true, FieldKind::Text)),
+            "Version, required"
+        );
+        assert_eq!(
+            form_field_label(&field(
+                "Retries",
+                false,
+                FieldKind::Number { integer: true },
+            )),
+            "Retries, optional"
+        );
     }
 }

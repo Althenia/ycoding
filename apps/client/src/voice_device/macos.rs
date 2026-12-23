@@ -110,6 +110,14 @@ pub(super) fn epoch() -> String {
     format!("{value:032x}")
 }
 
+pub(super) fn microphone_granted() -> bool {
+    unsafe { yc_voice_permission() == 1 }
+}
+
+pub(super) fn request_microphone() {
+    unsafe { yc_voice_request_permission() }
+}
+
 pub(super) async fn permission(stopped: &Receiver<()>) -> Result<bool, String> {
     match unsafe { yc_voice_permission() } {
         1 => return Ok(!stopped.is_closed()),

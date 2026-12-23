@@ -510,6 +510,9 @@ fn open(desktop: &mut Desktop, tab: Tab, case: Case, window: &mut Window, cx: &m
         }
         _ => {}
     }
+    if tab == Tab::Context {
+        desktop.companion.expanded.push("Context more");
+    }
 }
 
 fn center(id: &str, window: &Window) -> Result<(f32, f32), String> {
@@ -676,7 +679,7 @@ fn journey(
         ));
     }
     if probe("companion-reconnecting").is_some() != (step == 7)
-        || probe("refresh-companion-activity").is_some() == (step == 7)
+        || probe("refresh-companion-activity").is_some()
     {
         return Err(format!(
             "unexpected reconnect notice or Refresh at step {step}"

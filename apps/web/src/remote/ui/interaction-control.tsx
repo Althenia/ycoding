@@ -1,7 +1,8 @@
+import { navigateWorkspace } from "./composer-shortcuts"
 import { createComputed, createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { Icon } from "../../ui/icon"
-import { createSteerField, interactionControlVisible, interactionMachineLabel, interactionTaskLabel, interactionViewLabel, macAccessRecovery, resumableGeneration, steerLimit, stoppableGeneration, type InteractionPlatform, type InteractionView } from "../interaction-control"
+import { createSteerField, heldStopGeneration, interactionControlVisible, interactionMachineLabel, interactionTaskLabel, interactionViewLabel, macAccessBlock, macAccessRecovery, resumableGeneration, steerLimit, type InteractionPlatform, type InteractionView } from "../interaction-control"
 
 export function resolveInteractionScreen(screen: number): "pen" | undefined {
   return screen === 33 || screen === 43 ? "pen" : undefined
@@ -184,7 +185,7 @@ export function InteractionControl(props: {
   const onReturn = () => {
     if (platform() === "macos" && document.visibilityState === "visible") props.onRefreshAccess?.()
   }
-  const generation = () => stoppableGeneration(props.view.status)
+  const generation = () => heldStopGeneration(props.view)
   const resumeGeneration = () => resumableGeneration(props.view.status)
   const pip = interactionPictureInPicture(() => props.view)
   createEffect(() => {
@@ -364,7 +365,7 @@ export function InteractionControl(props: {
     </Show>
     <div class="interaction-pill__body">
     <div class={takeover() && !floating() ? "interaction-control__takeover" : "interaction-control__bar"}>
-      <Show when={takeover() && !floating()}><strong>You have control</strong></Show>
+      <Show when={takeover() && !floating()}><span class="interaction-control__machine">{takeover()?.label} · Paused</span><strong>You have control</strong><button type="button" class="interaction-control__button" onClick={() => navigateWorkspace(115)}>Mac setup</button></Show>
       <span class="interaction-control__label" role="status" data-state={state()}>
         <Icon name="monitor" size={16} />
         <span class="interaction-control__status">{props.view.busy === "request" && !generation() ? "Requesting platform approval…" : takeover() && floating() ? `You have control · ${takeover()?.label}` : interactionViewLabel(props.view.status)}</span>
@@ -412,7 +413,7 @@ export function InteractionControl(props: {
     <Show when={secondary() !== "" ? secondary() : undefined}>{(task) => <p class="interaction-control__task">{task()}</p>}</Show>
     <Show when={props.onSteer && steerable() && !recovery()}>
       <form class="interaction-control__steer" onSubmit={submitCorrection}>
-        <input class="interaction-control__field" type="text" aria-label="Correction" placeholder="Type a correction" autocomplete="off" maxLength={steerLimit} value={correction()} onInput={(event) => field.input(event.currentTarget.value)} />
+        <input class="interaction-control__field" type="text" aria-label="Correction" placeholder="Add an instruction…" autocomplete="off" maxLength={steerLimit} value={correction()} onInput={(event) => field.input(event.currentTarget.value)} />
         <Show when={!floating() || correction().trim().length > 0 || props.view.busy === "steer"} fallback={
           <button type="button" class="interaction-control__button interaction-control__mic" aria-label={micLabel()} aria-pressed={voiceActive()} aria-disabled={micDisabled()} data-tooltip={micTooltip()} onClick={() => {
             const current = steerable()
@@ -457,12 +458,42 @@ export function InteractionControl(props: {
     <Show when={screenPen()}><Portal>
       <div class="interaction-draw-tools" role="toolbar" aria-label="Drawing tools">
         <button type="button" class="interaction-control__button" aria-label="Toggle pen" aria-pressed={screenPenDraw()} onClick={() => { setScreenInk(endStroke); setScreenPenDraw(!screenPenDraw()) }}>Pen</button>
-        <button type="button" class="interaction-control__button" aria-label="Undo stroke" aria-disabled={screenInk().strokes.length === 0} onClick={() => { if (screenInk().strokes.length > 0) setScreenInk(undoStroke) }}>Undo</button>
-        <button type="button" class="interaction-control__button" aria-label="Clear annotations" aria-disabled={screenInk().strokes.length === 0} onClick={() => { if (screenInk().strokes.length > 0) setScreenInk(emptyInk) }}>Clear</button>
+        <button type="button" class="interaction-control__button" aria-label="Undo stroke" data-tooltip="Undo" aria-disabled={screenInk().strokes.length === 0} onClick={() => { if (screenInk().strokes.length > 0) setScreenInk(undoStroke) }}><Icon name="undo" size={14} /></button>
+        <button type="button" class="interaction-control__button" aria-label="Clear annotations" data-tooltip="Clear" aria-disabled={screenInk().strokes.length === 0} onClick={() => { if (screenInk().strokes.length > 0) setScreenInk(emptyInk) }}><Icon name="eraser" size={14} /></button>
         <button type="button" class="interaction-control__button" aria-label="Done drawing" onClick={closeScreenPen}>Done</button>
       </div>
     </Portal></Show>
   </section></Show>
+}
+
+export function IdleControlPill(props: { readonly onSend: (text: string) => Promise<boolean>; readonly onClose: () => void; readonly missingCapabilities?: readonly string[]; readonly onOpenSettings?: (url: string) => void }) {
+  const blocked = () => macAccessBlock(props.missingCapabilities)
+  const [text, setText] = createSignal("")
+  const [note, setNote] = createSignal("")
+  const [sending, setSending] = createSignal(false)
+  const send = async (event: SubmitEvent) => {
+    event.preventDefault()
+    if (!text().trim() || sending()) return
+    setSending(true)
+    const sent = await props.onSend(text().trim())
+    setSending(false)
+    if (sent) setText("")
+    setNote(sent ? "Sent to this Session." : "Not sent. Your text is kept.")
+  }
+  return <section class="interaction-idle" aria-label="Live Control">
+    <Show when={blocked()}>{(access) => <div class="interaction-idle__access" role="alert">
+      <span>{access().label}</span>
+      <Show when={props.onOpenSettings && isAllowedSettingsUrl(access().settingsUrl)}>
+        <button type="button" class="interaction-control__button" onClick={() => props.onOpenSettings?.(access().settingsUrl)}>Open Settings</button>
+      </Show>
+    </div>}</Show>
+    <form class="interaction-control__steer" onSubmit={(event) => void send(event)}>
+      <input class="interaction-control__field" type="text" aria-label="Ask YCoding" placeholder="Ask YCoding…" autocomplete="off" maxLength={steerLimit} value={text()} onInput={(event) => setText(event.currentTarget.value)} />
+      <button type="submit" class="interaction-control__button" aria-label="Send to this Session" disabled={sending() || !text().trim()}><Icon name="arrow-up" size={14} /></button>
+      <button type="button" class="interaction-control__button" aria-label="Close Live Control" onClick={props.onClose}><Icon name="close" size={14} /></button>
+    </form>
+    <span class="interaction-idle__note" role="status">{note()}</span>
+  </section>
 }
 
 export function InteractionPreview(props: { readonly view: InteractionView }) {

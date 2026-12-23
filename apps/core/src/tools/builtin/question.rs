@@ -104,7 +104,11 @@ impl Tool for Question {
             )
             .map_err(invalid)?;
             let form_id = form.id.clone();
-            let wait = match self.forms.ask(form) {
+            let forms = self.forms.clone();
+            let asked = crate::exec::spawn_blocking(move || forms.ask(form))
+                .await
+                .map_err(|error| Failure::Defect(format!("{error:?}")))?;
+            let wait = match asked {
                 Ok(wait) => wait,
                 Err(FormError::ReviewFull { .. }) => return Ok(unanswered(questions.len(), "reviewFull", JsonValue::Bool(true), None, "The review box is full, so this question was not recorded. Do not guess an answer; continue independent work and stop when only blocked work remains.".into())),
                 Err(error) => return Err(Failure::Defect(format!("{error:?}"))),

@@ -1,7 +1,7 @@
 use crate::style::ContentStyle;
 use crate::{
     actions::{Variant, toast},
-    chrome::{ERROR, WARNING},
+    chrome::{ERROR, INFO, SUCCESS, WARNING},
     dialog::{self, PANEL, Panel, SUBDUED, TEXT, row, style},
     keymap::DIALOG_PROMPT_SUBMIT,
     listing::{Glyph, Item, List, Outcome, Spec, item},
@@ -44,6 +44,9 @@ pub(crate) struct QuotaRefreshInterval {
     pub seconds: u32,
     pub configured: bool,
 }
+
+pub(crate) mod examples;
+pub(crate) mod states;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum QuotaRefreshState {
@@ -662,6 +665,7 @@ fn release() -> String {
 
 pub(crate) enum Dialog {
     Status(List),
+    Monitor(List),
     Plugins(PluginsDialog),
     Debug {
         list: List,
@@ -679,6 +683,8 @@ pub(crate) enum Dialog {
     Manage(crate::manage::Manage),
     IsolatedBrowser(IsolatedBrowser),
     Connect(Box<crate::connect::Connect>),
+    States(Box<states::Gallery>),
+    Examples(Box<examples::Examples>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -955,6 +961,19 @@ impl IsolatedBrowser {
         if padding > 0 {
             lines.push(blank());
         }
+        if height >= 30 {
+            lines.push(line("Browser targets".into(), INFO, true));
+            lines.push(blank());
+            for (name, note) in [
+                ("◍ Chrome", "Paired tabs: not reported"),
+                ("◍ New tab", "Opens in the paired browser"),
+                ("◍ Isolated browser", "Separate browsing data"),
+            ] {
+                lines.push(line(name.into(), TEXT, false));
+                lines.push(line(format!("  {note}"), SUBDUED, false));
+            }
+            lines.push(blank());
+        }
         lines.push(line("Isolated browser".into(), TEXT, true));
         if padding > 0 {
             lines.push(blank());
@@ -1220,8 +1239,24 @@ fn current_dots(modal: &mut Modal) -> Option<&mut Dots> {
 fn status_open(modal: &Modal) -> bool {
     matches!(
         modal,
-        Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Status(_))
+        Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Status(_) | Dialog::Monitor(_))
     )
+}
+
+/// The runtime samples on their own, with the way into the full diagnostics.
+pub(crate) fn open_monitor(app: &mut App) -> Next {
+    app.services.monitoring = None;
+    let monitoring = app.services.next_monitoring_request();
+    app.modal = Modal::Service(Box::new(Dialog::Monitor(List::default())));
+    Next::Requests(vec![monitoring])
+}
+
+fn monitor_items(app: &App) -> Vec<Item> {
+    status_items(app)
+        .into_iter()
+        .filter(|item| ["Round trip", "RSS", "CPU"].contains(&item.title.as_str()))
+        .chain([item("Runtime diagnostics").footer("↵ Open")])
+        .collect()
 }
 
 pub(crate) fn monitor_refresh_at(app: &App) -> Option<Instant> {
@@ -1454,6 +1489,15 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
             requests.push(crate::manage::load(app, &mut manage));
             (Dialog::Manage(manage), requests)
         }
+        Command::ComponentStates => (Dialog::States(Box::new(states::Gallery::new())), Vec::new()),
+        Command::ComposerExample => (
+            Dialog::Examples(Box::new(examples::Examples::new(examples::Kind::Composer))),
+            Vec::new(),
+        ),
+        Command::MotionExample => (
+            Dialog::Examples(Box::new(examples::Examples::new(examples::Kind::Motion))),
+            Vec::new(),
+        ),
         Command::KeepAwake => return keep_awake(app),
         Command::MeetingDefaults => {
             return crate::controls::open(app, crate::controls::Start::Meetings);
@@ -1771,10 +1815,10 @@ fn settled_awake(app: &mut App, enabled: bool, result: Result<Value, String>) {
     if state == "on" && enabled {
         let message = format!(
             "{}. Use /keep-awake again to turn off the manual setting. {} {} Deliberate locks and managed policy apply; verify automatic-lock prevention on this Mac. On battery this drains the battery and a closed lid traps heat.",
-            if next["lid"] == "on" {
-                "Idle and lid-closed sleep held off"
-            } else {
-                "Idle sleep held off; closing the lid may still sleep this machine"
+            match next["message"].as_str() {
+                Some(message) => message.trim_end_matches('.'),
+                None if next["lid"] == "on" => "Idle and lid-closed sleep held off",
+                None => "Idle sleep held off; closing the lid may still sleep this machine",
             },
             assertion(Some(&next)),
             if next["system"] == "on" {
@@ -1815,6 +1859,20 @@ const SETTINGS: &[(&str, &str, &[&str], &str, &str)] = &[
         &["animations"],
         "true",
         "Spinners, live-row shimmer, breathing gates and intro",
+    ),
+    (
+        "Accent color",
+        "Appearance",
+        &["theme", "accent"],
+        "theme",
+        "Selected controls and highlights; theme keeps the theme's own",
+    ),
+    (
+        "Panel position",
+        "Appearance",
+        &["session", "sidebar_side"],
+        "right",
+        "Which side the Session panel docks on",
     ),
     (
         "Onboarding",
@@ -2042,6 +2100,8 @@ fn choices(title: &str) -> Option<Vec<Value>> {
         "Theme" => Some(crate::theme::names().map(|name| json!(name)).collect()),
         "Color mode" => text(&["system", "dark", "light"]),
         "Sidebar" => text(&["hide", "auto"]),
+        "Accent color" => text(&["theme", "cyan", "violet", "rose", "orange"]),
+        "Panel position" => text(&["right", "left"]),
         "Thinking" => text(&["hide", "show"]),
         "Grouping" => text(&["none", "auto"]),
         "Layout" => text(&["auto", "split", "unified"]),
@@ -2331,6 +2391,161 @@ fn change(app: &mut App, values: &mut Value, index: usize, direction: i32) {
     app.rail.hidden = app.settings.sidebar_hidden();
 }
 
+const STALE_AFTER_MS: u64 = 15_000;
+const ROUTES_SHOWN: usize = 6;
+
+fn reading_time(at: u64, now: u64, connected: bool) -> String {
+    let stale = if !connected || now.saturating_sub(at) > STALE_AFTER_MS {
+        " · stale"
+    } else {
+        ""
+    };
+    format!("read {}{stale}", iso(at))
+}
+
+fn workload_items(app: &App, observed: Option<u64>) -> Vec<Item> {
+    let now = app
+        .transcript
+        .clock
+        .unwrap_or_else(crate::session::epoch_millis);
+    let mut items = vec![
+        item("Monitoring reading")
+            .footer(observed.map_or_else(
+                || "not reported".to_owned(),
+                |at| reading_time(at, now, app.online),
+            ))
+            .category("Diagnostics"),
+    ];
+    match crate::switcher::workload(app) {
+        None => items.push(
+            item("Active workload")
+                .footer("not read yet")
+                .category("Workload"),
+        ),
+        Some(workload) => {
+            items.push(
+                item("Active workload")
+                    .describe(reading_time(workload.read_at, now, app.online))
+                    .footer(format!(
+                        "{} running · {} waiting",
+                        workload.running.len(),
+                        workload.waiting
+                    ))
+                    .category("Workload"),
+            );
+            let more = workload.running.len().saturating_sub(ROUTES_SHOWN);
+            items.extend(
+                workload
+                    .running
+                    .into_iter()
+                    .take(ROUTES_SHOWN)
+                    .map(|(title, route)| item(title).footer(route).category("Routing")),
+            );
+            if more > 0 {
+                items.push(
+                    item(format!("{more} more running Sessions"))
+                        .footer("/sessions")
+                        .category("Routing"),
+                );
+            }
+        }
+    }
+    if app.id.is_some() {
+        items.push(
+            item("This Session")
+                .footer(format!(
+                    "{} shells running · {} subagents",
+                    crate::composer::running(app),
+                    app.subagents
+                ))
+                .category("Workload"),
+        );
+    }
+    items.push(
+        item("This terminal")
+            .footer(if app.online {
+                "connected to the runtime"
+            } else {
+                "reconnecting"
+            })
+            .category("Routing"),
+    );
+    items
+}
+
+fn diagnostic_items(app: &App) -> Vec<Item> {
+    let value = app
+        .services
+        .monitoring
+        .as_ref()
+        .and_then(|monitoring| monitoring.as_ref().ok());
+    let live = value.map(|value| &value["live"]);
+    let reading = |field: &str, unit: &str| {
+        live.and_then(|live| live[field].as_f64()).map_or_else(
+            || "not reported".to_owned(),
+            |value| format!("{value}{unit}"),
+        )
+    };
+    let samples = app.services.monitor.series(|sample| sample.round_trip_ms);
+    let chart = samples
+        .last()
+        .map(|last| {
+            let recent = &samples[samples.len().saturating_sub(60)..];
+            vec![
+                format!("{last:.0} ms · round trip · last {} samples", recent.len()),
+                sparkline(recent),
+            ]
+        })
+        .unwrap_or_else(|| vec!["Round trip not reported".to_owned()]);
+    let interruption = value
+        .and_then(|value| value["historical"]["incidents"].as_array())
+        .and_then(|incidents| {
+            incidents
+                .iter()
+                .max_by_key(|incident| incident["atMs"].as_u64())
+        })
+        .map(|incident| {
+            format!(
+                "{} {} · {}",
+                wire::field(incident, "metric").unwrap_or("work"),
+                wire::field(incident, "outcome").unwrap_or("interrupted"),
+                incident["atMs"]
+                    .as_u64()
+                    .map_or_else(|| "time not reported".to_owned(), iso)
+            )
+        })
+        .unwrap_or_else(|| "not reported".to_owned());
+    let mut items = vec![
+        item("Last 60 seconds")
+            .details(chart)
+            .category("Diagnostics"),
+        item("Transport")
+            .footer(
+                live.and_then(|live| live["transport"].as_str())
+                    .unwrap_or("not reported"),
+            )
+            .category("Diagnostics"),
+        item("Projection delay")
+            .footer(reading("projectionDelayMs", " ms"))
+            .category("Diagnostics"),
+        item("Active streams")
+            .footer(reading("activeStreams", ""))
+            .category("Diagnostics"),
+        item("Last interruption")
+            .footer(interruption)
+            .category("Diagnostics"),
+        item("Diagnostic preferences")
+            .describe("Telemetry, graphics and runtime settings")
+            .footer("↵ Open")
+            .category("Diagnostics"),
+    ];
+    items.extend(workload_items(
+        app,
+        live.and_then(|live| live["observedAtMs"].as_u64()),
+    ));
+    items
+}
+
 fn status_items(app: &App) -> Vec<Item> {
     let info = &app.services.info;
     let awake = app.services.keep_awake.as_ref();
@@ -2346,7 +2561,8 @@ fn status_items(app: &App) -> Vec<Item> {
     let (rtt_val, rtt_spark) = app.services.monitor.round_trip_line();
     let (rss_val, rss_spark) = app.services.monitor.rss_line();
     let (cpu_val, cpu_spark) = app.services.monitor.cpu_line();
-    let mut items = vec![
+    let mut items = diagnostic_items(app);
+    items.extend([
         item("YCoding")
             .describe(info.version.clone())
             .footer("Connected")
@@ -2419,8 +2635,8 @@ fn status_items(app: &App) -> Vec<Item> {
                 format!("{} samples", app.services.monitor.len())
             })
             .category("Runtime monitor"),
-        item("Runtime diagnostics")
-            .describe("Open runtime diagnostics and debug snapshot")
+        item("Debug snapshot")
+            .describe("Open the runtime debug snapshot")
             .footer("↵ Open")
             .category("Runtime monitor"),
         item("Graphics")
@@ -2429,7 +2645,7 @@ fn status_items(app: &App) -> Vec<Item> {
         item("Quota refresh")
             .footer(quota_refresh_footer(&app.services))
             .category("Runtime"),
-    ];
+    ]);
     match &app.services.monitoring {
         None => items.push(
             item("Operational monitoring")
@@ -2610,6 +2826,31 @@ fn allow(status: &Value, revision: u64) -> Option<DotsOp> {
         profile: wire::field(configuration, "profile")?.to_owned(),
         binding: wire::field(configuration, "consentBinding")?.to_owned(),
     })
+}
+
+fn dots_card(dots: &Dots) -> Vec<crate::listing::CardRow> {
+    let status = dots.status.as_ref();
+    let soft = style(SUBDUED, PANEL, false);
+    let assistant = status
+        .and_then(|status| wire::field(&status["configuration"], "profile"))
+        .unwrap_or("not reported");
+    let access = match status.and_then(|status| status["access"]["enabled"].as_bool()) {
+        Some(true) => "[ ✓ ]",
+        Some(false) => "[   ]",
+        None => "not reported",
+    };
+    vec![
+        vec![("LINKED ASSISTANT".into(), style(INFO, PANEL, false))],
+        vec![(assistant.to_owned(), style(TEXT, PANEL, true))],
+        vec![
+            ("Available to this workspace".into(), soft),
+            (access.into(), style(SUCCESS, PANEL, false)),
+        ],
+        vec![(
+            " Integration settings · s ".into(),
+            style(TEXT, crate::chrome::RAISED, false),
+        )],
+    ]
 }
 
 fn dots_items(dots: &Dots, online: bool, writing: bool) -> (Vec<Item>, Vec<Option<DotsOp>>) {
@@ -2937,9 +3178,20 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
             }
             _ => (true, Next::None),
         },
+        Dialog::Monitor(list) => {
+            let items = monitor_items(app);
+            let spec = spec("Runtime monitor", &items);
+            match list.key(key, &spec, size) {
+                Outcome::Close => (false, Next::None),
+                Outcome::Submit(index) if items[index].title == "Runtime diagnostics" => {
+                    (false, Next::Command(Command::Status))
+                }
+                _ => (true, Next::None),
+            }
+        }
         Dialog::Status(list) => {
             let items = status_items(app);
-            let spec = spec("Status", &items);
+            let spec = spec("Runtime diagnostics", &items);
             let outcome = list.key(key, &spec, size);
             match outcome {
                 Outcome::Close => (false, Next::None),
@@ -2969,13 +3221,16 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                     app.services.monitor.clear();
                     (true, Next::None)
                 }
-                Outcome::Submit(index) if items[index].title == "Runtime diagnostics" => {
+                Outcome::Submit(index) if items[index].title == "Debug snapshot" => {
                     *dialog = Dialog::Debug {
                         list: List::default(),
                         date: iso(crate::session::epoch_millis()),
                         copied: false,
                     };
                     (true, Next::None)
+                }
+                Outcome::Submit(index) if items[index].title == "Diagnostic preferences" => {
+                    (false, Next::Command(Command::Settings))
                 }
                 Outcome::Submit(index) if items[index].title == "Plugins" => {
                     let request = app.services.next_plugins_request();
@@ -3061,6 +3316,8 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
         Dialog::Controls(controls) => crate::controls::key(app, controls, key, size),
         Dialog::Manage(manage) => crate::manage::key(app, manage, key, size),
         Dialog::Connect(connect) => crate::connect::key(app, connect, key, size),
+        Dialog::States(gallery) => (gallery.key(app, key), Next::None),
+        Dialog::Examples(page) => page.key(app, key),
     }
 }
 
@@ -3098,6 +3355,15 @@ fn plugin_tools_summary(tools: Option<&[String]>) -> String {
     }
 }
 
+fn plugin_name(id: &str) -> String {
+    let words = id.rsplit('.').next().unwrap_or(id).replace(['-', '_'], " ");
+    let mut letters = words.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => id.to_owned(),
+    }
+}
+
 fn plugin_options(plugins: &[PluginEntry]) -> Vec<dialog::SelectOption> {
     plugins
         .iter()
@@ -3108,8 +3374,12 @@ fn plugin_options(plugins: &[PluginEntry]) -> Vec<dialog::SelectOption> {
                 .map(|tools| tools.join(" "))
                 .unwrap_or_default();
             dialog::SelectOption {
-                title: plugin.id.clone(),
-                description: Some(plugin_tools_summary(plugin.tools.as_deref())),
+                title: plugin_name(&plugin.id),
+                description: Some(format!(
+                    "{} · {}",
+                    plugin_tools_summary(plugin.tools.as_deref()),
+                    plugin.id
+                )),
                 category: plugin.kind.category().into(),
                 keywords: format!("{} {} {}", plugin.id, plugin.kind.keyword(), tools_keywords),
                 footer: plugin.kind.label().into(),
@@ -3457,6 +3727,9 @@ fn dots_key(
         }
         return (true, Next::None);
     }
+    if key == Key::Char('s') {
+        return (false, Next::Command(Command::Settings));
+    }
     if key == Key::Char('r') {
         if writing || !online || dots.request.is_some() {
             return (true, Next::None);
@@ -3469,7 +3742,7 @@ fn dots_key(
     let spec = Spec {
         filter: false,
         locked: operations.iter().all(Option::is_none),
-        ..spec("Dots connection", &items)
+        ..spec("Dots", &items)
     };
     match dots.list.key(key, &spec, size) {
         Outcome::Close => (false, Next::None),
@@ -3490,9 +3763,13 @@ fn dots_key(
 pub(crate) fn panel(app: &App, dialog: &Dialog, size: (usize, usize)) -> Panel {
     match dialog {
         Dialog::IsolatedBrowser(browser) => browser.panel(app, size),
+        Dialog::Monitor(list) => {
+            let items = monitor_items(app);
+            crate::listing::panel(&spec("Runtime monitor", &items), list, size)
+        }
         Dialog::Status(list) => {
             let items = status_items(app);
-            crate::listing::panel(&spec("Status", &items), list, size)
+            crate::listing::panel(&spec("Runtime diagnostics", &items), list, size)
         }
         Dialog::Plugins(plugins_dialog) => plugins_panel(app, plugins_dialog, size),
         Dialog::Debug { list, date, copied } => {
@@ -3524,15 +3801,17 @@ pub(crate) fn panel(app: &App, dialog: &Dialog, size: (usize, usize)) -> Panel {
                 } else {
                     "enter choose · r refresh · esc close"
                 }),
-                ..spec("Dots connection", &items)
+                ..spec("Dots", &items)
             };
-            crate::listing::panel(&spec, &dots.list, size)
+            crate::listing::panel_with_card(&spec, &dots.list, size, |_| dots_card(dots))
         }
         Dialog::Pair(pair) => pair_panel(&app.services.info, pair, size).0,
         Dialog::Account(account) => crate::account::panel(app, account, size),
         Dialog::Controls(controls) => crate::controls::panel(app, controls, size),
         Dialog::Manage(manage) => crate::manage::panel(app, manage, size),
         Dialog::Connect(connect) => crate::connect::panel(connect, size),
+        Dialog::States(gallery) => gallery.panel(size),
+        Dialog::Examples(page) => page.panel(app, size),
     }
 }
 
@@ -5325,14 +5604,14 @@ mod tests {
     fn centered_service_dialogs_keep_their_visible_states() {
         let mut failures = Vec::new();
         for size in [(110, 50), (80, 24)] {
-            assert!(render(&opened(Command::Status, size), size).contains("Status"));
+            assert!(render(&opened(Command::Status, size), size).contains("Runtime diagnostics"));
             assert!(render(&opened(Command::Settings, size), size).contains("Settings"));
             let mut app = opened(Command::Dots, size);
             report_dots(&mut app, unready());
             assert!(render(&app, size).contains("Configuration: Not ready"));
             let mut app = opened(Command::Connect, size);
             settle(&mut app, integrations());
-            assert!(render(&app, size).contains("Connect a service"));
+            assert!(render(&app, size).contains("Provider registry"));
         }
         let mut app = opened(Command::Status, SIZE);
         keys(&mut app, &[Key::Down, Key::Down], SIZE);
@@ -5346,7 +5625,7 @@ mod tests {
         );
         let mut attention = app_with_mcp();
         attention = open_in(attention, Command::Status, SIZE);
-        assert!(render(&attention, SIZE).contains("Status"));
+        assert!(render(&attention, SIZE).contains("Runtime diagnostics"));
         failures.extend(check("debug", &opened(Command::Debug, SIZE), SIZE));
         let mut app = opened(Command::Settings, SIZE);
         keys(&mut app, &[Key::Down, Key::Down, Key::Down], SIZE);
@@ -5871,7 +6150,9 @@ mod tests {
         };
         assert_eq!(values["theme"]["mode"], "dark");
         let mut app = opened(Command::Status, SIZE);
-        keys(&mut app, &vec![Key::Down; 6], SIZE);
+        for character in "MCP servers".chars() {
+            app.press(Key::Char(character), SIZE);
+        }
         app.press(Key::Enter, SIZE);
         assert!(matches!(app.modal, Modal::Mcp(_)));
     }
@@ -6400,7 +6681,7 @@ mod tests {
         assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
         let frame = render(&app, SIZE);
         assert!(
-            frame.contains("Default profile") && frame.contains("Existing"),
+            frame.contains("Active profile") && frame.contains("Existing"),
             "{frame}"
         );
         assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
@@ -6544,6 +6825,101 @@ mod tests {
     }
 
     #[test]
+    fn status_names_the_model_a_running_session_uses_and_says_when_it_is_loading_or_failed() {
+        let session = |id: &str, title: &str, directory: &str| json!({"id":id,"title":title,"location":{"directory":directory}});
+        let mut explicit = session("ses_explicit", "Explicit work", "/loaded");
+        explicit["model"] = json!({"providerID":"openai","id":"gpt","variant":"high"});
+        let roots = vec![
+            explicit,
+            session("ses_default", "Default work", "/loaded"),
+            session("ses_loading", "Loading work", "/pending"),
+            session("ses_failed", "Failed work", "/broken"),
+        ];
+        let running = roots
+            .iter()
+            .map(|root| root["id"].as_str().unwrap().to_owned())
+            .collect();
+        let mut app = opened(Command::Status, (110, 160));
+        crate::switcher::apply(
+            &mut app,
+            crate::switcher::Outcome::Activity(crate::switcher::Activity {
+                roots,
+                running: Some(running),
+                waiting: Some(Default::default()),
+                defaults: [
+                    (
+                        ("/loaded".to_owned(), None),
+                        Ok(crate::switcher::Defaults {
+                            model: Some(json!({"providerID":"anthropic","id":"sonnet"})),
+                            agents: vec![json!({"id":"build","mode":"primary"})],
+                        }),
+                    ),
+                    (("/broken".to_owned(), None), Err(())),
+                ]
+                .into(),
+                ..Default::default()
+            }),
+        );
+        let shown = render(&app, (110, 160));
+        for (title, model) in [
+            ("Explicit work", "openai/gpt · high"),
+            ("Default work", "anthropic/sonnet · default"),
+            ("Loading work", "loading default model"),
+            ("Failed work", "default model failed to load"),
+        ] {
+            assert!(
+                shown
+                    .lines()
+                    .any(|line| line.contains(title) && line.contains(model)),
+                "{title}: {model}\n{shown}"
+            );
+        }
+        assert!(!shown.contains("route not loaded"), "{shown}");
+    }
+
+    #[test]
+    fn diagnostics_show_running_sessions_their_routes_and_when_a_reading_is_stale() {
+        let mut app = app();
+        app.online = true;
+        let row = |app: &App, title: &str| {
+            super::diagnostic_items(app)
+                .into_iter()
+                .find(|row| row.title == title)
+                .unwrap_or_else(|| panic!("no {title} row"))
+        };
+        assert_eq!(row(&app, "Active workload").footer, "not read yet");
+        crate::switcher::apply(
+            &mut app,
+            crate::switcher::Outcome::Activity(crate::switcher::Activity {
+                roots: vec![json!({"id":"ses_run","title":"Release planning",
+                    "model":{"providerID":"openai","id":"gpt","variant":"high"}})],
+                running: Some(["ses_run".to_owned()].into()),
+                waiting: Some(["ses_wait".to_owned()].into()),
+                ..Default::default()
+            }),
+        );
+        app.services.monitoring = Some(Ok(
+            json!({"scope":"machine", "live":{"state":"healthy", "observedAtMs":7}}),
+        ));
+        assert_eq!(row(&app, "Active workload").footer, "1 running · 1 waiting");
+        assert_eq!(row(&app, "Release planning").footer, "openai/gpt · high");
+        assert!(
+            !row(&app, "Active workload")
+                .description
+                .unwrap()
+                .contains("stale")
+        );
+        assert!(row(&app, "Monitoring reading").footer.ends_with("stale"));
+        app.online = false;
+        assert!(
+            row(&app, "Active workload")
+                .description
+                .unwrap()
+                .contains("stale")
+        );
+    }
+
+    #[test]
     fn status_items_present_monitoring_states_and_evidence() {
         let mut app = app();
         assert!(
@@ -6591,6 +6967,19 @@ mod tests {
             .join(" ");
         assert!(details.contains("last observed (Unix ms): 29"));
         assert!(details.contains("retained samples: 12"));
+    }
+
+    #[test]
+    fn management_pages_show_their_cards_and_unreported_readings() {
+        let size = (110, 50);
+        let status = render(&opened(Command::Status, size), size);
+        for expected in ["Runtime diagnostics", "Projection delay", "not reported"] {
+            assert!(status.contains(expected), "{expected}\n{status}");
+        }
+        let dots = render(&opened(Command::Dots, size), size);
+        for expected in ["LINKED ASSISTANT", "Integration settings", "esc close"] {
+            assert!(dots.contains(expected), "{expected}\n{dots}");
+        }
     }
 
     #[test]
@@ -6653,7 +7042,7 @@ mod tests {
         let size = (110, 50);
         let mut app = app();
         let _ = super::open(&mut app, Command::Status);
-        for ch in "Runtime diagnostics".chars() {
+        for ch in "Debug snapshot".chars() {
             app.press(Key::Char(ch), size);
         }
         app.press(Key::Enter, size);
@@ -7187,7 +7576,7 @@ mod tests {
         assert!(wide.contains("Plugins"), "{wide}");
         assert!(wide.contains("ycoding.scrap"), "{wide}");
         assert!(wide.contains("acme.deploy"), "{wide}");
-        assert!(wide.contains("acme.unreported"), "{wide}");
+        assert!(wide.contains("Unreported"), "{wide}");
         assert!(wide.contains("tools not listed"), "{wide}");
         assert!(wide.contains("acme.empty"), "{wide}");
         assert!(wide.contains("0 tools"), "{wide}");

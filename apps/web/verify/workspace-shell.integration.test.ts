@@ -267,7 +267,7 @@ describe("quiet workspace", () => {
       const text = await page.evaluate(`document.querySelector('#session-companion-panel').innerText + ' ' + document.querySelector('.composer .session-status__autonomous-trigger').getAttribute('aria-label')`)
       expect(text).toContain('Permissions Auto')
       expect(text).toContain('Guardrails Auto')
-      expect(text).toContain('Goal active · Ship the remote workspace')
+      expect(text).toContain('Goal · Active')
     } finally { await page.close() }
   }, 30_000)
 
@@ -363,8 +363,8 @@ describe("quiet workspace", () => {
     try {
       await page.setViewport(1440, 1000)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&acceptedPreview=1`)
-      await until(page, `document.querySelector('.sessions-table__row [aria-pressed="true"]') !== null`)
-      const inline = await page.evaluate(`(() => { const row=document.querySelector('.sessions-table__row:has([aria-pressed="true"])'), status=row.querySelector('.sessions-table__status .chip').getBoundingClientRect(), pin=row.querySelector('.session-pin__button').getBoundingClientRect(); return status.top < pin.bottom && pin.top < status.bottom })()`)
+      await until(page, `document.querySelector('.sessions-table__row .sessions-table__heading .visually-hidden') !== null`)
+      const inline = await page.evaluate(`(() => { const row=document.querySelector('.sessions-table__row:has(.sessions-table__heading .visually-hidden)'), status=row.querySelector('.sessions-table__status .chip').getBoundingClientRect(), pin=row.querySelector('.sessions-table__heading .visually-hidden').previousElementSibling.getBoundingClientRect(); return status.top < pin.bottom && pin.top < status.bottom })()`)
       expect(inline).toBe(true)
     } finally { await page.close() }
   }, 30_000)
@@ -374,8 +374,8 @@ describe("quiet workspace", () => {
     try {
       await page.setViewport(390, 844)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&acceptedPreview=1`)
-      await until(page, `document.querySelector('.sessions-page h1') !== null && document.querySelector('.sessions-table__row .session-pin__button') !== null`)
-      const result = await page.evaluate(`(() => { const h = document.querySelector('.sessions-page h1').getBoundingClientRect(), header = document.querySelector('.app-header').getBoundingClientRect(); return { top: h.top, headerBottom: header.bottom, projects: !!document.querySelector('.sessions-page a[href="/remote/projects"]'), pins: [...document.querySelectorAll('.sessions-table__row .session-pin__button')].map(e => getComputedStyle(e).backgroundColor) } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), headerBottom: (decodeNumber)(record["headerBottom"]), projects: (decodeBoolean)(record["projects"]), pins: (decodeArray(decodeString))(record["pins"]) } })
+      await until(page, `document.querySelector('.sessions-page h1') !== null && document.querySelector('.sessions-table__row .session-actions__button') !== null`)
+      const result = await page.evaluate(`(() => { const h = document.querySelector('.sessions-page h1').getBoundingClientRect(), header = document.querySelector('.app-header').getBoundingClientRect(); return { top: h.top, headerBottom: header.bottom, projects: !!document.querySelector('.sessions-page a[href="/remote/projects"]'), pins: [...document.querySelectorAll('.sessions-table__row .session-actions__button')].map(e => getComputedStyle(e).backgroundColor) } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), headerBottom: (decodeNumber)(record["headerBottom"]), projects: (decodeBoolean)(record["projects"]), pins: (decodeArray(decodeString))(record["pins"]) } })
       expect(result.top).toBeGreaterThanOrEqual(result.headerBottom)
       expect(result.projects).toBe(false)
       expect(new Set(result.pins).size).toBe(1)
@@ -482,7 +482,7 @@ describe("quiet workspace", () => {
       for (const width of [390, 1440]) {
         await page.setViewport(width, 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/system`)
-        await openSettingsMore(page, "About closing this browser and installing")
+        await openSettingsMore(page, "More")
         await until(page, `document.querySelector('[aria-labelledby="app-settings"]') !== null && document.querySelector('.top-bar__end .remote-connection-label')?.textContent?.trim() === 'Connected'`)
         const bar = await page.evaluate(`(() => {
           const end = document.querySelector('.top-bar__end')
@@ -554,12 +554,15 @@ describe("quiet workspace", () => {
       await until(page, `document.querySelector('.overlay--sessions-sheet [data-session-id="ses_running"]') !== null`)
       expect(await page.evaluate(`document.querySelectorAll('.overlay--sessions-sheet .session-pin__button').length`)).toBe(0)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&acceptedPreview=1`)
-      await until(page, `document.querySelector('.sessions-table button[aria-label="Pin Verify provider auth fallback"]') !== null`)
-      await page.evaluate(`document.querySelector('.sessions-table button[aria-label="Pin Verify provider auth fallback"]').click()`)
-      await until(page, `document.querySelector('.sessions-table button[aria-label="Unpin Verify provider auth fallback"][aria-pressed="true"]') !== null`)
+      await until(page, `document.querySelector('.sessions-table button[aria-label="Manage Verify provider auth fallback"]') !== null`)
+      expect(await page.evaluate(`document.querySelectorAll('.sessions-table .session-pin__button').length`)).toBe(0)
+      await page.evaluate(`document.querySelector('.sessions-table button[aria-label="Manage Verify provider auth fallback"]').click()`)
+      await until(page, `!!([...document.querySelectorAll('dialog[open] button')].find(button => button.textContent.trim() === 'Pin' && !button.disabled))`)
+      await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].find(button => button.textContent.trim() === 'Pin' && !button.disabled).click()`)
+      await until(page, `!!([...document.querySelectorAll('dialog[open] button')].find(button => button.textContent.trim() === 'Unpin' && !button.disabled))`)
       expect(await page.evaluate(`location.pathname`)).toBe("/remote/sessions")
-      await page.evaluate(`document.querySelector('.sessions-table button[aria-label="Unpin Verify provider auth fallback"]').click()`)
-      await until(page, `document.querySelector('.sessions-table button[aria-label="Pin Verify provider auth fallback"][aria-pressed="false"]') !== null`)
+      await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].find(button => button.textContent.trim() === 'Unpin' && !button.disabled).click()`)
+      await until(page, `!!([...document.querySelectorAll('dialog[open] button')].find(button => button.textContent.trim() === 'Pin' && !button.disabled))`)
       expect(await page.evaluate(`window.requestLog.filter(item => item.operation === 'session.pin' || item.operation === 'session.unpin').map(item => item.operation)`)).toEqual(["session.pin", "session.unpin"])
       await page.setViewport(390, 844)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1`)
@@ -575,10 +578,12 @@ describe("quiet workspace", () => {
     try {
       await page.setViewport(1440, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&acceptedPreview=1&pinFailure=1`)
-      await until(page, `document.querySelector('.sessions-table__row button[aria-label="Pin Verify provider auth fallback"]') !== null`)
-      await page.evaluate(`document.querySelector('.sessions-table__row button[aria-label="Pin Verify provider auth fallback"]').click()`)
-      await until(page, `document.querySelector('.session-pin__error')?.textContent.includes('Pinning denied')`)
-      expect(await page.evaluate(`document.querySelector('.sessions-table__row button[aria-label="Pin Verify provider auth fallback"]').getAttribute('aria-pressed')`)).toBe("false")
+      await until(page, `document.querySelector('.sessions-table__row button[aria-label="Manage Verify provider auth fallback"]') !== null`)
+      await page.evaluate(`document.querySelector('.sessions-table__row button[aria-label="Manage Verify provider auth fallback"]').click()`)
+      await until(page, `[...document.querySelectorAll('dialog[open] button')].some(button => button.textContent.trim() === 'Pin')`)
+      await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].find(button => button.textContent.trim() === 'Pin').click()`)
+      await until(page, `document.querySelector('dialog[open]')?.textContent.includes('Pinning denied')`)
+      expect(await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].some(button => button.textContent.trim() === 'Pin')`)).toBe(true)
       expect(await page.evaluate(`window.requestLog.filter(item => item.operation === 'session.pin' || item.operation === 'session.unpin').map(item => item.operation)`)).toEqual(["session.pin"])
     } finally { await page.close() }
   }, 30_000)

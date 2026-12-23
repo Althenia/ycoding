@@ -1050,9 +1050,9 @@ fn receipt_does_not_satisfy_the_matching_pong_deadline() {
             .is_empty()
     );
     assert_eq!(server.stats().handed_bytes[3], 0);
-    assert_eq!(server.next_deadline(), Some(50_001));
+    assert_eq!(server.next_deadline(), Some(50_002));
     assert!(
-        matches!(server.advance(50_001).as_slice(), [Decision::Closed(close)] if close.category == ProtocolError::Limit)
+        matches!(server.advance(50_002).as_slice(), [Decision::Closed(close)] if close.category == ProtocolError::Limit)
     );
 }
 

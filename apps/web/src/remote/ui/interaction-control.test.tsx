@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { renderToString } from "solid-js/web"
 import type { InteractionView } from "../interaction-control"
-import { InteractionControl } from "./interaction-control"
+import { IdleControlPill, InteractionControl } from "./interaction-control"
 
 const generation = "cf3aa01e-85ca-42fd-af3a-dd706075cb34"
 const view = (busy?: InteractionView["busy"]): InteractionView => ({
@@ -179,4 +179,18 @@ test("Mac takeover has one explicit recovery pair and revocation leaves only Sto
   expect(button(revoked, "Stop control")).toContain('aria-disabled="false"')
   expect(revoked).not.toContain('aria-label="Send correction"')
   expect(revoked).toContain("Recheck access")
+})
+
+test("without a control grant the idle pill asks YCoding in this Session and offers no control action", () => {
+  const html = renderToString(() => <IdleControlPill onSend={async () => true} onClose={() => {}} />)
+  expect(html).toContain('placeholder="Ask YCoding…"')
+  expect(button(html, "Send to this Session")).toContain("disabled")
+  expect(html).toContain('aria-label="Close Live Control"')
+  expect(html).not.toContain("Stop control")
+})
+
+test("the idle pill names missing Mac access and offers Settings", () => {
+  const html = renderToString(() => <IdleControlPill onSend={async () => true} onClose={() => {}} missingCapabilities={["screenRecording"]} onOpenSettings={() => {}} />)
+  expect(html).toContain("Mac access is off: Screen Recording")
+  expect(html).toContain("Open Settings")
 })

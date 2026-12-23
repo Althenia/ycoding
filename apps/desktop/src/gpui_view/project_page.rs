@@ -1,4 +1,8 @@
+mod create;
+mod members_v3;
 mod overview;
+mod settings_v3;
+mod v3;
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -64,31 +68,31 @@ fn page_copy(target: Option<ProjectScreenTarget>) -> PageCopy {
             empty_body: "Group a master Session with worker Sessions across repositories to coordinate progress and approvals.",
         },
         Some(ProjectScreenTarget::NewProject) => PageCopy {
-            eyebrow: "Coordination · New project",
+            eyebrow: "Project coordination",
             title: "New project",
             empty_title: "No projects",
             empty_body: "Name a project and choose a directory for its master Session.",
         },
         Some(ProjectScreenTarget::Home) => PageCopy {
-            eyebrow: "Coordination · Project Home",
+            eyebrow: "Project coordination",
             title: "Project Home",
             empty_title: "No project yet",
             empty_body: "Create a project to inspect its outcome, next step, priorities, inbox, and recorded decisions.",
         },
         Some(ProjectScreenTarget::Members) => PageCopy {
-            eyebrow: "Coordination · Project members",
+            eyebrow: "Project coordination",
             title: "Project members",
             empty_title: "No project yet",
             empty_body: "Create a project to attach existing Sessions, start new members, or manage the Master.",
         },
         Some(ProjectScreenTarget::Settings) => PageCopy {
-            eyebrow: "Coordination · Project settings",
+            eyebrow: "Project coordination",
             title: "Project settings",
             empty_title: "No project yet",
             empty_body: "Create a project to configure concurrency, delegation rules, and notification recipients.",
         },
         Some(ProjectScreenTarget::SwarmBoard) => PageCopy {
-            eyebrow: "Coordination · Swarm board",
+            eyebrow: "Project coordination",
             title: "Swarm board",
             empty_title: "No project yet",
             empty_body: "Create a project to inspect Swarm board lanes, owners, handoffs, and pending requests.",
@@ -214,7 +218,11 @@ impl RenderOnce for Page {
         } else {
             current_target
         };
-        let copy = page_copy(effective_target);
+        let copy = page_copy(if v3::covers(current_target) && !open && !show_overview {
+            current_target
+        } else {
+            effective_target
+        });
         let refresh = {
             let submit = submit.clone();
             desk::pill(
@@ -249,6 +257,62 @@ impl RenderOnce for Page {
             .when(!ready, |button| button.opacity(0.55))
         };
         let short = window.viewport_size().height <= px(725.);
+        let subpage = v3::covers(current_target)
+            || !matches!(effective_target, None | Some(ProjectScreenTarget::Overview));
+        let displayable = crate::view::displayable_at(&state.projects, &state.connection);
+        let reconnecting = matches!(displayable, Some((_, None)));
+        let failure = state.project_changes.failure.as_deref().map(|text| {
+            div()
+                .id("project-change-failure")
+                .debug_selector(|| "project-change-failure".into())
+                .role(Role::Alert)
+                .text_size(px(12.))
+                .text_color(rgb(palette.danger_ink))
+                .child(crate::view::safe_text(text))
+        });
+        let stop = state
+            .project_changes
+            .stoppable
+            .clone()
+            .filter(|_| {
+                state
+                    .project_changes
+                    .failure
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Stop and remove"))
+            })
+            .zip(state.connection.revision().filter(|_| !state.project_busy))
+            .map(|((project, session_id), revision)| {
+                let send = submit.clone();
+                desk::pill(
+                    "project-stop-and-remove".into(),
+                    "Stop and remove",
+                    Tone::Quiet,
+                    32.,
+                    palette,
+                    Rc::new(move || {
+                        send(Intent::ChangeMember {
+                            revision,
+                            change: ui::MemberChange::StopAndDetach {
+                                project: project.clone(),
+                                session_id: session_id.clone(),
+                            },
+                        });
+                    }),
+                )
+            });
+        let held = reconnecting.then(|| {
+            div()
+                .id("project-reconnecting")
+                .debug_selector(|| "project-reconnecting".into())
+                .role(Role::Status)
+                .aria_label("Reconnecting. Project changes are off.")
+                .text_size(px(12.))
+                .text_color(rgb(palette.warning_ink))
+                .child("Reconnecting")
+        });
+        let more = window.use_keyed_state("projects-more-open", cx, |_, _| false);
+        let more_open = *more.read(cx);
         let head = div()
             .flex()
             .flex_wrap()
@@ -276,17 +340,41 @@ impl RenderOnce for Page {
                     .flex_none()
                     .items_center()
                     .gap_4()
-                    .child(refresh)
-                    .child(new_project),
+                    .children(held)
+                    .when(subpage, |actions| {
+                        let more = more.clone();
+                        actions.child(
+                            desk::pill_with_context(
+                                "projects-more".into(),
+                                "⌘",
+                                Tone::Quiet,
+                                32.,
+                                palette,
+                                Rc::new(move |cx| {
+                                    more.update(cx, |open, cx| {
+                                        *open = !*open;
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .aria_label("More"),
+                        )
+                    })
+                    .when(!subpage || more_open, |actions| {
+                        actions.child(refresh).child(new_project)
+                    }),
             );
         let form = open.then(|| {
-            if ready {
-                create_form(&state, &submit, &creating, palette, window, cx).into_any_element()
+            if ready || displayable.is_some() {
+                let shown = (active_target.clone(), view_mode.clone());
+                create::create_form(&state, &submit, &creating, shown, palette, window, cx)
+                    .into_any_element()
             } else {
                 disconnected_create_card(&creating, palette).into_any_element()
             }
         });
         let body = match crate::view::displayable_at(&state.projects, &state.connection) {
+            _ if open => div().into_any_element(),
             Some((projects, revision)) if !projects.is_empty() && show_overview => {
                 overview::render(
                     overview::OverviewContext {
@@ -313,7 +401,7 @@ impl RenderOnce for Page {
                         *slot = Some(applied);
                     });
                 }
-                register(
+                let full = register(
                     &state,
                     projects,
                     revision,
@@ -323,8 +411,66 @@ impl RenderOnce for Page {
                     palette,
                     window,
                     cx,
-                )
-                .into_any_element()
+                );
+                let shown_revision = revision.or(match &state.projects {
+                    ui::Read::Ready(read) => Some(read.revision),
+                    _ => None,
+                });
+                match (
+                    current_target.filter(|_| v3::covers(current_target) && !more_open),
+                    crate::project_home::selected_group(&state, projects),
+                    shown_revision,
+                ) {
+                    (Some(screen), Some(project), Some(revision)) => {
+                        let change = state
+                            .connection
+                            .revision()
+                            .filter(|current| *current == revision && !state.project_busy);
+                        let adding = window.use_keyed_state(
+                            SharedString::from(format!("project-v3-adding-{}", project.id)),
+                            cx,
+                            |_, _| None,
+                        );
+                        let add_panel = members_v3::add_panel(
+                            &state, project, change, &adding, &submit, palette, window, cx,
+                        );
+                        let inbox_open = window.use_keyed_state(
+                            SharedString::from(format!("project-v3-inbox-{}", project.id)),
+                            cx,
+                            |_, _| false,
+                        );
+                        let show_inbox = *inbox_open.read(cx);
+                        let settings_panel = (screen == ProjectScreenTarget::Settings).then(|| {
+                            settings_v3::panel(
+                                &state,
+                                project,
+                                change,
+                                &active_target,
+                                &submit,
+                                palette,
+                                window,
+                                cx,
+                            )
+                        });
+                        v3::Subpage {
+                            state: &state,
+                            project,
+                            revision,
+                            change,
+                            active_target: &active_target,
+                            submit: &submit,
+                            palette,
+                            adding,
+                            add_panel,
+                            inbox_open,
+                            show_inbox,
+                            settings_panel,
+                        }
+                        .render(screen)
+                        .into_any_element()
+                    }
+                    _ => full.into_any_element(),
+                }
             }
             Some(_) => empty_state(copy, effective_target, &creating, &active_target, palette),
             None => match &state.projects {
@@ -345,6 +491,8 @@ impl RenderOnce for Page {
             .pt(px(if short { 8. } else { 24. }))
             .pb(px(if short { 8. } else { 16. }))
             .child(head)
+            .children(failure)
+            .children(stop)
             .children(form)
             .child(body)
     }
@@ -460,13 +608,14 @@ fn create_intent(
     name: &str,
     directory: &str,
     outcome: &str,
+    master_session_id: Option<&str>,
 ) -> Result<Intent, &'static str> {
     let revision = revision.ok_or("Connect to a machine before creating a Project.")?;
     let (name, directory) = (name.trim(), directory.trim());
     if name.is_empty() {
         return Err("Enter a project name.");
     }
-    if directory.is_empty() {
+    if directory.is_empty() && master_session_id.is_none() {
         return Err("Enter a directory for the master Session.");
     }
     let outcome = crate::members::parse_project_outcome(outcome)?;
@@ -475,6 +624,7 @@ fn create_intent(
         name: name.to_owned(),
         directory: directory.to_owned(),
         outcome,
+        master_session_id: master_session_id.map(str::to_owned),
     })
 }
 
@@ -604,171 +754,6 @@ fn change_master_intent(
         concurrency: None,
         delegated_decisions: None,
     })
-}
-
-fn create_form(
-    state: &ui::State,
-    submit: &Rc<dyn Fn(Intent)>,
-    creating: &Entity<bool>,
-    palette: ShellPalette,
-    window: &mut Window,
-    cx: &mut App,
-) -> Stateful<Div> {
-    let key = format!("projects-create-{}", state.connection.generation);
-    let texts = window.use_keyed_state(SharedString::from(key.clone()), cx, |_, _| {
-        [(); 3].map(|()| Rc::new(RefCell::new(String::new())))
-    });
-    let texts = texts.read(cx).clone();
-    let error_state =
-        window.use_keyed_state(SharedString::from(format!("{key}-error")), cx, |_, _| {
-            Option::<String>::None
-        });
-    let error = error_state.read(cx).clone();
-    let mut fields = div().flex().flex_wrap().items_end().gap_3();
-    for (index, (slug, label)) in [("name", "Project name"), ("directory", "Directory")]
-        .into_iter()
-        .enumerate()
-    {
-        fields = fields.child(
-            div()
-                .id(format!("projects-create-{slug}"))
-                .debug_selector(move || format!("projects-create-{slug}"))
-                .child(super::usage_page::field(
-                    format!("{key}-{slug}"),
-                    label,
-                    if index == 0 { 240. } else { 360. },
-                    texts[index].clone(),
-                    None,
-                    window,
-                    cx,
-                )),
-        );
-    }
-    let outcome_field = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .id("projects-create-outcome")
-                .debug_selector(|| "projects-create-outcome".into())
-                .child(super::usage_page::field(
-                    format!("{key}-outcome"),
-                    "Project outcome (optional)",
-                    560.,
-                    texts[2].clone(),
-                    None,
-                    window,
-                    cx,
-                )),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(rgb(palette.secondary_ink))
-                .child(
-                    "Shown on Project Home as inert metadata. Does not create a task, Goal, permission, or prompt.",
-                ),
-        );
-    let connected_revision = state.connection.revision();
-    let busy = state.project_busy;
-    let catalog_stale = state.project_home.catalog_error.is_some();
-    let editable = connected_revision.filter(|_| !busy && !catalog_stale);
-    let create = {
-        let submit = submit.clone();
-        let creating = creating.clone();
-        let texts = texts.clone();
-        let error_state = error_state.clone();
-        desk::pill_with_context(
-            "projects-create".into(),
-            "Create project",
-            Tone::Primary,
-            32.,
-            palette,
-            Rc::new(move |cx| {
-                let [name, directory, outcome] = texts.each_ref().map(|text| text.borrow().clone());
-                let blocked = if connected_revision.is_none() {
-                    Some("Connect to a machine before creating a Project.")
-                } else if busy {
-                    Some("Wait for the current Project change to finish.")
-                } else if catalog_stale {
-                    Some("Refresh Projects before creating a new Project.")
-                } else {
-                    None
-                };
-                let intent = match blocked {
-                    Some(msg) => Err(msg),
-                    None => create_intent(editable, &name, &directory, &outcome),
-                };
-                let intent = match intent {
-                    Ok(intent) => intent,
-                    Err(msg) => {
-                        error_state.update(cx, |slot, cx| {
-                            *slot = Some(msg.to_owned());
-                            cx.notify();
-                        });
-                        return;
-                    }
-                };
-                error_state.update(cx, |slot, _| *slot = None);
-                submit(intent);
-                creating.update(cx, |open, cx| {
-                    *open = false;
-                    cx.notify();
-                });
-            }),
-        )
-        .when(editable.is_none(), |button| button.opacity(0.55))
-    };
-    let cancel = {
-        let creating = creating.clone();
-        let error_state = error_state.clone();
-        desk::pill_with_context(
-            "projects-create-cancel".into(),
-            "Cancel",
-            Tone::Quiet,
-            32.,
-            palette,
-            Rc::new(move |cx| {
-                error_state.update(cx, |slot, _| *slot = None);
-                creating.update(cx, |open, cx| {
-                    *open = false;
-                    cx.notify();
-                })
-            }),
-        )
-    };
-    desk::sheet_card(palette)
-        .debug_selector(|| "projects-create-form".into())
-        .id("projects-create-form")
-        .role(Role::Group)
-        .aria_label("New project")
-        .gap_3()
-        .p_5()
-        .child(desk::stat_label("New project", palette))
-        .child(
-            div()
-                .text_size(px(13.))
-                .line_height(px(20.))
-                .text_color(rgb(palette.secondary_ink))
-                .child(
-                    "Name it, choose the directory for its master Session, and optionally note the project outcome.",
-                ),
-        )
-        .child(fields)
-        .child(outcome_field)
-        .when_some(error, |card, text| {
-            card.child(
-                div()
-                    .id("projects-create-error")
-                    .role(Role::Alert)
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.danger_ink))
-                    .child(text),
-            )
-        })
-        .child(div().flex().gap_2().child(create).child(cancel))
 }
 
 pub(super) fn message(text: &str, palette: ShellPalette) -> AnyElement {
@@ -961,6 +946,7 @@ fn register(
     });
     let list_column = div()
         .id("projects-register")
+        .debug_selector(|| "projects-register".into())
         .role(Role::List)
         .aria_label("Projects")
         .w(if window.viewport_size().width < px(1200.) {
@@ -2114,18 +2100,15 @@ fn project_settings(
     let editable = revision.filter(|_| !busy);
     let error_state = window.use_keyed_state(
         SharedString::from(format!(
-            "project-settings-error-{}-{}-{}",
-            state.connection.generation, project.id, project.revision
+            "project-settings-error-{}-{}",
+            project.id, project.revision
         )),
         cx,
         |_, _| Option::<String>::None,
     );
     let error = error_state.read(cx).clone();
 
-    let name_key = format!(
-        "project-settings-name-{}-{}-{}",
-        state.connection.generation, project.id, project.revision
-    );
+    let name_key = format!("project-settings-name-{}-{}", project.id, project.revision);
     let initial_name = project.name.clone();
     let name_buf = window
         .use_keyed_state(SharedString::from(name_key.clone()), cx, |_, _| {
@@ -2146,8 +2129,8 @@ fn project_settings(
         u8::from(loaded.categories.contains(&DecisionCategory::Review)),
     );
     let limit_key = format!(
-        "project-settings-limit-{}-{}-{}-{settings_signature}",
-        state.connection.generation, project.id, project.revision
+        "project-settings-limit-{}-{}-{settings_signature}",
+        project.id, project.revision
     );
     let initial_limit = loaded
         .concurrency
@@ -2161,8 +2144,8 @@ fn project_settings(
         .clone();
 
     let cats_key = format!(
-        "project-settings-cats-{}-{}-{}-{settings_signature}",
-        state.connection.generation, project.id, project.revision
+        "project-settings-cats-{}-{}-{settings_signature}",
+        project.id, project.revision
     );
     let initial_cats = loaded.categories.clone();
     let cats_state = window.use_keyed_state(SharedString::from(cats_key), cx, |_, _| {
@@ -2751,30 +2734,21 @@ fn project_sessions(
                     .when(revision.is_none(), |button| button.opacity(0.55))
                 })
         });
-    let attach_key = format!(
-        "project-attach-{}-{}",
-        state.connection.generation, project.id
-    );
+    let attach_key = format!("project-attach-{}", project.id);
     let attach_text = window
         .use_keyed_state(SharedString::from(attach_key.clone()), cx, |_, _| {
             Rc::new(RefCell::new(String::new()))
         })
         .read(cx)
         .clone();
-    let new_dir_key = format!(
-        "project-new-dir-{}-{}",
-        state.connection.generation, project.id
-    );
+    let new_dir_key = format!("project-new-dir-{}", project.id);
     let new_dir_text = window
         .use_keyed_state(SharedString::from(new_dir_key.clone()), cx, |_, _| {
             Rc::new(RefCell::new(String::new()))
         })
         .read(cx)
         .clone();
-    let new_title_key = format!(
-        "project-new-title-{}-{}",
-        state.connection.generation, project.id
-    );
+    let new_title_key = format!("project-new-title-{}", project.id);
     let new_title_text = window
         .use_keyed_state(SharedString::from(new_title_key.clone()), cx, |_, _| {
             Rc::new(RefCell::new(String::new()))
@@ -2782,10 +2756,7 @@ fn project_sessions(
         .read(cx)
         .clone();
     let member_error_state = window.use_keyed_state(
-        SharedString::from(format!(
-            "project-member-error-{}-{}",
-            state.connection.generation, project.id
-        )),
+        SharedString::from(format!("project-member-error-{}", project.id)),
         cx,
         |_, _| Option::<String>::None,
     );
@@ -2851,70 +2822,86 @@ fn project_sessions(
                         ))
                 }))
         });
-    let member_controls = revision.filter(|_| !busy).map(|revision| {
+    let member_change = revision.filter(|_| !busy);
+    let member_controls = Some({
         let attach_send = submit.clone();
         let attach_project = project.id.clone();
         let attach_buf = attach_text.clone();
         let attach_err = member_error_state.clone();
-        let attach_btn = desk::pill_with_context(
-            format!("project-attach-submit-{}", project.id),
-            "Attach session",
-            Tone::Quiet,
-            32.,
-            palette,
-            Rc::new(move |cx| {
-                let session_id = attach_buf.borrow().trim().to_owned();
-                if session_id.is_empty() {
-                    attach_err.update(cx, |slot, cx| {
-                        *slot = Some("Enter a Session ID to attach.".to_owned());
-                        cx.notify();
+        let attach_id = format!("project-attach-submit-{}", project.id);
+        let attach_btn = match member_change {
+            Some(revision) => desk::pill_with_context(
+                attach_id,
+                "Attach session",
+                Tone::Quiet,
+                32.,
+                palette,
+                Rc::new(move |cx| {
+                    let session_id = attach_buf.borrow().trim().to_owned();
+                    if session_id.is_empty() {
+                        attach_err.update(cx, |slot, cx| {
+                            *slot = Some("Enter a Session ID to attach.".to_owned());
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    attach_err.update(cx, |slot, _| *slot = None);
+                    attach_send(Intent::ChangeMember {
+                        revision,
+                        change: ui::MemberChange::Attach {
+                            project: attach_project.clone(),
+                            session_id,
+                        },
                     });
-                    return;
-                }
-                attach_err.update(cx, |slot, _| *slot = None);
-                attach_send(Intent::ChangeMember {
-                    revision,
-                    change: ui::MemberChange::Attach {
-                        project: attach_project.clone(),
-                        session_id,
-                    },
-                });
-            }),
-        );
+                }),
+            ),
+            None => crate::gpui_view::disabled_button(
+                attach_id,
+                "Attach session",
+                "Attach session".into(),
+            )
+            .opacity(0.55),
+        };
         let new_send = submit.clone();
         let new_project = project.id.clone();
         let new_project_revision = project.revision;
         let new_dir_buf = new_dir_text.clone();
         let new_title_buf = new_title_text.clone();
         let new_err = member_error_state.clone();
-        let new_btn = desk::pill_with_context(
-            format!("project-new-member-submit-{}", project.id),
-            "New member",
-            Tone::Primary,
-            32.,
-            palette,
-            Rc::new(move |cx| {
-                let directory = new_dir_buf.borrow().trim().to_owned();
-                if directory.is_empty() {
-                    new_err.update(cx, |slot, cx| {
-                        *slot = Some("Enter a directory for the new member Session.".to_owned());
-                        cx.notify();
+        let new_id = format!("project-new-member-submit-{}", project.id);
+        let new_btn = match member_change {
+            Some(revision) => desk::pill_with_context(
+                new_id,
+                "New member",
+                Tone::Primary,
+                32.,
+                palette,
+                Rc::new(move |cx| {
+                    let directory = new_dir_buf.borrow().trim().to_owned();
+                    if directory.is_empty() {
+                        new_err.update(cx, |slot, cx| {
+                            *slot =
+                                Some("Enter a directory for the new member Session.".to_owned());
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    new_err.update(cx, |slot, _| *slot = None);
+                    let title = new_title_buf.borrow().trim().to_owned();
+                    new_send(Intent::ChangeMember {
+                        revision,
+                        change: ui::MemberChange::New {
+                            project: new_project.clone(),
+                            project_revision: new_project_revision,
+                            directory,
+                            title: (!title.is_empty()).then_some(title),
+                        },
                     });
-                    return;
-                }
-                new_err.update(cx, |slot, _| *slot = None);
-                let title = new_title_buf.borrow().trim().to_owned();
-                new_send(Intent::ChangeMember {
-                    revision,
-                    change: ui::MemberChange::New {
-                        project: new_project.clone(),
-                        project_revision: new_project_revision,
-                        directory,
-                        title: (!title.is_empty()).then_some(title),
-                    },
-                });
-            }),
-        );
+                }),
+            ),
+            None => crate::gpui_view::disabled_button(new_id, "New member", "New member".into())
+                .opacity(0.55),
+        };
         div()
             .flex()
             .flex_col()
@@ -3387,69 +3374,97 @@ mod tests {
     #[test]
     fn create_intent_needs_a_revision_a_name_and_a_directory() {
         assert_eq!(
-            create_intent(Some(5), "  Release train ", " /synthetic/release ", ""),
+            create_intent(
+                Some(5),
+                "  Release train ",
+                " /synthetic/release ",
+                "",
+                None
+            ),
             Ok(Intent::CreateProject {
                 revision: 5,
                 name: "Release train".into(),
                 directory: "/synthetic/release".into(),
                 outcome: None,
+                master_session_id: None,
             })
         );
-        assert!(create_intent(None, "Build", "/synthetic", "").is_err());
-        assert!(create_intent(Some(5), "  ", "/synthetic", "").is_err());
-        assert!(create_intent(Some(5), "Build", "", "").is_err());
+        assert!(create_intent(None, "Build", "/synthetic", "", None).is_err());
+        assert!(create_intent(Some(5), "  ", "/synthetic", "", None).is_err());
+        assert!(create_intent(Some(5), "Build", "", "", None).is_err());
+    }
+
+    #[test]
+    fn choosing_an_existing_master_sends_it_and_needs_no_directory() {
+        assert_eq!(
+            create_intent(Some(5), "Release", "", "", Some("ses_plan")),
+            Ok(Intent::CreateProject {
+                revision: 5,
+                name: "Release".into(),
+                directory: String::new(),
+                outcome: None,
+                master_session_id: Some("ses_plan".into()),
+            })
+        );
     }
 
     #[test]
     fn create_intent_validates_optional_utf16_outcome() {
         assert_eq!(
-            create_intent(Some(5), "Release", "/synthetic/release", "   \n "),
+            create_intent(Some(5), "Release", "/synthetic/release", "   \n ", None),
             Ok(Intent::CreateProject {
                 revision: 5,
                 name: "Release".into(),
                 directory: "/synthetic/release".into(),
                 outcome: None,
+                master_session_id: None,
             })
         );
         assert_eq!(
-            create_intent(Some(5), "Release", "/synthetic/release", " \u{feff} "),
+            create_intent(Some(5), "Release", "/synthetic/release", " \u{feff} ", None),
             Ok(Intent::CreateProject {
                 revision: 5,
                 name: "Release".into(),
                 directory: "/synthetic/release".into(),
                 outcome: None,
+                master_session_id: None,
             })
         );
         assert_eq!(
-            create_intent(Some(5), "Release", "/synthetic/release", "\u{0085}"),
+            create_intent(Some(5), "Release", "/synthetic/release", "\u{0085}", None),
             Ok(Intent::CreateProject {
                 revision: 5,
                 name: "Release".into(),
                 directory: "/synthetic/release".into(),
                 outcome: Some("\u{0085}".into()),
+                master_session_id: None,
             })
         );
         let exact_utf16 = "😀".repeat(1000);
         assert_eq!(exact_utf16.encode_utf16().count(), 2000);
         assert_eq!(
-            create_intent(Some(5), "Release", "/synthetic/release", &exact_utf16),
+            create_intent(Some(5), "Release", "/synthetic/release", &exact_utf16, None),
             Ok(Intent::CreateProject {
                 revision: 5,
                 name: "Release".into(),
                 directory: "/synthetic/release".into(),
                 outcome: Some(exact_utf16.clone()),
+                master_session_id: None,
             })
         );
         let over_utf16 = format!("{exact_utf16}a");
         assert_eq!(over_utf16.chars().count(), 1001);
         assert_eq!(over_utf16.encode_utf16().count(), 2001);
-        assert!(create_intent(Some(5), "Release", "/synthetic/release", &over_utf16).is_err());
+        assert!(
+            create_intent(Some(5), "Release", "/synthetic/release", &over_utf16, None).is_err()
+        );
         assert!(
             create_intent(
                 Some(5),
                 "Release",
                 "/synthetic/release",
                 &format!(" {}", "a".repeat(2000)),
+                None
             )
             .is_err()
         );

@@ -229,6 +229,16 @@ export function usageRowNavigation(
   return undefined
 }
 
+export function usageTaskOwner(row: Pick<UsageReportRow, "owner">, deviceID?: string) {
+  const owner = row.owner
+  if (owner === undefined) return undefined
+  return {
+    sessionID: owner.sessionID,
+    name: owner.title || owner.sessionID,
+    href: owner.title !== undefined && isSessionID(owner.sessionID) ? sessionURL(owner.sessionID, deviceID) : undefined,
+  }
+}
+
 export const REPORT_PREPARING_SETTLE_DELAYS_MS: readonly number[] = [250, 750, 2000]
 
 export function nextPreparingSettleDelay(attempt: number): number | undefined {

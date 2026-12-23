@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
-import { Icon } from "../../ui/icon"
+import { Icon, type IconName } from "../../ui/icon"
 import { useRemote } from "../context"
 import type { FormAnswerView, ReviewItemView, ReviewReason, SessionView } from "../projection"
 import { permissionDisplay } from "../projection"
@@ -67,7 +67,6 @@ export function reviewClock(active: () => boolean) {
 export function ReviewBox(props: {
   readonly review: () => SessionView["review"]
   readonly onOpenSession: (sessionID: string) => void
-  readonly screenJump?: () => { readonly screen: number; readonly seq: number } | undefined
 }): JSX.Element {
   const remote = useRemote()
   const items = () => {
@@ -118,13 +117,6 @@ export function ReviewBox(props: {
     const screen = parseScreenHash(location.hash)
     if (screen) navigate(screen)
     onCleanup(onScreenEvent(navigate))
-  })
-  let handledJumpSeq = 0
-  createEffect(() => {
-    const pending = props.screenJump?.()
-    if (!pending || pending.seq === handledJumpSeq) return
-    handledJumpSeq = pending.seq
-    navigate(pending.screen)
   })
   createEffect(() => {
     const screen = jump()
@@ -224,9 +216,10 @@ export function ReviewBox(props: {
             const item = () => items().find((entry) => entry.itemID === id)
             return <Show when={item()}>{entry => <li>
               <button type="button" data-review-row={id} aria-pressed={selected() === id} onKeyDown={event => handleListKeyDown(event, index())} onClick={() => openRow(id, index())}>
-                <strong>{kindLabel[entry().kind]}</strong>
+                <Icon class="review-box__icon" name={kindIcon[entry().kind]} size={18} />
+                <span class="visually-hidden">{kindLabel[entry().kind]}: </span>
+                <strong>{reviewSummary(entry())}</strong>
                 <span>{attribution(entry())} · Waiting {formatElapsed(entry().created, now())}</span>
-                <span>{reviewSummary(entry())}</span>
               </button>
             </li>}</Show>
           }}</For></ul>
@@ -325,7 +318,7 @@ export function TeamReviewPage(props: {
     <section class="requests review-box" data-suite-surface="team-review" aria-label="Team review">
       <div class="request__actions">
         <button type="button" class="button button--secondary button--small" onClick={props.onOpenHistory}>Decision history</button>
-        <Show when={props.onViewDiff}>{(openDiff) => <button type="button" class="button button--ghost button--small" data-action="view-diff" onClick={openDiff()}>View diff</button>}</Show>
+        <Show when={props.onViewDiff}>{(openDiff) => <button type="button" class="button button--ghost button--small" data-action="view-diff" onClick={openDiff()}>Changes</button>}</Show>
         <Show when={items().length > 0}><span class="request__note">{items().length} waiting</span></Show>
       </div>
       <Show when={hasSession()} fallback={<p role="status">Select a Session to inspect pending review items.</p>}>
@@ -384,20 +377,22 @@ export function DecisionHistoryPage(props: {
   const filtered = createMemo(() => filterDecisionHistory(outcomes() ?? [], filter()))
   return (
     <section class="requests review-box" data-suite-surface="decision-history" aria-label="Decision history">
-      <div class="request__actions">
-        <button type="button" class="button button--secondary button--small" onClick={props.onOpenReview}>All requests</button>
-        <button type="button" class="button button--ghost button--small" aria-pressed={filter() === "all"} onClick={() => setFilter("all")}>All ({outcomes()?.length ?? 0})</button>
-        <button type="button" class="button button--ghost button--small" aria-pressed={filter() === "automatic"} onClick={() => setFilter("automatic")}>Automatic ({automaticCount()})</button>
-        <button type="button" class="button button--ghost button--small" aria-pressed={filter() === "manual"} onClick={() => setFilter("manual")}>Manual ({manualCount()})</button>
-      </div>
       <Show when={hasSession()} fallback={<p role="status">Select a Session to inspect recorded guardrail decisions.</p>}>
         <p class="request__note">Guardrail decisions for this Session</p>
         <Show when={outcomes() !== undefined} fallback={<p role="status">Guardrail decisions have not been read yet.</p>}>
           <Show when={filtered().length > 0} fallback={<p>{outcomes()!.length === 0 ? "No recorded guardrail decisions." : `No ${filter()} guardrail decisions.`}</p>}>
-            <GuardrailDecisionRows decisions={filtered()} />
+            <GuardrailDecisionRows decisions={filtered()} list />
           </Show>
         </Show>
       </Show>
+      <details class="preferences__more"><summary>More</summary>
+        <div class="request__actions">
+          <button type="button" class="button button--secondary button--small" onClick={props.onOpenReview}>All requests</button>
+          <button type="button" class="button button--ghost button--small" aria-pressed={filter() === "all"} onClick={() => setFilter("all")}>All ({outcomes()?.length ?? 0})</button>
+          <button type="button" class="button button--ghost button--small" aria-pressed={filter() === "automatic"} onClick={() => setFilter("automatic")}>Automatic ({automaticCount()})</button>
+          <button type="button" class="button button--ghost button--small" aria-pressed={filter() === "manual"} onClick={() => setFilter("manual")}>Manual ({manualCount()})</button>
+        </div>
+      </details>
     </section>
   )
 }
@@ -537,6 +532,14 @@ const kindLabel: Readonly<Record<ReviewItemView["kind"], string>> = {
   guardrail: "Guardrail review",
   permission: "Permission request",
   recovery: "Restart recovery",
+}
+
+const kindIcon: Readonly<Record<ReviewItemView["kind"], IconName>> = {
+  question: "help",
+  subagent_question: "help",
+  guardrail: "shield",
+  permission: "folder",
+  recovery: "reset",
 }
 
 const reasonLabel: Readonly<Record<ReviewReason, string>> = {

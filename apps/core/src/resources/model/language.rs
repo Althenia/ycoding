@@ -24,8 +24,8 @@ pub fn from_language(
     );
     let (settings, body) = projection(info, package);
     let mut defaults = Defaults {
-        context_limit: Some(info.limit.context.get() as f64),
-        output_limit: Some(info.limit.output.get() as f64),
+        context_limit: (info.limit.context.get() > 0).then(|| info.limit.context.get() as f64),
+        output_limit: (info.limit.output.get() > 0).then(|| info.limit.output.get() as f64),
         provider_options: settings.map(|settings| object(&[(key, JsonValue::Object(settings))])),
         ..Defaults::default()
     };

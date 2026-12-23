@@ -84,6 +84,8 @@ pub(super) struct PendingOpen {
     action: Option<Action>,
 }
 
+const CONTEXT_SOURCE: &str = "Source";
+
 impl PendingOpen {
     pub(super) fn begin_page_intent(&mut self, target: Page, current: Page) {
         self.awaiting_chat = target == Page::Chat && current != Page::Chat;
@@ -323,8 +325,10 @@ impl Desktop {
         };
         if objective.is_empty() {
             self.handle_companion(Action::Show(Tab::Context), window, cx);
-            if !self.companion.expanded.contains(&POLICY_TITLE) {
-                self.companion.expanded.push(POLICY_TITLE);
+            for key in [CONTEXT_MORE, POLICY_TITLE] {
+                if !self.companion.expanded.contains(&key) {
+                    self.companion.expanded.push(key);
+                }
             }
             self.companion.context_scroll.scroll_to_bottom();
             return;
@@ -1014,6 +1018,7 @@ impl Desktop {
                 None
             }
             Action::SelectContextSource(source) => {
+                self.companion.expanded.retain(|key| *key != CONTEXT_SOURCE);
                 self.companion.pending_child = false;
                 self.companion.pending_compaction = false;
                 self.companion.selected_job = None;
@@ -1683,7 +1688,20 @@ impl Desktop {
 
     fn companion_review(&mut self, window: &mut Window, cx: &mut App) -> Div {
         let palette = self.window_palette(window);
-        let mut body = column().child(panels::caps("Decision queue", palette));
+        let mut body = column()
+            .child(
+                shell::text_action(
+                    self.button(
+                        "companion-team-review",
+                        "Team review",
+                        None,
+                        super::Action::OpenScreen(88),
+                    ),
+                    palette,
+                )
+                .px_0(),
+            )
+            .child(panels::caps("Decision queue", palette));
         let requests = match &self.state.chat.requests {
             Read::Unavailable => return body.child("Reviews unavailable."),
             Read::Loading => return body.child("Loading reviews…"),
@@ -1794,6 +1812,24 @@ impl Desktop {
         palette: presentation::ShellPalette,
     ) -> Div {
         let running = tab == Tab::Running;
+        let failed = matches!(
+            data,
+            Some(Snapshot {
+                activity: Read::Failed(_),
+                ..
+            })
+        );
+        let refresh = || {
+            shell::text_action(
+                self.companion_button(
+                    "refresh-companion-activity",
+                    "Refresh",
+                    None,
+                    Action::Refresh,
+                ),
+                palette,
+            )
+        };
         let heading = div()
             .scene_probe("companion-activity-heading")
             .flex()
@@ -1827,7 +1863,9 @@ impl Desktop {
                         div()
                             .scene_probe("companion-reconnecting")
                             .id("companion-reconnecting")
-                            .min_h(px(presentation::tokens::CONTROL_SMALL))
+                            .when(running || failed, |status| {
+                                status.min_h(px(presentation::tokens::CONTROL_SMALL))
+                            })
                             .flex()
                             .items_center()
                             .role(Role::Status)
@@ -1836,20 +1874,7 @@ impl Desktop {
                             .child("Reconnecting · Last confirmed"),
                     )
                 },
-                |row| {
-                    row.child(
-                        shell::text_action(
-                            self.companion_button(
-                                "refresh-companion-activity",
-                                "Refresh",
-                                None,
-                                Action::Refresh,
-                            ),
-                            palette,
-                        )
-                        .flex_none(),
-                    )
-                },
+                |row| row.when(running || failed, |row| row.child(refresh().flex_none())),
             );
         let mut body = if running {
             column().gap_2().px_3().pt_1().pb(px(16.))
@@ -2151,6 +2176,11 @@ impl Desktop {
                 ))
             }
         }
+        if running {
+            for (id, label, target) in RUNNING_LINKS {
+                body = body.child(ops_link(&self.sender, id, label, target, palette));
+            }
+        }
         if !running && let Some(id) = &self.companion.shell {
             body = body
                 .child(panels::caps("Shell output", palette))
@@ -2242,10 +2272,20 @@ impl Desktop {
                 _ => body = body.child(status("Reading shell output…", false)),
             }
         }
-        if !running && let Some(Read::Ready(activity)) = data.map(|data| &data.activity) {
-            body = self.loaded_children(body, activity);
+        let mut extra = column().gap(px(11.));
+        if !running
+            && !failed
+            && !matches!(
+                self.state.connection.phase,
+                ui::ConnectionPhase::Reconnecting
+            )
+        {
+            extra = extra.child(refresh().px_0());
         }
-        body = body.child(
+        if !running && let Some(Read::Ready(activity)) = data.map(|data| &data.activity) {
+            extra = self.loaded_children(extra, activity);
+        }
+        extra = extra.child(
             div()
                 .flex()
                 .flex_wrap()
@@ -2270,13 +2310,18 @@ impl Desktop {
         match data.map(|data| &data.bridges) {
             Some(Read::Ready(sections)) => {
                 for section in sections {
-                    body = self.companion_section(body, section, false);
+                    extra = self.companion_section(extra, section, false);
                 }
             }
-            Some(Read::Failed(error)) => body = body.child(status(error, true)),
-            Some(Read::Unavailable) => body = body.child("Bridge status unavailable."),
-            _ => body = body.child(status("Reading bridge status…", false)),
+            Some(Read::Failed(error)) => extra = extra.child(status(error, true)),
+            Some(Read::Unavailable) => extra = extra.child("Bridge status unavailable."),
+            _ => extra = extra.child(status("Reading bridge status…", false)),
         }
+        body = body.child(super::settings_pages::PrefMore::new(
+            "activity-more",
+            vec![extra.into_any_element()],
+            palette,
+        ));
         body.when(self.state.connection.revision().is_none(), |body| {
             body.child(view::connection_status(&self.state.connection))
         })
@@ -2333,6 +2378,59 @@ impl Desktop {
         }
     }
 
+    fn context_footer(
+        &self,
+        cache: Option<&crate::companion::StepCache>,
+        cost: &str,
+        palette: presentation::ShellPalette,
+    ) -> gpui::Stateful<Div> {
+        let hit = cache.and_then(|cache| cache.hit_tenths).map_or_else(
+            || "No cache data yet".to_owned(),
+            |tenths| format!("{}.{}%", tenths / 10, tenths % 10),
+        );
+        column()
+            .id("companion-context-footer")
+            .scene_probe("companion-context-footer")
+            .debug_selector(|| "companion-context-footer".into())
+            .border_t_1()
+            .border_color(rgb(palette.subtle))
+            .pt_2()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_3()
+                    .child(footer_value(
+                        "companion-context-cache-hit",
+                        "Cache hit",
+                        &hit,
+                        palette,
+                    ))
+                    .child(footer_value(
+                        "companion-context-session-cost",
+                        "Session cost",
+                        cost,
+                        palette,
+                    ))
+                    .child(ops_link(
+                        &self.sender,
+                        "companion-context-usage",
+                        "Usage ↗",
+                        shell::OpsNavTarget::Usage,
+                        palette,
+                    )),
+            )
+            .child(ops_link(
+                &self.sender,
+                "companion-context-compare",
+                "Compare subagents",
+                shell::OpsNavTarget::Subagents,
+                palette,
+            ))
+    }
+
     fn more_activity(&self, mut body: Div, data: &Snapshot) -> Div {
         if let Read::Failed(error) = &data.more {
             body = body.child(status(error, true));
@@ -2361,10 +2459,11 @@ impl Desktop {
         palette: presentation::ShellPalette,
     ) -> gpui::Stateful<Div> {
         let open = self.companion.expanded.contains(&key);
-        let selector = matches!(key, "Scope" | "View");
+        let selector = matches!(key, "Scope" | "View" | CONTEXT_SOURCE);
         let sender = self.sender.clone();
         let id = match key {
             "Scope" => "companion-scope",
+            CONTEXT_SOURCE => "companion-context-source",
             "View" => "companion-changes-view",
             "Estimated input" => "companion-estimated-input",
             "Diagnostics" => "companion-diagnostics",
@@ -2446,6 +2545,18 @@ impl Desktop {
             .flex()
             .flex_wrap()
             .gap_3()
+            .child(
+                shell::text_action(
+                    self.button(
+                        "compare-companion-revisions",
+                        "Compare revisions",
+                        None,
+                        super::Action::OpenScreen(97),
+                    ),
+                    palette,
+                )
+                .px_0(),
+            )
             .child(
                 shell::text_action(
                     self.companion_button(
@@ -2866,6 +2977,13 @@ impl Desktop {
             .as_deref()
             .and_then(|id| children.iter().find(|child| child.session_id == id));
         if !children.is_empty() {
+            let current = active_child.map_or_else(
+                || "Session".to_owned(),
+                |child| view::safe_text(&child.title),
+            );
+            body = body.child(self.inspector_disclosure(CONTEXT_SOURCE, &current, palette));
+        }
+        if !children.is_empty() && self.companion.expanded.contains(&CONTEXT_SOURCE) {
             let mut switcher = div()
                 .id("companion-context-source-row")
                 .flex()
@@ -3098,6 +3216,23 @@ impl Desktop {
                 }
             }
         }
+        let cost = data
+            .and_then(|data| data.accounting[Account::Session as usize].value.as_ref())
+            .and_then(|section| section.pairs())
+            .and_then(|pairs| {
+                pairs
+                    .into_iter()
+                    .find(|(label, _)| label == "Recorded cost")
+            })
+            .map_or_else(|| "No cost recorded".to_owned(), |(_, value)| value);
+        body = body.child(self.context_footer(
+            transcript.and_then(|data| data.cache.as_ref()),
+            &cost,
+            palette,
+        ));
+        body = body.child(self.inspector_disclosure(CONTEXT_MORE, "More", palette));
+        let shown = body;
+        let mut body = column();
         let retained = |metric: Option<&crate::companion::Metric>| {
             metric.is_some_and(|metric| metric.value.is_some() && metric.error.is_some())
         };
@@ -3274,7 +3409,11 @@ impl Desktop {
         if self.companion.expanded.contains(&POLICY_TITLE) {
             body = self.companion_policy_footer(body, goal_field);
         }
-        body.children(notices)
+        shown
+            .when(self.companion.expanded.contains(&CONTEXT_MORE), |shown| {
+                shown.child(body)
+            })
+            .children(notices)
     }
 
     pub(super) fn current_companion_policy(&self) -> Option<&SessionPolicy> {
@@ -3787,35 +3926,22 @@ impl Desktop {
                     let mut card =
                         column()
                             .gap_1()
-                            .child(title(row.outcome))
-                            .child(guardrail_field(
-                                "Decided by",
+                            .child(title(
+                                &row.action
+                                    .as_deref()
+                                    .map_or_else(|| "Action unrecorded".into(), view::safe_text),
+                            ))
+                            .child(format!(
+                                "{} \u{b7} {} \u{b7} {}",
                                 row.decided_by_label(),
-                                "Decision maker unrecorded",
+                                row.scope
+                                    .as_deref()
+                                    .map_or_else(|| "Scope unrecorded".into(), view::safe_text),
+                                row.outcome,
                             ))
                             .child(row.created.map_or_else(
                                 || "Time unrecorded".into(),
                                 crate::usage::utc_timestamp,
-                            ))
-                            .child(
-                                row.action
-                                    .as_deref()
-                                    .map_or_else(|| "Action unrecorded".into(), view::safe_text),
-                            )
-                            .child(guardrail_field(
-                                "Rule",
-                                &row.rules.join(", "),
-                                "Rule unrecorded",
-                            ))
-                            .child(guardrail_field(
-                                "Scope",
-                                row.scope.as_deref().unwrap_or_default(),
-                                "Scope unrecorded",
-                            ))
-                            .child(guardrail_field(
-                                "Resources",
-                                &row.resources.join(", "),
-                                "Resources unrecorded",
                             ))
                             .child(self.companion_button(
                                 format!("companion-guardrail-details-{index}"),
@@ -3824,6 +3950,17 @@ impl Desktop {
                                 Action::GuardrailDetails(key),
                             ));
                     if open {
+                        card = card
+                            .child(guardrail_field(
+                                "Rule",
+                                &row.rules.join(", "),
+                                "Rule unrecorded",
+                            ))
+                            .child(guardrail_field(
+                                "Resources",
+                                &row.resources.join(", "),
+                                "Resources unrecorded",
+                            ));
                         for (label, value) in [
                             ("Session", &row.session),
                             ("Request", &row.request),
@@ -3864,6 +4001,75 @@ impl Desktop {
 }
 
 const NO_CACHE_COUNTS: &str = "This response did not include cache counts.";
+
+fn ops_link(
+    sender: &async_channel::Sender<super::Action>,
+    id: &'static str,
+    label: &'static str,
+    target: shell::OpsNavTarget,
+    palette: presentation::ShellPalette,
+) -> gpui::Stateful<Div> {
+    let sender = sender.clone();
+    gpui_view::action_button_with_body(
+        id.into(),
+        div()
+            .text_size(px(13.))
+            .text_color(rgb(palette.current_ink))
+            .child(label),
+        label.into(),
+        None,
+        Rc::new(move || {
+            let _ = sender.try_send(super::Action::OpsNav(target));
+        }),
+    )
+    .debug_selector(move || id.into())
+    .px_0()
+    .min_h(px(26.))
+    .hover(move |style| style.bg(rgb(palette.hover)))
+}
+
+fn footer_value(
+    id: &'static str,
+    label: &'static str,
+    value: &str,
+    palette: presentation::ShellPalette,
+) -> gpui::Stateful<Div> {
+    column()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Group)
+        .aria_label(format!("{label}: {value}"))
+        .gap_0()
+        .min_w_0()
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(14.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.ink))
+                .child(value.to_owned()),
+        )
+}
+
+const CONTEXT_MORE: &str = "Context more";
+
+const RUNNING_LINKS: [(&str, &str, shell::OpsNavTarget); 2] = [
+    (
+        "companion-running-team",
+        "View team",
+        shell::OpsNavTarget::Team,
+    ),
+    (
+        "companion-running-projects",
+        "View projects",
+        shell::OpsNavTarget::Projects,
+    ),
+];
 
 fn context_heading(label: &str, palette: presentation::ShellPalette) -> gpui::Stateful<Div> {
     div()
@@ -4350,15 +4556,15 @@ fn unreported_context_overview(
     column()
         .gap_1()
         .child(empty_context_ring_row(detail, retry, palette))
-        .child(context_heading("Estimated input by category", palette).pt_2())
+        .child(context_heading("Window history", palette).pt_2())
+        .child(empty_context_history(palette))
+        .child(context_heading("Breakdown", palette).pt_2())
         .child(v2_breakdown_list(
             v2_empty_context_categories(gap_note),
             expanded_category,
             on_toggle_category,
             palette,
         ))
-        .child(context_heading("Context history", palette).pt_2())
-        .child(empty_context_history(palette))
 }
 
 fn compaction_detail(
@@ -4425,7 +4631,15 @@ fn context_overview(
             .text_color(rgb(palette.warning_ink)),
         );
     }
-    body = body.child(context_heading("Estimated input by category", palette).pt_2());
+    body = body
+        .child(context_heading("Window history", palette).pt_2())
+        .child(context_history_chart(
+            report,
+            selected_turn,
+            on_select_turn,
+            palette,
+        ));
+    body = body.child(context_heading("Breakdown", palette).pt_2());
     body = match (report.estimated_line(), report.stale) {
         (Some(line), _) => {
             let (_, v2_cats) = v2_context_categories(&report.breakdown);
@@ -4471,13 +4685,7 @@ fn context_overview(
                 ))
         }
     };
-    body.child(context_heading("Context history", palette).pt_2())
-        .child(context_history_chart(
-            report,
-            selected_turn,
-            on_select_turn,
-            palette,
-        ))
+    body
 }
 
 fn active_window(
@@ -4501,38 +4709,60 @@ fn active_window(
         ContextLevel::Warning => palette.warning_graphic,
         ContextLevel::Danger => palette.danger_graphic,
     };
-    column()
-        .gap_1()
-        .pb_2()
-        .child(shell::mono().child(used.clone()))
+    let track = palette.subtle;
+    let ring = div()
+        .id("companion-window-meter")
+        .scene_probe("companion-window-meter")
+        .debug_selector(|| "companion-window-meter".into())
+        .role(Role::ProgressIndicator)
+        .aria_label("Context window used")
+        .aria_min_numeric_value(0.)
+        .aria_max_numeric_value(100.)
+        .aria_numeric_value(fraction * 100.)
+        .aria_value(format!("{used} · {remaining} · {percent}"))
+        .relative()
+        .size(px(104.))
+        .flex_none()
         .child(
-            div()
-                .id("companion-window-meter")
-                .scene_probe("companion-window-meter")
-                .role(Role::ProgressIndicator)
-                .aria_label("Context window used")
-                .aria_min_numeric_value(0.)
-                .aria_max_numeric_value(100.)
-                .aria_numeric_value(fraction * 100.)
-                .aria_value(format!("{used} · {remaining} · {percent}"))
-                .w_full()
-                .h(px(3.))
-                .my_1()
-                .bg(rgb(palette.divider))
-                .child(
-                    div()
-                        .h_full()
-                        .w(gpui::relative(fraction as f32))
-                        .bg(rgb(fill)),
-                ),
+            gpui::canvas(
+                |bounds, _, _| gpui::point(bounds.origin.x + px(52.), bounds.origin.y + px(52.)),
+                move |_, center, window, _| {
+                    paint_context_ring_arc(center, 44., 8., 0., 1., track, window);
+                    let share = fraction.clamp(0., 1.);
+                    if share > 0. {
+                        paint_context_ring_arc(center, 44., 8., 0., share, fill, window);
+                    }
+                },
+            )
+            .size_full(),
         )
         .child(
             div()
+                .absolute()
+                .inset_0()
                 .flex()
-                .flex_wrap()
-                .gap_x_3()
-                .child(shell::mono().text_size(px(12.)).child(remaining))
-                .child(shell::mono().text_size(px(12.)).child(percent)),
+                .items_center()
+                .justify_center()
+                .child(
+                    shell::mono()
+                        .text_size(px(16.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.ink))
+                        .child(percent),
+                ),
+        );
+    column()
+        .gap_1()
+        .pb_2()
+        .child(
+            div().flex().items_center().gap_3().child(ring).child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(shell::mono().text_size(px(12.)).child(used))
+                    .child(shell::mono().text_size(px(12.)).child(remaining)),
+            ),
         )
         .child(
             div()
@@ -5183,6 +5413,7 @@ struct Surface {
 }
 
 const TAB_GAP: f32 = 12.;
+const TAB_GAP_WIDE: f32 = 20.;
 const TAB_GAP_NARROW: f32 = 8.;
 const TAB_MORE: f32 = 56.;
 const TAB_INSET: f32 = 10.;
@@ -5224,10 +5455,12 @@ fn surface(
     action: Rc<dyn Fn(Action)>,
 ) -> gpui::Stateful<Div> {
     let activity = !surface.usage_mode && matches!(surface.selected, Tab::Activity | Tab::Running);
-    let (row_height, gap, text) = if surface.narrow || surface.usage_mode {
+    let (row_height, gap, text) = if surface.usage_mode {
         (32., TAB_GAP_NARROW, 11.)
+    } else if surface.narrow {
+        (36., TAB_GAP, 13.)
     } else {
-        (40., TAB_GAP, 12.)
+        (40., TAB_GAP_WIDE, 14.)
     };
     let row_height = if activity { 41. } else { row_height };
     let mut first = div()
@@ -5242,6 +5475,11 @@ fn surface(
         .flex_none();
     let labels = Tab::tabs(surface.running)
         .into_iter()
+        .filter(|tab| {
+            *tab != Tab::Review
+                || surface.selected == Tab::Review
+                || surface.review_count.is_some_and(|count| count > 0)
+        })
         .map(|tab| {
             let label = if tab == Tab::Review {
                 surface
@@ -6504,6 +6742,52 @@ mod tests {
                 })
             });
         }
+    }
+
+    #[gpui::test]
+    fn running_links_open_the_team_and_projects_views(cx: &mut gpui::TestAppContext) {
+        struct Links(async_channel::Sender<super::super::Action>);
+        impl Render for Links {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let palette = presentation::shell_palette("dark", true);
+                div().children(
+                    RUNNING_LINKS
+                        .map(|(id, label, target)| ops_link(&self.0, id, label, target, palette)),
+                )
+            }
+        }
+        let (tx, rx) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| Links(tx));
+        for (id, _, expected) in RUNNING_LINKS {
+            let link = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(link.center(), Default::default());
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(super::super::Action::OpsNav(target)) if target.label() == expected.label()
+            ));
+        }
+        assert!(rx.is_empty());
+    }
+
+    #[gpui::test]
+    fn context_overview_draws_window_history_above_the_breakdown(cx: &mut gpui::TestAppContext) {
+        struct Overview;
+        impl Render for Overview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(334.)).child(unreported_context_overview(
+                    status("No context measurements yet.", false),
+                    None,
+                    "No context measurements yet.",
+                    None,
+                    Rc::new(|_| {}),
+                    presentation::shell_palette("dark", true),
+                ))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Overview);
+        let history = cx.debug_bounds("companion-context-history").unwrap();
+        let breakdown = cx.debug_bounds("companion-v2-breakdown").unwrap();
+        assert!(history.bottom() <= breakdown.top());
     }
 
     #[test]

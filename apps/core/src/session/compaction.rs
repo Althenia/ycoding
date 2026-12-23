@@ -381,11 +381,19 @@ pub async fn manifest(input: Input<'_, '_>) -> Result<Manifest, Failure> {
         )
     };
     let max_input_tokens = match input.generate {
-        Some(_) => job.target_max_input_tokens.unwrap_or(0).min(
-            input.helper_context_window.unwrap_or(0)
-                - input.policy.context_safety_margin_tokens
-                - input.policy.reserved_output_tokens.max(0),
-        ),
+        Some(_) => {
+            let target = job.target_max_input_tokens.unwrap_or(0);
+            input
+                .helper_context_window
+                .filter(|window| *window > 0)
+                .map_or(target, |window| {
+                    target.min(
+                        window
+                            - input.policy.context_safety_margin_tokens
+                            - input.policy.reserved_output_tokens.max(0),
+                    )
+                })
+        }
         None => job.target_max_input_tokens.unwrap_or(0),
     };
     if max_input_tokens <= 0 {

@@ -206,7 +206,12 @@ impl Inner {
             )),
             source: None,
         };
-        let reservation = match self.guardrails.assert_deferred(guardrail_input) {
+        let guardrails = self.guardrails.clone();
+        let asserted =
+            crate::exec::spawn_blocking(move || guardrails.assert_deferred(guardrail_input))
+                .await
+                .unwrap_or_else(|_| Err(guardrails::Error::Store(ycoding_store::Error::Closed)));
+        let reservation = match asserted {
             Ok(admission) => match admission.wait {
                 Some(wait) => wait
                     .await

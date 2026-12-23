@@ -78,7 +78,7 @@ export function localFileScopeKey(deviceID?: string, sessionID?: string): string
 
 export function localFileLifetimeNote(hasSessionScope: boolean): string {
   return hasSessionScope
-    ? "Files stay with this Session while this tab is open. Removing a file, closing the tab or reloading clears them."
+    ? "Files stay in this tab. Closing or reloading clears them."
     : "Files stay here while this panel is open. Closing this panel or reloading clears them."
 }
 

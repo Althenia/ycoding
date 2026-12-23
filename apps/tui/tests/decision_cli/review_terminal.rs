@@ -301,7 +301,8 @@ pub(super) async fn saved_session(
         snapshot_ready.wake();
     }
     // From 120 columns a Session opens on the Board, whose prompt card wraps the title; `2`
-    // opens Focus, where the composer takes typing, and the rail opens on demand.
+    // opens Focus, where the composer takes typing and a first-use terminal this wide already docks
+    // the Context rail, so `sidebar_toggle` here would close it.
     pty.until("Recover this saved").await;
     pty.key(b"2");
     pty.until("Recover this saved transcript").await;
@@ -311,7 +312,6 @@ pub(super) async fn saved_session(
         pty.until("session.active failed: The runtime rejected the operation")
             .await;
     } else {
-        pty.key(b"\x18b");
         pty.until("Last reported").await;
         pty.until("Synchronizing session…").await;
     }

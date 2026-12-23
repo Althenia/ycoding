@@ -545,7 +545,7 @@ async function pushKey(deps: RouterDeps, request: Request): Promise<Response> {
   const authenticated = await requireSession(deps, request)
   if (!authenticated.ok) return authenticated.response
   if (!pushAvailable(deps.push)) return apiError(503, "internal_error", "Web Push is unavailable")
-  const body: PushKeyResponse = { publicKey: deps.push.publicKey }
+  const body: PushKeyResponse = { publicKey: deps.push.publicKey, projectFilters: true }
   return jsonResponse(body)
 }
 

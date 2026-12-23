@@ -22,6 +22,7 @@ const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
 const PERIOD: Duration = Duration::from_secs(1);
+const JOIN_POLL: Duration = Duration::from_millis(10);
 const REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
 const TICK_DEADLINE: Duration = Duration::from_secs(2);
@@ -820,6 +821,7 @@ impl Worker {
             .stack_size(super::REPORT_STACK_BYTES)
             .spawn(move || {
                 let _lease = lease;
+                super::numeric::contain_thread();
                 run(
                     &root,
                     bytes,
@@ -870,13 +872,21 @@ impl Stop {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.request();
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        while !thread.is_finished() && super::numeric::aborted_at().is_none() {
+            thread::sleep(JOIN_POLL);
+        }
+        if thread.is_finished() && thread.join().is_err() {
             tracing::error!("operational analytics worker panicked");
         }
     }
 }
+
+#[cfg(test)]
+pub(super) static ABORT_WHILE_CLOSING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn run(
     root: &Path,
@@ -1098,6 +1108,14 @@ fn run(
         if !stop.requested.load(Ordering::Acquire) && (!batch.is_empty() || !diagnostic.is_empty())
         {
             thread::park_timeout(PERIOD.saturating_sub(began.elapsed()));
+        }
+    }
+    #[cfg(test)]
+    if ABORT_WHILE_CLOSING.load(Ordering::Acquire) {
+        thread::sleep(PERIOD / 4);
+        super::numeric::report_abort(c"injected abort while closing".as_ptr());
+        loop {
+            thread::park();
         }
     }
 }

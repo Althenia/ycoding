@@ -24,8 +24,16 @@ pub(crate) const LIFECYCLE_TYPES: &[&str] = &[
 
 impl Service {
     pub async fn reconcile_interrupted(&self, now: i64) -> Result<usize, Error> {
+        self.reconcile_interrupted_within(now, None).await
+    }
+
+    pub(crate) async fn reconcile_interrupted_within(
+        &self,
+        now: i64,
+        only: Option<&std::collections::BTreeSet<LosslessString>>,
+    ) -> Result<usize, Error> {
         let client = self.client.clone();
-        let candidates = crate::exec::spawn_blocking(move || -> Result<_, Error> {
+        let mut candidates = crate::exec::spawn_blocking(move || -> Result<_, Error> {
             const PAGE: usize = 128;
             let snapshot = client.snapshot()?;
             let mut cursor: Option<Vec<u8>> = None;
@@ -52,6 +60,7 @@ impl Service {
         })
         .await
         .map_err(|_| Error::Rejected("interrupted reconciliation scan failed"))??;
+        candidates.retain(|(id, _, _)| only.is_none_or(|only| only.contains(id)));
         if candidates.is_empty() {
             return Ok(0);
         }

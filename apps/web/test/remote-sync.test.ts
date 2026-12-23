@@ -757,7 +757,7 @@ test("opening a saved Session loads paged Recall and lifecycle rows without repl
     await test.runUntil(() => test.store.state().sessions.length > 0)
     await test.store.selectSession(sessionID)
     await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.log.read" && request.input?.after === 2))
-    expect(test.store.state().view?.messages).toEqual([])
+    expect(test.store.state().view?.messages.map(({ id }) => id)).toEqual([receipt.id])
     second.resolve({ ok: true, value: { data: { items: [lifecycle], watermark: 10 } } })
     await test.runUntil(() => test.store.state().view?.messages.length === 2)
     expect(test.store.state().view?.messages.map(({ id }) => id)).toEqual([receipt.id, lifecycle.id])
@@ -770,7 +770,7 @@ test("opening a saved Session loads paged Recall and lifecycle rows without repl
   }
 })
 
-test("selected history beyond the client bound keeps the transcript without partial replay", async () => {
+test("selected history beyond the client bound keeps the newest rows and the transcript", async () => {
   const sessionID = "ses_a"
   const watermark = 20_500
   const test = await harness({
@@ -778,23 +778,24 @@ test("selected history beyond the client bound keeps the transcript without part
     handler: ({ operation, input }) => {
       if (operation !== "session.log.read" || input?.recall !== true) return "default"
       const after = typeof input.after === "number" ? input.after : 0
-      const count = after === 20_000 ? 1 : 500
+      const count = Math.min(500, 20_001 - after)
       const items = Array.from({ length: count }, (_, index) => {
         const seq = after + index + 1
         return { id: `evt_lifecycle_${seq}`, type: "session.lifecycle.recorded", created: seq, sourceEpoch: "epoch_1",
           durable: { aggregateID: sessionID, seq, version: 1 },
           data: { sessionID, step: 1, decision: "recover", basis: "silent", recovery: true, recalled: false } }
       })
-      return { ok: true, value: { data: { items, next: after + count, watermark } } }
+      return { ok: true, value: { data: { items, ...(after + count < 20_001 ? { next: after + count } : {}), watermark } } }
     },
   })
   try {
     await test.store.load()
     await test.runUntil(() => test.store.state().sessions.length > 0)
     await test.store.selectSession(sessionID)
-    await test.runUntil(() => test.store.state().notice?.includes("exceeds the client limit") === true, 500)
-    expect(test.relay.requests.filter(({ operation, input }) => operation === "session.log.read" && input?.recall === true).at(-1)?.input?.after).toBe(20_000)
-    expect(test.store.state().view?.messages.map(({ id }) => id)).toEqual(["msg_kept"])
+    await test.runUntil(() => test.store.state().view?.messages.length === 20_001, 500)
+    expect(test.store.state().notice).toBeUndefined()
+    expect(test.store.state().view?.messages.slice(0, 2).map(({ id }) => id)).toEqual(["msg_kept", "evt_lifecycle_2"])
+    expect(test.store.state().view?.messages).toHaveLength(20_001)
     expect(test.store.state().view?.watermark).toBe(watermark)
   } finally { await test.stop() }
 }, 30_000)

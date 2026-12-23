@@ -53,6 +53,8 @@ pub struct Goal {
     pub recovery: Option<GoalRecovery>,
     pub supervision: Option<GoalSupervision>,
     pub accepted: Option<u64>,
+    pub set_by_session: bool,
+    pub user_text: Option<LosslessString>,
 }
 
 impl Goal {
@@ -74,7 +76,13 @@ impl Goal {
             recovery: None,
             supervision: None,
             accepted: None,
+            set_by_session: false,
+            user_text: None,
         }
+    }
+
+    pub fn session_written(&self) -> bool {
+        self.set_by_session || self.user_text.is_some()
     }
 
     pub fn is_active(&self) -> bool {
@@ -583,6 +591,12 @@ impl State {
         }
     }
 
+    pub(crate) fn request_in_flight(&self) -> bool {
+        self.goal_request
+            .as_ref()
+            .is_some_and(|request| request.status.in_flight())
+    }
+
     pub(super) fn supersede_request(mut self) -> Self {
         if let Some(request) = self.goal_request.as_mut()
             && request.status.in_flight()
@@ -602,6 +616,8 @@ impl State {
                     recovery: None,
                     supervision: None,
                     phase: None,
+                    set_by_session: false,
+                    user_text: None,
                     ..goal.with_status(GoalStatus::Active)
                 }),
                 ..self.clone()
@@ -696,6 +712,7 @@ impl State {
                 }
                 let same_active = next.goal.as_ref().is_some_and(|goal| {
                     goal.is_active()
+                        && !goal.session_written()
                         && goal
                             .raw_text
                             .as_ref()
@@ -746,6 +763,7 @@ impl State {
                 "Preserve actual constraints.".into(),
                 "Distinguish explicit user requirements and clarifications from working-agent assumptions; reconcile timed-out or unknown tool effects before retrying.".into(),
                 match self.answers {
+                    DecisionMode::Manual if goal.set_by_session => "Automatic answering is disabled for this Session and this Session set its own goal, so pending questions wait for the user. Resolve choices yourself from evidence.",
                     DecisionMode::Auto => "Answers are Auto for this Session: pending questions are answered for you, and those answers are this Session's answers. Act on them as given and continue toward the goal.",
                     DecisionMode::ApproveForMe => "Answers are Approve for me for this Session: a reviewer model evaluates pending questions and answers when safe and clear, escalating to the user on risk or uncertainty.",
                     DecisionMode::Manual => "Automatic answering is disabled for this Session. Resolve choices yourself from evidence; the active goal loop may answer pending questions with the Goal agent.",
@@ -824,6 +842,12 @@ fn encode_goal(goal: &Goal) -> JsonValue {
     }
     if let Some(accepted) = goal.accepted {
         object.insert("accepted".into(), JsonValue::Number(accepted as f64));
+    }
+    if goal.set_by_session {
+        object.insert("setBy".into(), JsonValue::String("session".into()));
+    }
+    if let Some(text) = &goal.user_text {
+        object.insert("userText".into(), JsonValue::String(text.clone()));
     }
     JsonValue::Object(object)
 }
@@ -928,6 +952,12 @@ fn decode_goal(value: &JsonValue) -> Option<Goal> {
             .transpose()
             .ok()?,
         accepted: optional_integer(object, "accepted")?,
+        set_by_session: match optional("setBy")? {
+            None => false,
+            Some(by) if by.as_str() == Some("session") => true,
+            Some(_) => return None,
+        },
+        user_text: optional("userText")?,
     })
 }
 

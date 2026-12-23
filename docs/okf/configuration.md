@@ -75,14 +75,14 @@ At launch, Desktop can fall back once to managed discovery if a saved Shared HTT
 The YCoding `memory` runtime object defaults to `enabled: true`, `max_concept_bytes: 65536`, `max_bundle_bytes: 8388608` and `max_concepts: 1000`, and `enabled: false` preserves existing files.[^config-doc]
 Enabling memory creates no storage and extracts no transcripts, and when memory is enabled and a request includes the `memory` tool, the runner recalls repository concepts into the request under the permission rule.[^config-doc]
 The YCoding `harness` runtime object configures recursive harness adaptation, and omitting it, setting `"enabled": false` or selecting `"mode": "disabled"` turns adaptation off.[^config-doc]
-[Repository Memory and OKF](./memory.md), [Cue and Recall](./cue-recall.md) and [Harness² Guidance Revisions](./harness.md) describe the behavior behind these settings.
+[Repository Memory and OKF](./memory.md), [Cue and Recall](./cue-recall.md) and [Harness² Lessons](./harness.md) describe the behavior behind these settings.
 
 ## Remote Access and Autonomy
 
 Remote access is a runtime connector that `ycoding remote` (`enroll`, `connect`, `disconnect`, `status`, `sessions`), the TUI command palette's Remote connection toggle, or the `remote.get` and `remote.set` operations control, and enabling it grants the signed-in owner access to every existing and future Session on that backend.[^config-doc] The TUI's Settings search also finds Account & devices, Sign in, Workspace invitation and Pair a device; account and device lists, enrollment codes and invitation acceptance stay with the signed-in browser.
 Permissions, guardrails and answers are independent autonomy categories, each set to `manual`, `approve_for_me` or `auto`, alongside root-family execution mode (`sandboxed` default or `full_access`).[^config-doc]
 Plain `/sandbox` toggles the current root family. In the Project’s Master Session, the local TUI accepts `/sandbox members full_access` or `/sandbox members sandboxed` for the current roster only. These commands set no default for future members.[^config-doc]
-The `session_control` permission uses `get`, `todos`, `rename`, `pin` or `unpin` as its resource. The `goal` permission uses `set` for initial creation. Neither tool changes autonomy modes.[^config-doc]
+The `session_control` permission uses `get`, `todos`, `rename`, `pin` or `unpin` as its resource. The `goal` permission uses the action name as its resource. Neither tool changes autonomy modes.[^config-doc]
 The connector and local `ycoding_app` catalog describe category changes separately from `defer` and `execution`. Local mutations require `requestID` and changes require user authorization.[^config-doc]
 Permissions Auto settles every `ask` request once, including explicit-decision requests and prior rejections, while a Project coordinator deny, an explicit deny in configured permission rules, a Session ceiling deny and native spending still apply.[^config-doc]
 Decision judgments use the `decision` tool with `provider: "agent"` and the hidden decision agent, whose model comes from `agents.decision.model`, then `efficiency.helper_models.decision`, then the owner Session or default model, and the top-level `decisions` key is rejected.[^config-doc]
@@ -115,7 +115,7 @@ Voice and Meeting use only the API-key profile named by `voice.<provider>.profil
 - [Provider Integration and Cache](./provider-integration.md)
 - [Product Direction](./product-direction.md)
 - [Repository Memory and OKF](./memory.md)
-- [Harness² Guidance Revisions](./harness.md)
+- [Harness² Lessons](./harness.md)
 
 [^config-doc]: repo:///docs/configuration.md
 [^repo-resources]: repo:///docs/repository-resources.md

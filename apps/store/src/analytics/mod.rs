@@ -40,6 +40,16 @@ pub const REPORT_ROWS: usize = 4096;
 pub const REPORT_BYTES: usize = 8 * 1024 * 1024;
 pub const STORAGE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const STANDARD_PRESENTATION_LIMIT: usize = 40;
+
+pub fn stopped_reason() -> Option<String> {
+    numeric::aborted_at().map(|seconds| {
+        format!(
+            "Usage figures stopped at {:02}:{:02} UTC after the analytics database failed. Restart YCoding to restore them.",
+            seconds % 86_400 / 3_600,
+            seconds % 3_600 / 60
+        )
+    })
+}
 pub const CUSTOM_PRESENTATION_LIMIT: usize = 32;
 const TOTAL_PRESENTATION_LIMIT: usize = STANDARD_PRESENTATION_LIMIT + CUSTOM_PRESENTATION_LIMIT;
 const PRESENTATION_CONCURRENCY: usize = 4;
@@ -657,6 +667,7 @@ impl Engine {
             .stack_size(REPORT_STACK_BYTES)
             .spawn(move || {
                 let _lifetime = lifetime;
+                numeric::contain_thread();
                 #[cfg(test)]
                 numeric::STORAGE_OBSERVER.set(observer);
                 worker::run(
@@ -871,6 +882,7 @@ impl Drop for PresentationObservation {
 
 impl Handle {
     pub fn usage_data(&self) -> Result<Option<Arc<UsageData>>, Error> {
+        self.check_running()?;
         worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         let state = self
             .0
@@ -903,6 +915,7 @@ impl Handle {
         &self,
         snapshot: &Snapshot,
     ) -> Result<Option<Arc<UsageData>>, Error> {
+        self.check_running()?;
         worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         let state = self
             .0
@@ -977,6 +990,7 @@ impl Handle {
     }
 
     pub fn prepared_revision(&self) -> Result<Option<ycoding_schema::LosslessString>, Error> {
+        self.check_running()?;
         worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         let state = self
             .0
@@ -1011,6 +1025,7 @@ impl Handle {
         &self,
         snapshot: &Snapshot,
     ) -> Result<Option<ycoding_schema::LosslessString>, Error> {
+        self.check_running()?;
         worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         let state = self
             .0
@@ -1078,6 +1093,7 @@ impl Handle {
         key: &str,
         snapshot: &Snapshot,
     ) -> Result<Option<Arc<UsagePresentation>>, Error> {
+        self.check_running()?;
         worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         if key.len() > ROW_BYTES {
             return Err(Error::Limit);
@@ -1125,6 +1141,7 @@ impl Handle {
         keys: &[String],
         snapshot: &Snapshot,
     ) -> Result<Option<PresentationBatch>, Error> {
+        self.check_running()?;
         worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         if keys.iter().any(|key| key.len() > ROW_BYTES) {
             return Err(Error::Limit);
@@ -1607,6 +1624,13 @@ impl Handle {
         self.update_usage(&usage)
     }
 
+    fn check_running(&self) -> Result<(), Error> {
+        match numeric::aborted_at() {
+            Some(_) => Err(Error::Unavailable),
+            None => Ok(()),
+        }
+    }
+
     fn check_storage(&self) -> Result<(), Error> {
         if self.0.storage_exhausted.load(Ordering::Acquire) {
             return Err(Error::StorageBudgetExceeded);
@@ -1801,6 +1825,7 @@ impl Handle {
         if thread::current().id() == self.0.writer {
             return Err(Error::Busy);
         }
+        self.check_running()?;
         let dispatch = self
             .0
             .shutdown

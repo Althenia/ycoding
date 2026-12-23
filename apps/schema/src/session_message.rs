@@ -188,6 +188,7 @@ pub struct SnapshotRange {
     pub start: Option<snapshot::Id>,
     pub end: Option<snapshot::Id>,
     pub files: Option<Vec<RelativePath>>,
+    pub unavailable: Option<LosslessString>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Diagnostics {
@@ -853,6 +854,7 @@ impl DomainDecode for SnapshotRange {
             start: o.optional("start")?,
             end: o.optional("end")?,
             files: o.optional("files")?,
+            unavailable: o.optional("unavailable")?,
         })
     }
 }
@@ -862,6 +864,7 @@ impl DomainEncode for SnapshotRange {
             .optional("start", &self.start)
             .optional("end", &self.end)
             .optional("files", &self.files)
+            .optional("unavailable", &self.unavailable)
             .finish()
     }
 }

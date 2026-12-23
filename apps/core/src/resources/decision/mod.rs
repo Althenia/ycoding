@@ -229,7 +229,10 @@ impl Service {
         let agents = self.agents.snapshot();
         let current = system1
             .cloned()
-            .or_else(|| self.candidate(&agents, &session))
+            .or_else(|| {
+                self.candidate(&agents, &session)
+                    .map(crate::session::persistent::automatic)
+            })
             .or_else(|| self.default_selection(&session))?;
         let primary = self.default_selection(&session);
         if let Some(primary) = primary
@@ -504,10 +507,14 @@ impl Service {
     }
 
     fn default_selection(&self, session: &session::Info) -> Option<model::Ref> {
-        session.model.clone().or_else(|| {
-            let saved = self.models.credentials.all().ok()?;
-            self.models.models.catalog().default_selection(&saved)
-        })
+        session
+            .model
+            .clone()
+            .map(crate::session::persistent::automatic)
+            .or_else(|| {
+                let saved = self.models.credentials.all().ok()?;
+                self.models.models.catalog().default_selection(&saved)
+            })
     }
 
     fn candidate(&self, agents: &agent::Service, session: &session::Info) -> Option<model::Ref> {

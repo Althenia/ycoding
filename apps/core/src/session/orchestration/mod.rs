@@ -18,7 +18,6 @@ pub use preflight::{
     reserve,
 };
 pub use projection::{apply, delete_session, mark_attempt};
-pub(crate) use service::launch_ids;
 pub use service::{
     Asked, Atomic, Blocked, BlockedRequest, Error, Execution, LaunchGate, LaunchInput, Prepared,
     QuestionSnapshot, Service, Settlement, SwitchAuthorize, SwitchModel,
@@ -29,4 +28,4 @@ pub use view::{
 };
 pub(crate) use view::{is_restart_recovery_question_text, render_team_observation_with_shells};
 
-pub(crate) use projection::run_key;
+pub(crate) use projection::{end_task_goal, run_key};

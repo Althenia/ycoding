@@ -196,7 +196,7 @@ test("a lid error stays visible while idle keep-awake is on", () => {
     reachable: true,
   })
   expect(view).toMatchObject({ checked: true, label: "On", tone: "attention", alert: true })
-  expect(view.detail).toMatch(/lid-closed keep-awake could not be armed/)
+  expect(view.detail).toMatch(/macOS does not confirm lid-closed keep-awake/)
 })
 
 test("manual keep-awake distinguishes the saved choice from sleep holds", () => {
@@ -243,4 +243,13 @@ test("a machine without the keep-awake operation is told to update instead of ec
   const state = keepAwakeAnswer({ status: "failed", error: { code: "unknown_operation", message: "Unknown operation" } }, {})
   expect(state).toMatchObject({ read: "error", message: "Update YCoding on this machine to keep it awake from here." })
   expect(keepAwakeAnswer({ status: "failed", error: { code: "internal_error", message: "Disk full" } }, {})).toMatchObject({ read: "error", message: "Keep machine awake: Disk full" })
+})
+
+test("the battery sentence shows beside a deferred hold", () => {
+  const sentence = "On battery, macOS may still sleep when you close the lid."
+  const view = keepAwakeView({
+    keepAwake: { read: "ready", status: { state: "on", lid: "on", deferHold: true, message: sentence } },
+    reachable: true,
+  })
+  expect(view.detail).toContain(sentence)
 })

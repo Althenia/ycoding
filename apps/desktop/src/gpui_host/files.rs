@@ -11,6 +11,7 @@ use crate::files::{
     self, Command, DiffFile, DiffLayout, DiffSnapshot, McpAppMode, McpAppTarget, RevisionMode,
     Screen,
 };
+use crate::gpui_view::SceneProbe as _;
 use crate::presentation::{ShellPalette, tokens};
 use crate::ui::{self, Intent, Page, Read};
 use crate::view;
@@ -460,6 +461,13 @@ impl Desktop {
                 }
             }
             Action::SetRestoreConfirming(confirming) => {
+                if let (Some(revision), Some((owner, message_id))) = (revision, &confirming) {
+                    self.dispatch(Intent::Files(Command::ReadStaged {
+                        revision,
+                        session_id: owner.session.clone(),
+                        message_id: message_id.clone(),
+                    }));
+                }
                 self.files_panel.restore_confirming = confirming;
             }
             Action::CommitRevert(expected_revert) => {
@@ -543,11 +551,15 @@ impl Desktop {
             };
         }
         self.files_panel.reconcile(review_source(&self.state));
+        let artifacts = active == Screen::ArtifactViewer && self.sidebar_screen().is_none();
         let heading = if self.files_panel.review {
             "Review changes"
+        } else if artifacts {
+            "Artifacts"
         } else {
             active.label()
         };
+        let plain = self.files_panel.review || artifacts;
         let sender = self.sender.clone();
         let tabs = render_screen_tabs(
             active,
@@ -580,15 +592,10 @@ impl Desktop {
         };
 
         let close_sender = self.sender.clone();
-        div()
-            .id("native-files-panel")
-            .debug_selector(|| "native-files-panel".into())
+        let header = div()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .pt(px(10.))
-            .border_t_1()
-            .border_color(rgb(palette.divider))
             .child(
                 div()
                     .flex()
@@ -601,13 +608,15 @@ impl Desktop {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(
-                                div()
-                                    .font_family(MONO)
-                                    .text_size(px(11.))
-                                    .text_color(rgb(palette.tertiary_ink))
-                                    .child("FILES & RESULTS"),
-                            )
+                            .when(!plain, |title| {
+                                title.child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_size(px(11.))
+                                        .text_color(rgb(palette.tertiary_ink))
+                                        .child("FILES & RESULTS"),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("files-panel-heading")
@@ -638,8 +647,55 @@ impl Desktop {
                             .child("Hide"),
                     ),
             )
-            .child(tabs)
+            .when(!plain, |header| header.child(tabs));
+        let header = if self.sidebar_screen().is_some() {
+            super::settings_pages::PrefMore::new(
+                "files-more",
+                vec![header.into_any_element()],
+                palette,
+            )
+            .into_any_element()
+        } else {
+            header.into_any_element()
+        };
+        div()
+            .id("native-files-panel")
+            .debug_selector(|| "native-files-panel".into())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .pt(px(10.))
+            .border_t_1()
+            .border_color(rgb(palette.divider))
+            .child(header)
             .child(body)
+            .when(artifacts, |panel| {
+                let open = self.sender.clone();
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .pt(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.ink))
+                                .child("Local previews"),
+                        )
+                        .child(div().flex().child(small_button(
+                            "artifact-open-file",
+                            "Open file",
+                            palette,
+                            move || {
+                                let _ = open.try_send(super::Action::Files(Action::SelectScreen(
+                                    Some(Screen::WorkspaceFiles),
+                                )));
+                            },
+                        ))),
+                )
+            })
     }
 
     fn render_workspace_files(
@@ -1000,17 +1056,12 @@ impl Desktop {
                 crate::companion::Tab::Review,
             )));
         });
-        let explanation = note(
-            "Review marks stay in this window for the current revision. They do not answer approval requests.",
-            palette,
-        );
         let mut panel = div()
             .id("screen-22-file-review")
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(team_button)
-            .child(explanation);
+            .child(team_button);
         let Some(data) = review_source(&self.state) else {
             return match &self.state.chat.captured_origins {
                 Read::Failed(error) => panel.child(alert(error, palette)),
@@ -1126,7 +1177,10 @@ impl Desktop {
             }
             panel = panel.child(card);
         }
-        panel
+        panel.child(note(
+            "Review marks stay in this window for the current revision. They do not answer approval requests.",
+            palette,
+        ))
     }
 
     fn render_compare_revisions(
@@ -1546,6 +1600,12 @@ impl Desktop {
             let confirm_key = crate::companion::Owner::current(&self.state)
                 .map(|owner| (owner, staged_id.clone()));
             if confirm_key.is_some() && self.files_panel.restore_confirming == confirm_key {
+                let staged_files = state
+                    .staged
+                    .as_ref()
+                    .filter(|(id, _)| id == staged_id)
+                    .map(|(_, read)| read);
+                let listed = matches!(staged_files, Some(Read::Ready(_)));
                 card = card
                     .child(
                         div()
@@ -1560,6 +1620,35 @@ impl Desktop {
                         "The files have already been restored. Committing removes the later conversation history and cannot be undone here.",
                         palette,
                     ))
+                    .child(match staged_files {
+                        Some(Read::Ready(restore)) => {
+                            let mut list = div().flex().flex_col().gap(px(2.));
+                            if restore.restored.is_empty() {
+                                list = list.child(note("No files were restored.", palette));
+                            }
+                            for path in &restore.restored {
+                                list = list.child(note(
+                                    &format!("Restored: {}", view::safe_text(path)),
+                                    palette,
+                                ));
+                            }
+                            for (path, reason) in &restore.skipped {
+                                list = list.child(note(
+                                    &format!(
+                                        "Not restored: {} ({})",
+                                        view::safe_text(path),
+                                        view::safe_text(reason)
+                                    ),
+                                    palette,
+                                ));
+                            }
+                            list
+                        }
+                        Some(Read::Failed(error)) => {
+                            div().child(note(&view::safe_text(error), palette))
+                        }
+                        _ => div().child(note("Reading the restored files…", palette)),
+                    })
                     .child(
                         div()
                             .flex()
@@ -1578,7 +1667,7 @@ impl Desktop {
                             .child(danger_button(
                                 "restore-commit",
                                 "Commit restore",
-                                enabled,
+                                enabled && listed,
                                 palette,
                                 move || {
                                     let _ = sender_commit.try_send(super::Action::Files(
@@ -1752,6 +1841,7 @@ impl Desktop {
     fn render_artifact_status(&self, palette: ShellPalette) -> gpui::Stateful<Div> {
         let mut panel = div()
             .id("screen-99-artifact-viewer")
+            .scene_probe("inline-artifact-viewer")
             .flex()
             .flex_col()
             .gap(px(8.));
@@ -2205,6 +2295,15 @@ impl Desktop {
         }
         panel = panel.child(target_list);
 
+        if let Some(target) = scoped.and_then(|state| state.mcp_target.as_ref()) {
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "mcp-app-title".into())
+                    .text_color(rgb(palette.ink))
+                    .child(view::safe_text(&target.tool_name)),
+            );
+        }
+
         let mode_sender = self.sender.clone();
         let mode_bar = render_mcp_mode_tabs(
             self.files_panel.mcp_mode,
@@ -2293,7 +2392,8 @@ impl Desktop {
                             "Isolated read-only view: untrusted HTML/scripts are not executed inside the native GPUI window.",
                             palette,
                         ));
-                        card = card.child(code_box("mcp-app-html", app.html.clone(), palette));
+                        card = card
+                            .child(super::result_tiles::result_tiles(&app.output_text, palette));
                         let html_copy = app.html.clone();
                         let sender_copy = self.sender.clone();
                         footer = footer.child(clipboard_button(
@@ -2340,12 +2440,12 @@ impl Desktop {
                         ));
                     }
                 }
-                if let Some(target) = state.mcp_target.as_ref() {
+                let tool_source = state.mcp_target.as_ref().map(|target| {
                     let source_ref = files::mcp_reference_text(target);
                     let sender_ref = self.sender.clone();
-                    footer = footer.child(clipboard_button(
+                    div().flex().flex_col().w_full().child(clipboard_button(
                         "mcp-tool-source",
-                        "Copy tool source",
+                        "Tool source",
                         palette,
                         move |cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(source_ref.clone()));
@@ -2354,9 +2454,9 @@ impl Desktop {
                                     Some("Copied tool source reference.".to_owned()),
                                 )));
                         },
-                    ));
-                }
-                panel = panel.child(card).child(footer);
+                    ))
+                });
+                panel = panel.child(card).child(footer).children(tool_source);
             }
         }
         panel

@@ -392,6 +392,49 @@ pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
     panel.centered(size)
 }
 
+pub(crate) type CardRow = Vec<(String, ContentStyle)>;
+
+/// A page panel with a bordered card for the highlighted row under the list, left out when the
+/// page has no room for it.
+pub(crate) fn panel_with_card(
+    spec: &Spec,
+    list: &List,
+    size: (usize, usize),
+    card: impl FnOnce(usize) -> Vec<CardRow>,
+) -> Panel {
+    let mut panel = panel(spec, list, size);
+    let layout = layout(spec, &list.filter.text(), size);
+    let Some(&index) = layout.order.get(list.selected) else {
+        return panel;
+    };
+    let body = card(index);
+    let footer = if spec.footer.is_empty() { 0 } else { 3 };
+    let start = top(spec) + viewport(spec, &layout, size) + footer + 1;
+    let width = panel.width;
+    if body.is_empty() || start + body.len() + 2 > panel.lines.len() {
+        return panel;
+    }
+    let edge = style(crate::chrome::BORDER, PANEL, false);
+    let rule = "─".repeat(width.saturating_sub(8));
+    let mut lines = vec![row(width, vec![(3, format!("┌{rule}┐"), edge)])];
+    for cells in body {
+        let mut placed = vec![(3, "│".to_owned(), edge)];
+        let mut column = 5;
+        for (text, ink) in cells {
+            let wide = terminal::cell_width(&text);
+            placed.push((column, text, ink));
+            column += wide + 1;
+        }
+        placed.push((width.saturating_sub(4), "│".to_owned(), edge));
+        lines.push(row(width, placed));
+    }
+    lines.push(row(width, vec![(3, format!("└{rule}┘"), edge)]));
+    for (offset, line) in lines.into_iter().enumerate() {
+        panel.lines[start + offset] = line;
+    }
+    panel
+}
+
 /// The page grid shared by every row: the label column, then the value column three cells later
 /// and the description three cells after it, each as wide as its widest entry and clipped so the
 /// grid ends at the right inset.

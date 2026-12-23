@@ -5,6 +5,7 @@ use crate::{
     presentation::ShellPalette,
     view,
 };
+use async_channel::Sender;
 use gpui::{Div, FontWeight, Role, ScrollHandle, Stateful, div, prelude::*, px, rgb};
 use std::{collections::HashSet, rc::Rc};
 
@@ -31,6 +32,7 @@ pub(super) struct IdleData<'a> {
     pub link_editor_open: bool,
     pub export_menu_open: bool,
     pub transcript_search_open: bool,
+    pub rename_open: bool,
     pub bookmarks: &'a HashSet<String>,
     pub connected: bool,
     pub has_directory: bool,
@@ -314,6 +316,55 @@ pub(super) fn render_note_card(
 }
 
 fn page_head(heading: impl Into<gpui::SharedString>, right: Div, p: ShellPalette) -> Stateful<Div> {
+    titled_head(heading, None, right, p)
+}
+
+fn rename_pencil(open: bool, p: ShellPalette, tx: &Sender<super::super::Action>) -> Stateful<Div> {
+    let tx = tx.clone();
+    crate::gpui_view::action_button_with_body(
+        "meeting-recap-pencil".into(),
+        div().child(super::super::icons::icon(
+            super::super::icons::Icon::Edit,
+            16.,
+            p.secondary_ink,
+        )),
+        "Rename meeting".into(),
+        Some(open),
+        Rc::new(move || {
+            let _ = tx.try_send(super::super::Action::Meeting(Action::RenameEditor(!open)));
+        }),
+    )
+    .debug_selector(|| "meeting-recap-pencil".into())
+}
+
+fn rename_editor(
+    row: Div,
+    meeting_id: String,
+    enabled: bool,
+    tx: &Sender<super::super::Action>,
+) -> Stateful<Div> {
+    let tx = tx.clone();
+    div()
+        .id("meeting-recap-rename-editor")
+        .debug_selector(|| "meeting-recap-rename-editor".into())
+        .capture_key_down(move |event, _, cx| {
+            let action = match event.keystroke.key.as_str() {
+                "escape" => Action::RenameEditor(false),
+                "enter" if enabled => Action::RenameRecent(meeting_id.clone()),
+                _ => return,
+            };
+            cx.stop_propagation();
+            let _ = tx.try_send(super::super::Action::Meeting(action));
+        })
+        .child(row)
+}
+
+fn titled_head(
+    heading: impl Into<gpui::SharedString>,
+    beside: Option<Stateful<Div>>,
+    right: Div,
+    p: ShellPalette,
+) -> Stateful<Div> {
     div()
         .id("meeting-head")
         .debug_selector(|| "meeting-head".into())
@@ -328,11 +379,19 @@ fn page_head(heading: impl Into<gpui::SharedString>, right: Div, p: ShellPalette
         .w_full()
         .child(
             div()
-                .text_size(px(24.))
-                .line_height(px(30.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(p.ink))
-                .child(heading.into()),
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(24.))
+                        .line_height(px(30.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.ink))
+                        .child(heading.into()),
+                )
+                .children(beside),
         )
         .child(right)
 }
@@ -622,7 +681,12 @@ pub(super) fn render_home(
                 .items_center()
                 .justify_center()
                 .gap(px(9.))
-                .child(source_btn)
+                .child(
+                    div()
+                        .relative()
+                        .child(source_btn)
+                        .children(data.source_picker_open.then(|| source_menu(data, controls))),
+                )
                 .child(visuals::divider_v(20., p))
                 .child(mic_btn)
                 .child(visuals::divider_v(20., p))
@@ -655,83 +719,6 @@ pub(super) fn render_home(
                 .text_color(rgb(p.danger_ink))
                 .child(notice.to_owned()),
         );
-    }
-
-    if data.source_picker_open {
-        let picker = div()
-            .id("meeting-source-popover")
-            .debug_selector(|| "meeting-source-popover".into())
-            .scene_probe("meeting-source-popover")
-            .flex()
-            .flex_col()
-            .w_full()
-            .max_w(px(420.))
-            .p(px(8.))
-            .gap(px(6.))
-            .rounded(px(14.))
-            .border_1()
-            .border_color(rgb(p.divider))
-            .bg(rgb(p.sheet))
-            .shadow(super::super::shell::lifted(p))
-            .children(SourceKind::ALL.into_iter().map(|source| {
-                let selected = data.prefs.source == source;
-                let tx = controls.tx.clone();
-                div()
-                    .id(match source {
-                        SourceKind::SystemAudio => "meeting-pick-system",
-                        SourceKind::MeetTab => "meeting-pick-tab",
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .p(px(10.))
-                    .rounded(px(10.))
-                    .cursor_pointer()
-                    .bg(if selected {
-                        super::super::shell::alpha(p.accent_graphic, 0.12)
-                    } else {
-                        super::super::shell::alpha(p.sheet, 0.)
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        super::super::shell::alpha(p.accent_graphic, 0.45)
-                    } else {
-                        super::super::shell::alpha(p.divider, 0.)
-                    })
-                    .hover(move |s| s.bg(rgb(p.hover)))
-                    .child(super::super::icons::icon(
-                        visuals::source_icon(source),
-                        16.,
-                        if selected {
-                            p.accent_graphic
-                        } else {
-                            p.secondary_ink
-                        },
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if selected {
-                                        p.accent_graphic
-                                    } else {
-                                        p.ink
-                                    }))
-                                    .child(source.label()),
-                            )
-                            .child(caption(source.detail(), p)),
-                    )
-                    .on_click(move |_, _, _| {
-                        let _ = tx.try_send(super::super::Action::Meeting(Action::Source(source)));
-                    })
-            }));
-        hero = hero.child(picker);
     }
 
     let source_hint = format!(
@@ -831,68 +818,67 @@ pub(super) fn render_home(
     } else {
         for (idx, item) in visible.into_iter().enumerate() {
             let meta = format!("{} · {}", item.status, item.updated_at);
-            let open_id = format!("recent-open-{}", view::safe_text(&item.meeting_id));
             let row_tx = controls.tx.clone();
             let row_item = item.clone();
+            let row_body = div()
+                .flex()
+                .items_center()
+                .gap(px(18.))
+                .w_full()
+                .child(visuals::level_meter(
+                    "meeting-recent-meter",
+                    11,
+                    7 + idx,
+                    Some(43.),
+                    32.,
+                    p,
+                    false,
+                    false,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.ink))
+                                .child(item.title.clone()),
+                        )
+                        .child(caption(meta, p)),
+                )
+                .child(
+                    super::super::shell::mono()
+                        .text_size(px(13.))
+                        .text_color(rgb(p.secondary_ink))
+                        .child(item.stamp()),
+                )
+                .child(super::super::icons::icon(
+                    super::super::icons::Icon::ChevronRight,
+                    16.,
+                    p.secondary_ink,
+                ));
             recent_section = recent_section.child(
-                div()
-                    .id(format!(
-                        "meeting-recent-row-{}",
-                        view::safe_text(&item.meeting_id)
-                    ))
-                    .flex()
-                    .items_center()
-                    .gap(px(18.))
-                    .min_h(px(62.))
-                    .px(px(6.))
-                    .border_t_1()
-                    .border_color(rgb(p.divider))
-                    .hover(move |style| style.bg(rgb(p.hover)))
-                    .cursor_pointer()
-                    .child(visuals::level_meter(
-                        "meeting-recent-meter",
-                        11,
-                        7 + idx,
-                        Some(43.),
-                        32.,
-                        p,
-                        false,
-                        false,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(p.ink))
-                                    .child(item.title.clone()),
-                            )
-                            .child(caption(meta, p)),
-                    )
-                    .child(
-                        super::super::shell::mono()
-                            .text_size(px(13.))
-                            .text_color(rgb(p.secondary_ink))
-                            .child(item.stamp()),
-                    )
-                    .child(controls.button(
-                        &open_id,
-                        "Open",
-                        Action::OpenRecent(item.clone()),
-                        data.can_read(),
-                        None,
-                    ))
-                    .on_click(move |_, _, _| {
+                crate::gpui_view::action_button_with_body(
+                    format!("meeting-recent-row-{}", view::safe_text(&item.meeting_id)),
+                    row_body,
+                    view::safe_text(&item.title),
+                    None,
+                    Rc::new(move || {
                         let _ = row_tx.try_send(super::super::Action::Meeting(Action::OpenRecent(
                             row_item.clone(),
                         )));
                     }),
+                )
+                .min_h(px(62.))
+                .px(px(6.))
+                .border_t_1()
+                .border_color(rgb(p.divider))
+                .hover(move |style| style.bg(rgb(p.hover))),
             );
         }
     }
@@ -916,6 +902,67 @@ pub(super) fn render_home(
                 .child(hero)
                 .child(recent_section),
         )
+}
+
+fn source_menu(data: &IdleData<'_>, controls: &Controls<'_>) -> gpui::Deferred {
+    let p = controls.palette;
+    let menu = div()
+        .id("meeting-source-popover")
+        .debug_selector(|| "meeting-source-popover".into())
+        .scene_probe("meeting-source-popover")
+        .absolute()
+        .top(px(38.))
+        .left_0()
+        .flex()
+        .flex_col()
+        .w(px(206.))
+        .p(px(6.))
+        .gap(px(2.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(rgb(p.divider))
+        .bg(rgb(p.sheet))
+        .occlude()
+        .shadow(super::super::shell::lifted(p))
+        .children(SourceKind::ALL.into_iter().map(|source| {
+            let selected = data.prefs.source == source;
+            let tx = controls.tx.clone();
+            let ink = if selected { p.accent_graphic } else { p.ink };
+            div()
+                .id(match source {
+                    SourceKind::SystemAudio => "meeting-pick-system",
+                    SourceKind::MeetTab => "meeting-pick-tab",
+                })
+                .role(Role::MenuItem)
+                .aria_label(source.label())
+                .aria_selected(selected)
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .p(px(10.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .text_size(px(14.))
+                .text_color(rgb(ink))
+                .hover(move |style| style.bg(rgb(p.hover)))
+                .child(super::super::icons::icon(
+                    visuals::source_icon(source),
+                    16.,
+                    ink,
+                ))
+                .child(div().flex_1().child(source.label()))
+                .when(selected, |item| {
+                    item.child(super::super::icons::icon(
+                        super::super::icons::Icon::Check,
+                        15.,
+                        p.accent_graphic,
+                    ))
+                })
+                .on_click(move |_, _, _| {
+                    let _ = tx.try_send(super::super::Action::Meeting(Action::Source(source)));
+                })
+        }));
+    gpui::deferred(menu).with_priority(1)
 }
 
 pub(super) fn render_live_idle(data: &IdleData<'_>, controls: &Controls<'_>) -> Div {
@@ -1402,8 +1449,9 @@ pub(super) fn render_recap_idle(
     };
 
     let has_notes = data.recent_notes.is_some();
-    let head = page_head(
+    let head = titled_head(
         item.title.clone(),
+        Some(rename_pencil(data.rename_open, p, controls.tx)),
         row()
             .gap(px(8.))
             .child(controls.button(
@@ -1412,13 +1460,6 @@ pub(super) fn render_recap_idle(
                 Action::ToggleExportMenu,
                 has_notes,
                 Some(data.export_menu_open),
-            ))
-            .child(controls.button(
-                "copy-transcript",
-                "Copy transcript",
-                Action::CopyTranscript,
-                has_notes,
-                None,
             ))
             .child(controls.button(
                 "copy-summary",
@@ -1556,21 +1597,26 @@ pub(super) fn render_recap_idle(
             el
         });
     if let Some(rename) = rename_field {
-        summary_col = summary_col.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_end()
-                .gap(px(8.))
-                .child(div().flex_1().min_w(px(200.)).child(rename))
-                .child(controls.button(
-                    "recap-rename",
-                    "Rename",
-                    Action::RenameRecent(item.meeting_id.clone()),
-                    data.connected && data.has_directory && !data.busy,
-                    None,
-                )),
-        );
+        let enabled = data.connected && data.has_directory && !data.busy;
+        let rename_row = div()
+            .flex()
+            .flex_wrap()
+            .items_end()
+            .gap(px(8.))
+            .child(div().flex_1().min_w(px(200.)).child(rename))
+            .child(controls.button(
+                "recap-rename",
+                "Rename",
+                Action::RenameRecent(item.meeting_id.clone()),
+                enabled,
+                None,
+            ));
+        summary_col = summary_col.child(rename_editor(
+            rename_row,
+            item.meeting_id.clone(),
+            enabled,
+            controls.tx,
+        ));
     }
 
     let segments = data.recent_notes.map_or(&[][..], |n| n.segments.as_slice());
@@ -2024,4 +2070,68 @@ pub(super) fn render_empty_idle(data: &IdleData<'_>, controls: &Controls<'_>) ->
                         .rounded(px(10.)),
                 ),
         )
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    struct Editor(Sender<super::super::super::Action>, gpui::FocusHandle);
+
+    impl gpui::Render for Editor {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let palette = crate::presentation::shell_palette("dark", true);
+            div()
+                .child(rename_pencil(false, palette, &self.0))
+                .child(rename_editor(
+                    div().child(
+                        div()
+                            .id("name")
+                            .track_focus(&self.1)
+                            .child("Release planning"),
+                    ),
+                    "meeting-1".into(),
+                    true,
+                    &self.0,
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn the_pencil_opens_rename_enter_saves_and_escape_changes_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (tx, rx) = async_channel::unbounded();
+        let (view, cx) = cx.add_window_view(move |_, cx| Editor(tx, cx.focus_handle()));
+        cx.run_until_parked();
+        let pencil = cx.debug_bounds("meeting-recap-pencil").unwrap();
+        cx.simulate_click(pencil.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::super::super::Action::Meeting(Action::RenameEditor(
+                true
+            )))
+        ));
+        cx.update(|window, cx| {
+            let handle = view.read(cx).1.clone();
+            window.focus(&handle, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::super::super::Action::Meeting(Action::RenameRecent(id))) if id == "meeting-1"
+        ));
+        cx.simulate_keystrokes("escape");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::super::super::Action::Meeting(Action::RenameEditor(
+                false
+            )))
+        ));
+        assert!(rx.is_empty());
+    }
 }

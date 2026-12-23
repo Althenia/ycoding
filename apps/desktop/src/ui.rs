@@ -143,6 +143,161 @@ pub struct AtRevision<T> {
     pub value: T,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Workload {
+    pub read_at: u64,
+    pub running: Option<usize>,
+    pub waiting: Option<usize>,
+    pub routes: Vec<RunningRoute>,
+    pub open: Option<OpenWork>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RunningRoute {
+    pub title: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub profile: Option<String>,
+    pub source: RouteSource,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RouteSource {
+    #[default]
+    Session,
+    Default,
+    NoDefault,
+    DefaultFailed,
+    SessionFailed,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OpenWork {
+    pub shells: usize,
+    pub subagents: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProjectChanges {
+    pub failure: Option<String>,
+    pub machine: u64,
+    pub settled: std::collections::BTreeMap<ProjectRequest, Settled>,
+    pub stoppable: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ProjectRequest {
+    Create,
+    Add(String),
+    Update(String),
+    Delete(String),
+    Remove(String),
+}
+
+impl ProjectRequest {
+    pub fn of_intent(intent: &Intent) -> Option<Self> {
+        Some(match intent {
+            Intent::CreateProject { .. } => Self::Create,
+            Intent::UpdateProject { project, .. } => Self::Update(project.clone()),
+            Intent::DeleteProject { project, .. } => Self::Delete(project.clone()),
+            Intent::ChangeMember { change, .. } => match change {
+                MemberChange::Attach { project, .. } | MemberChange::New { project, .. } => {
+                    Self::Add(project.clone())
+                }
+                MemberChange::Detach { project, .. }
+                | MemberChange::StopAndDetach { project, .. }
+                | MemberChange::Delete { project, .. } => Self::Remove(project.clone()),
+            },
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Settled {
+    pub saved: u64,
+    pub failed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reply {
+    Waiting,
+    Saved,
+    Refused,
+}
+
+impl Settled {
+    pub fn reply_since(self, before: Self, busy: bool) -> Reply {
+        if busy {
+            Reply::Waiting
+        } else if self.saved > before.saved {
+            Reply::Saved
+        } else if self.failed > before.failed {
+            Reply::Refused
+        } else {
+            Reply::Waiting
+        }
+    }
+}
+
+impl ProjectChanges {
+    pub fn of(&self, request: &ProjectRequest) -> Settled {
+        self.settled.get(request).copied().unwrap_or_default()
+    }
+
+    pub fn leave_machine(&mut self) {
+        self.machine += 1;
+        self.failure = None;
+        self.stoppable = None;
+    }
+
+    pub fn record(&mut self, request: &ProjectRequest, saved: bool) {
+        let settled = self.settled.entry(request.clone()).or_default();
+        if saved {
+            settled.saved += 1;
+        } else {
+            settled.failed += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod project_reply_tests {
+    use super::*;
+
+    #[test]
+    fn own_reply_a_refused_create_keeps_its_form_when_another_change_succeeds() {
+        let mut changes = ProjectChanges::default();
+        let before = changes.of(&ProjectRequest::Create);
+        changes.record(&ProjectRequest::Create, false);
+        changes.record(&ProjectRequest::Add("cgrp_x".into()), true);
+        let now = changes.of(&ProjectRequest::Create);
+        assert_eq!(now.reply_since(before, false), Reply::Refused);
+    }
+
+    #[test]
+    fn own_reply_a_save_sent_under_an_old_failure_still_counts() {
+        let request = ProjectRequest::Update("cgrp_x".into());
+        let mut changes = ProjectChanges::default();
+        changes.record(&request, false);
+        let before = changes.of(&request);
+        assert_eq!(
+            changes.of(&request).reply_since(before, false),
+            Reply::Waiting
+        );
+        assert_eq!(
+            changes.of(&request).reply_since(before, true),
+            Reply::Waiting
+        );
+        changes.record(&request, true);
+        assert_eq!(
+            changes.of(&request).reply_since(before, false),
+            Reply::Saved
+        );
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub meeting: crate::meeting::View,
@@ -153,6 +308,8 @@ pub struct State {
     pub backend_settings_busy: bool,
     pub backend_settings_review: bool,
     pub backend_settings_notice: Option<String>,
+    pub workload: Option<Workload>,
+    pub monitoring_read_at: Option<u64>,
     pub page: Page,
     pub sessions: Read<AtRevision<SessionPage>>,
     pub dot_threads: Read<AtRevision<Vec<DotThreadSummary>>>,
@@ -214,6 +371,7 @@ pub struct State {
     pub service_review_required: bool,
     pub remote_pending: Option<bool>,
     pub project_busy: bool,
+    pub project_changes: ProjectChanges,
     pub attachment: Option<AttachmentExport>,
     pub session_tool: Option<crate::session_tools::Progress>,
     pub inspector: Option<(u64, crate::inspector::Content)>,
@@ -966,6 +1124,7 @@ mod desktop_update_tests {
 pub struct BackendSettings {
     pub source: ModelSource,
     pub round_trip_ms: Option<u64>,
+    pub runtime_kind: Read<String>,
     pub keep_awake: Read<KeepAwake>,
     pub switches: Read<IntegrationSwitches>,
     pub quota_refresh: Read<crate::quota_interval::Interval>,
@@ -973,6 +1132,15 @@ pub struct BackendSettings {
     pub samples: Read<Vec<LatencySample>>,
     pub monitoring: Read<Vec<String>>,
     pub saved_permissions: Read<Vec<SavedPermission>>,
+    pub agent_settings: Read<AgentSettings>,
+    pub session_defaults: Read<SessionDefaults>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentSettings {
+    pub default_agent: String,
+    pub skills: bool,
+    pub memory: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1004,6 +1172,18 @@ pub enum BackendSettingsChange {
     QuotaRefreshInterval(u32),
     Plugins(bool),
     McpServers(bool),
+    DefaultAgent(String),
+    SkillActivation(bool),
+    ProjectMemory(bool),
+    AgentDefaults,
+    AutonomyDefault(bool),
+    SandboxDefault(bool),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionDefaults {
+    pub modes: AutonomyModes,
+    pub execution: Option<ExecutionMode>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1115,6 +1295,10 @@ pub enum MemberChange {
         session_id: String,
     },
     Detach {
+        project: String,
+        session_id: String,
+    },
+    StopAndDetach {
         project: String,
         session_id: String,
     },
@@ -1676,12 +1860,25 @@ pub struct TranscriptHistory {
     pub session_id: String,
     pub revision: u64,
     pub generation: u64,
+    pub list: u64,
     pub notices: Read<Vec<TranscriptNotice>>,
+    pub position: Option<ReadPosition>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadPosition {
+    pub after: u64,
+    pub cues: Vec<serde_json::Value>,
+}
+
+pub fn next_list() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TranscriptNotice {
-    Recall(serde_json::Value),
+    Recall(std::sync::Arc<serde_json::Value>),
     Lifecycle(ycoding_client::lifecycle::Step),
 }
 
@@ -1772,7 +1969,30 @@ pub struct ModelCatalog {
     pub items: Vec<ModelItem>,
     pub current: Option<ModelChoice>,
     pub default: Option<ModelChoice>,
+    pub agents: Vec<AgentModel>,
+    pub location_default: Option<ModelChoice>,
     pub running: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentModel {
+    pub id: String,
+    pub selectable: bool,
+    pub model: Option<ModelChoice>,
+}
+
+impl ModelCatalog {
+    pub fn default_for(&self, agent: Option<&str>) -> Option<ModelChoice> {
+        self.agents
+            .iter()
+            .find(|entry| agent.map_or(entry.selectable, |id| entry.id == id))
+            .and_then(|entry| entry.model.clone())
+            .or_else(|| self.location_default.clone())
+    }
+
+    pub fn next_choice(&self) -> Option<&ModelChoice> {
+        self.current.as_ref().or(self.default.as_ref())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -1901,6 +2121,7 @@ pub enum MessagePart {
         bytes: u64,
     },
     Compaction(Compaction),
+    Unanswered,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1945,6 +2166,19 @@ pub struct PendingRequest {
     pub details: DisplayValue,
     pub kind: RequestKind,
     pub created: Option<u64>,
+}
+
+impl PendingRequest {
+    pub fn is_question_form(&self) -> bool {
+        matches!(
+            self.kind,
+            RequestKind::Form(_) | RequestKind::Review(ReviewKind::Form(_))
+        ) && matches!(
+            &self.details,
+            DisplayValue::Fields(fields)
+                if fields.get("kind") == Some(&DisplayValue::Text("question".into()))
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2489,6 +2723,10 @@ pub enum Intent {
     CheckForUpdates,
     AutomaticUpdates(bool),
     InstallDesktopUpdate(String),
+    ReadWorkload {
+        revision: u64,
+        session: Option<String>,
+    },
     ReadBackendSettings {
         revision: u64,
         source: ModelSource,
@@ -2538,6 +2776,7 @@ pub enum Intent {
         name: String,
         directory: String,
         outcome: Option<String>,
+        master_session_id: Option<String>,
     },
     UpdateProject {
         revision: u64,

@@ -121,7 +121,7 @@ async fn request_headers_and_body_are_built_from_the_typed_selected_credential()
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["name"], "synthetic_host.local");
         assert_eq!(body["installation_id"], "synthetic_installation");
-        assert_eq!(body["app_server_version"], "0.163.0-alpha.10.2");
+        assert_eq!(body["app_server_version"], "0.177.4");
         assert_eq!(
             body.get("server_id").and_then(serde_json::Value::as_str),
             (phase == Phase::Refresh).then_some("synthetic_server")

@@ -1,10 +1,6 @@
-//! Minimal durable measurements from one matched dry-run batch.
-use super::{EvaluationBasis, Execution, Outcome, VersionId};
-use crate::resources::memory::format::sha256;
-use serde_json::{Value, json};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::Path,
     time::{Duration, SystemTime},
 };
@@ -74,143 +70,6 @@ pub fn validate_comparison_report(input: &JsonValue, now: SystemTime) -> Result<
         return Err("native comparison receipt has expired");
     }
     Ok(())
-}
-
-pub(super) struct Receipt {
-    pub id: String,
-    pub execution: Option<Execution>,
-    pub eligibility: &'static str,
-}
-
-pub(super) struct Batch {
-    pub task: String,
-    pub round: u8,
-    pub phase: &'static str,
-    pub base: VersionId,
-    pub basis: EvaluationBasis,
-    pub finding: &'static str,
-    pub evidence: Vec<String>,
-    pub baseline: Option<Execution>,
-    pub probes: Vec<Receipt>,
-    pub parents: Vec<String>,
-    pub result: &'static str,
-}
-
-pub(super) fn candidate_id(
-    task: &str,
-    round: u8,
-    base: &VersionId,
-    revision: &VersionId,
-) -> String {
-    sha256(format!("{task}:{round}:{}:{}", base.0, revision.0))
-}
-
-fn metrics(execution: &Execution, basis: EvaluationBasis) -> Value {
-    let outcome = match execution.outcome {
-        Outcome::Completed => "completed",
-        Outcome::Failed(_) => "failed",
-        Outcome::Abstained => "abstained",
-        Outcome::Exhausted => "exhausted",
-    };
-    json!({
-        "outcome": outcome,
-        "tokens": execution.tokens,
-        "latencyMs": execution.latency_ms,
-        "tokenBasis": match basis {
-            EvaluationBasis::DryRun => "estimated",
-            EvaluationBasis::Fixture => "synthetic",
-        },
-        "costMicrousd": null,
-    })
-}
-
-pub(super) fn write(directory: &Path, batch: Batch) -> io::Result<()> {
-    let Batch {
-        task,
-        round,
-        phase,
-        base,
-        basis,
-        finding,
-        evidence,
-        baseline,
-        probes,
-        parents,
-        result,
-    } = batch;
-    let baseline = baseline.as_ref().map(|execution| metrics(execution, basis));
-    let finding_id = sha256(format!(
-        "{task}:{round}:{}:{finding}:{}",
-        base.0,
-        evidence.join(":")
-    ));
-    let mut pairs = Vec::new();
-    let mut unpaired = Vec::new();
-    for Receipt {
-        id,
-        execution,
-        eligibility,
-    } in probes
-    {
-        match execution {
-            Some(execution) => pairs.push(json!({
-                "task": task, "candidateID": id, "findingID": finding_id,
-                "baseline": baseline, "candidate": metrics(&execution, basis), "eligibility": eligibility,
-            })),
-            None => unpaired.push(json!({
-                "candidateID": id, "findingID": finding_id, "reason": eligibility,
-            })),
-        }
-    }
-    if pairs.is_empty() && unpaired.is_empty() {
-        unpaired.push(json!({"reason": result}));
-    }
-    let now = SystemTime::now();
-    let report = json!({
-        "source": if basis == EvaluationBasis::DryRun { "recorded" } else { "synthetic" },
-        "measurement": if basis == EvaluationBasis::DryRun { "native-dry-run" } else { "fixture-execution" },
-        "recordedAtMs": epoch_millis(now),
-        "task": task,
-        "round": round,
-        "phase": phase,
-        "finding": {"id": finding_id, "kind": finding, "baseVersion": base.0, "evidenceIDs": evidence},
-        "parentCandidateIDs": parents,
-        "result": result,
-        "baseline": baseline,
-        "pairs": pairs,
-        "unpaired": unpaired,
-    });
-    fs::create_dir_all(directory)?;
-    if !managed_dir(directory)? {
-        return Err(io::Error::other(
-            "comparison directory is not a real operator-owned directory",
-        ));
-    }
-    let _lock = lock(directory)?;
-    prune(directory, now, MAX_RECEIPTS - 1)?;
-    let stem = format!("{task}-{round}-{phase}");
-    let staging = directory.join(format!("{stem}.tmp"));
-    let destination = directory.join(format!("{stem}.json"));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&staging)?;
-    let result = (|| {
-        file.write_all(report.to_string().as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&staging, destination)?;
-        #[cfg(unix)]
-        fs::File::open(directory)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(staging);
-    }
-    result
 }
 
 fn lock(directory: &Path) -> io::Result<fs::File> {
@@ -406,6 +265,8 @@ fn owned_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::io::Write;
 
     fn receipt(
         directory: &Path,

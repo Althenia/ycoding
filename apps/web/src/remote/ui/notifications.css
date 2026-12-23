@@ -421,3 +421,21 @@
   .yc-toast.mutation-toast { grid-template-columns: 34px minmax(0, 1fr) auto; }
   .mutation-toast .yc-toast__open { grid-area: 2 / 2; justify-self: start; }
 }
+
+[data-suite-surface="notifications-inbox"] .yc-notification-group h3 {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+[data-suite-surface="notifications-inbox"] {
+  display: flex;
+  flex-direction: column;
+}
+
+[data-suite-surface="notifications-inbox"] .yc-notification-panel__alerts {
+  order: 1;
+}

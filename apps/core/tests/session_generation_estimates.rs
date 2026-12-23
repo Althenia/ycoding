@@ -492,14 +492,23 @@ async fn a_stream_without_usage_or_output_records_no_generation_timing() {
 #[compio::test]
 async fn a_stream_that_fails_after_output_without_a_terminal_event_still_records_its_estimate() {
     let chunk = serde_json::json!({"id": "reply", "choices": [{"index": 0, "delta": {"content": "hello world"}, "finish_reason": null}]});
-    let (_, rows, outcome) = run_outcome(vec![format!(
-        "data: {chunk}\n\ndata: {{\"id\":\"reply\",\"choices\":\"broken\"}}\n\n"
-    )])
-    .await;
-    assert!(
-        outcome.unwrap_err().contains("provider.invalid-output"),
+    let broken = format!("data: {chunk}\n\ndata: {{\"id\":\"reply\",\"choices\":\"broken\"}}\n\n");
+    let (store, rows, outcome) = run_outcome(vec![broken; 4]).await;
+    assert_eq!(outcome, Ok(()));
+    let session = session::Id::new("ses_one").unwrap();
+    let Some(session_message::Info::Assistant(last)) = Service::new(store.client())
+        .latest(&session, "assistant")
+        .unwrap()
+    else {
+        panic!("missing reply")
+    };
+    assert_eq!(
+        last.error.as_ref().unwrap().r#type.as_str(),
+        Some("provider.invalid-output"),
         "the stream must fail before any finish event"
     );
-    assert_eq!(rows.len(), 1);
-    assert_estimated_only(&rows[0], 3.0);
+    assert_eq!(rows.len(), 4);
+    for row in &rows {
+        assert_estimated_only(row, 3.0);
+    }
 }

@@ -176,6 +176,8 @@ pub(super) fn models(source: ui::ModelSource) -> Read<ui::AtRevision<ui::ModelCa
                 variant: Some("high".into()),
             }),
             running: false,
+            agents: Vec::new(),
+            location_default: None,
         },
     })
 }
@@ -428,6 +430,16 @@ pub(super) fn settings() -> State {
         value: ui::BackendSettings {
             source: ui::ModelSource::Directory(None),
             round_trip_ms: Some(12),
+            runtime_kind: ui::Read::Ready("shared".into()),
+            session_defaults: Read::Ready(ui::SessionDefaults {
+                modes: ui::AutonomyModes([ui::Autonomy::Manual; 3]),
+                execution: Some(ui::ExecutionMode::Sandboxed),
+            }),
+            agent_settings: Read::Ready(ui::AgentSettings {
+                default_agent: "god".into(),
+                skills: true,
+                memory: true,
+            }),
             switches: Read::Ready(ui::IntegrationSwitches {
                 plugins: true,
                 mcp_servers: true,
@@ -475,6 +487,10 @@ pub(super) fn settings() -> State {
 }
 
 pub(super) fn usage() -> State {
+    usage_for(&usage::Query::default())
+}
+
+pub(super) fn usage_for(query: &usage::Query) -> State {
     const NOW: u64 = 1_800_000_000_000;
     const DAY: u64 = 86_400_000;
     let mut state = connected(Page::Usage);
@@ -522,14 +538,43 @@ pub(super) fn usage() -> State {
         row["model"] = serde_json::json!({"providerID":provider,"id":id});
         row
     });
+    let labels: &[&str] = match query.view {
+        usage::View::Hourly => &["09:00", "10:00", "11:00"],
+        usage::View::Monthly => &["2026-10", "2026-11", "2026-12"],
+        usage::View::Sessions | usage::View::Prompts => &[
+            "Harden relay reconnect backoff",
+            "Audit MoQ carrier fault isolation",
+            "Draft the migration guide",
+        ],
+        usage::View::Projects => &["YCoding", "Documentation", "Other repository"],
+        usage::View::Agents => &["build", "explore", "review"],
+        usage::View::Tasks => &["Check the build", "Review the diff", "Write release notes"],
+        _ => &[],
+    };
+    let models = models
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut row)| {
+            if let Some(label) = labels.get(index) {
+                row["key"] = serde_json::json!(label);
+                row["label"] = serde_json::json!(label);
+            }
+            row
+        })
+        .collect::<Vec<_>>();
     let value = serde_json::json!({
         "status":"ready",
+        "groups":2,
+        "rows":[
+            {"providerID":"openai","modelID":"gpt-5.4-codex","agent":"build","fallbacks":2,"escalated":1,"rejected":0,"last":NOW},
+            {"providerID":"anthropic","modelID":"claude-sonnet-4.6","agent":"review","fallbacks":0,"escalated":0,"rejected":1,"last":NOW}
+        ],
         "live":{"active":0,"streaming":0,"models":[],"history":[]},
         "quota":{"status":"preparing"},
         "daily":{"rows":days,"total":metrics(186, 1_400_000, 98_000, 4.86, 2)},
         "breakdown":{"rows":models,"total":metrics(186, 1_400_000, 98_000, 4.86, 2)},
     });
-    let mut report = usage::present(&usage::Query::default(), &value, NOW);
+    let mut report = usage::present(query, &value, NOW);
     let mut rows = Vec::new();
     for (provider, account, windows) in [
         (

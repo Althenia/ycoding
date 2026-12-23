@@ -255,6 +255,7 @@ pub struct State {
     pub working_diff: Read<DiffSnapshot>,
     pub branch_diff: Read<DiffSnapshot>,
     pub restore_busy: bool,
+    pub staged: Option<(String, Read<StagedRestore>)>,
     pub restore_status: Option<String>,
     pub restore_error: Option<String>,
     pub mcp_target: Option<McpAppTarget>,
@@ -298,6 +299,9 @@ impl State {
                 self.restore_busy = true;
                 self.restore_status = None;
                 self.restore_error = None;
+            }
+            Command::ReadStaged { message_id, .. } => {
+                self.staged = Some((message_id.clone(), Read::Loading));
             }
             Command::LoadMcpApp { target, .. } => {
                 self.mcp_target = Some(target.clone());
@@ -377,6 +381,11 @@ pub enum Command {
         session_id: String,
         expected_revert: String,
     },
+    ReadStaged {
+        revision: Revision,
+        session_id: String,
+        message_id: String,
+    },
     LoadMcpApp {
         revision: Revision,
         target: McpAppTarget,
@@ -401,7 +410,8 @@ impl Command {
                 Self::ListDir { .. } | Self::FindFiles { .. },
             )
             | (Self::ReadFile { .. }, Self::ReadFile { .. })
-            | (Self::LoadMcpApp { .. }, Self::LoadMcpApp { .. }) => true,
+            | (Self::LoadMcpApp { .. }, Self::LoadMcpApp { .. })
+            | (Self::ReadStaged { .. }, Self::ReadStaged { .. }) => true,
             (Self::LoadVcsDiff { mode, .. }, Self::LoadVcsDiff { mode: other, .. }) => {
                 mode == other
             }
@@ -429,6 +439,7 @@ impl Command {
             | Self::StageRevert { revision, .. }
             | Self::CommitRevert { revision, .. }
             | Self::ClearRevert { revision, .. }
+            | Self::ReadStaged { revision, .. }
             | Self::LoadMcpApp { revision, .. } => *revision,
         }
     }
@@ -442,7 +453,8 @@ impl Command {
             | Self::LoadVcsDiff { session_id, .. }
             | Self::StageRevert { session_id, .. }
             | Self::CommitRevert { session_id, .. }
-            | Self::ClearRevert { session_id, .. } => session_id,
+            | Self::ClearRevert { session_id, .. }
+            | Self::ReadStaged { session_id, .. } => session_id,
             Self::LoadMcpApp { target, .. } => &target.session_id,
         }
     }
@@ -475,12 +487,46 @@ pub enum Outcome {
         result: Result<(), String>,
     },
     RevertCleared {
-        result: Result<(), String>,
+        result: Result<String, String>,
     },
     McpAppLoaded {
         target: McpAppTarget,
         result: Result<Option<Box<McpAppData>>, String>,
     },
+    StagedRead {
+        message_id: String,
+        result: Result<StagedRestore, String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StagedRestore {
+    pub restored: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+}
+
+fn staged_restore(session: &Value, message_id: &str) -> Result<StagedRestore, String> {
+    let revert = &session["revert"];
+    if revert["messageID"].as_str() != Some(message_id) {
+        return Err("The staged restore changed. Refresh before committing.".to_owned());
+    }
+    let rows = |name: &str| revert[name].as_array().into_iter().flatten();
+    let value = |row: &Value, name: &str| {
+        row[name]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "The staged restore did not name its files.".to_owned())
+    };
+    Ok(StagedRestore {
+        restored: rows("files")
+            .map(|row| value(row, "file"))
+            .collect::<Result<_, _>>()?,
+        skipped: rows("skipped")
+            .map(|row| -> Result<(String, String), String> {
+                Ok((value(row, "file")?, value(row, "reason")?))
+            })
+            .collect::<Result<_, String>>()?,
+    })
 }
 
 pub fn validate_relative_path(path: &str) -> Result<&str, &'static str> {
@@ -1109,10 +1155,10 @@ pub fn apply_outcome(
         Outcome::RevertStaged { message_id, result } => {
             state.restore_busy = false;
             match result {
-                Ok(staged) => {
+                Ok(report) => {
                     state.restore_error = None;
                     state.restore_status =
-                        Some(format!("Staged restore at {message_id} ({staged})."));
+                        Some(format!("Staged restore at {message_id}. {report}"));
                 }
                 Err(error) => {
                     state.restore_status = None;
@@ -1136,15 +1182,27 @@ pub fn apply_outcome(
         Outcome::RevertCleared { result } => {
             state.restore_busy = false;
             match result {
-                Ok(()) => {
+                Ok(report) => {
                     state.restore_error = None;
-                    state.restore_status = Some("Staged restore cleared.".to_owned());
+                    state.restore_status = Some(report);
                 }
                 Err(error) => {
                     state.restore_status = None;
                     state.restore_error = Some(error);
                 }
             }
+        }
+        Outcome::StagedRead { message_id, result } => {
+            let Some((current, staged)) = &mut state.staged else {
+                return false;
+            };
+            if *current != message_id {
+                return false;
+            }
+            *staged = match result {
+                Ok(restore) => Read::Ready(restore),
+                Err(error) => Read::Failed(error),
+            };
         }
         Outcome::McpAppLoaded { target, result } => {
             state.mcp_target = Some(target);
@@ -1422,7 +1480,7 @@ pub async fn execute(workspace: &Workspace, command: Command) -> Outcome {
                 if confirmed != message_id {
                     return Err("Backend confirmed a different restore boundary.".to_owned());
                 }
-                Ok(confirmed)
+                Ok(ycoding_client::wording::revert_report(true, data))
             }
             .await;
             Outcome::RevertStaged { message_id, result }
@@ -1489,11 +1547,38 @@ pub async fn execute(workspace: &Workspace, command: Command) -> Outcome {
                         session_params(&session_id),
                     )
                     .await
-                    .map(drop)
+                    .map(|response| {
+                        ycoding_client::wording::revert_report(false, &response["report"])
+                    })
                     .map_err(|e| e.to_string())
             }
             .await;
             Outcome::RevertCleared { result }
+        }
+        Command::ReadStaged {
+            revision,
+            session_id,
+            message_id,
+        } => {
+            let result = async {
+                validate_session(&session_id).map_err(|e| e.to_string())?;
+                let lease = workspace
+                    .lease(Some(revision), false)
+                    .map_err(|e| e.to_string())?;
+                let response = workspace
+                    .read(
+                        &lease,
+                        "session.get",
+                        session_scope(&session_id),
+                        session_params(&session_id),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let data = field(&response, "data").map_err(|e| e.to_string())?;
+                staged_restore(data, &message_id)
+            }
+            .await;
+            Outcome::StagedRead { message_id, result }
         }
         Command::LoadMcpApp { revision, target } => {
             let result = async {
@@ -1538,6 +1623,23 @@ pub async fn execute(workspace: &Workspace, command: Command) -> Outcome {
 mod tests {
     use super::*;
     use crate::ui::{DeliveryStatus, ToolTime};
+
+    #[test]
+    fn a_staged_restore_names_the_restored_and_skipped_files_of_that_boundary_only() {
+        let session = json!({"revert":{
+            "messageID":"msg_1",
+            "files":[{"file":"a.rs"}],
+            "skipped":[{"file":"b.rs","reason":"changed afterwards"}],
+        }});
+        assert_eq!(
+            staged_restore(&session, "msg_1"),
+            Ok(StagedRestore {
+                restored: vec!["a.rs".into()],
+                skipped: vec![("b.rs".into(), "changed afterwards".into())],
+            })
+        );
+        assert!(staged_restore(&session, "msg_2").is_err());
+    }
 
     #[test]
     fn screen_ids_map_strictly_to_96_through_100() {

@@ -13,6 +13,7 @@ import { effortLabel, modelSelection, orderedVariants, variantsForModel } from "
 import { navigateWorkspace } from "./composer-shortcuts"
 import { ModelControl } from "./model-control"
 import { formatQuotaInterval } from "./quota-interval"
+import { runtimeName, useAgentSettings } from "./agent-settings"
 import { AccountSettings, AppSettings, DeviceSettings, LatencySettings, MachineSettings } from "./settings"
 import { SegmentedControl, SettingsGroup, SettingsLink, SettingsMore, SettingsRow, SettingsValue } from "./settings-rows"
 import { summarizeConnection } from "../view-model"
@@ -86,7 +87,7 @@ export function ModelsPage(props: CatalogProps) {
       <SettingsLink label="Usage & limits" hint="Inspect spend and provider quotas." onOpen={() => navigateWorkspace(129)} />
     </SettingsGroup>
     <Show when={props.target} fallback={<SettingsGroup id="models-workspace-heading" title="Workspace"><SettingsLink label="Choose a workspace" hint="Load the models this machine offers." onOpen={() => navigateWorkspace(81)} /></SettingsGroup>}>
-      {(target) => <SettingsMore summary="Providers on this machine" open={catalog()?.status === "error"}>
+      {(target) => <SettingsMore summary="More" open={catalog()?.status === "error"}>
         <Show when={catalog()?.status === "ready"} fallback={<p role="status" class="preferences__notice">{catalog()?.status === "loading" ? "Loading catalog…" : "The catalog is unavailable."} <button type="button" class="button" disabled={catalog()?.status === "loading"} onClick={() => void remote.store.loadCatalog(target(), { refresh: true })}>Refresh catalog</button></p>}>
           <For each={Array.from(new Set(models().map((model) => model.providerID)))}>{(provider) => <SettingsRow label={provider}><SettingsValue>{models().filter((model) => model.providerID === provider).length} models</SettingsValue></SettingsRow>}</For>
           <SettingsRow label="Connect provider" hint="Add or manage provider credentials for this machine."><button type="button" class="button preferences__select-action" onClick={(event) => props.connect(target(), event.currentTarget)}>Connect provider</button></SettingsRow>
@@ -99,9 +100,9 @@ export function ModelsPage(props: CatalogProps) {
 export function ControlPage(props: { readonly openPrivacy: (source: HTMLElement) => void }) {
   return <>
     <SettingsGroup id="control-pill-heading" title="Control pill">
-      <SettingsRow label="Pill position" hint="Drag or recenter it in the YCoding Mac app."><SettingsValue>Set on the Mac</SettingsValue></SettingsRow>
-      <SettingsRow label="Pause when I take over" hint="Stop automated input when you start typing."><SettingsValue>Always on</SettingsValue></SettingsRow>
-      <SettingsRow label="Screen highlights" hint="Show where YCoding is working. Change it in the YCoding Mac app."><SettingsValue>Set on the Mac</SettingsValue></SettingsRow>
+      <SettingsRow label="Pill position" hint="Position not reported. Drag or recenter it in the YCoding Mac app."><button type="button" class="button preferences__select-action" disabled>Recenter</button></SettingsRow>
+      <SettingsRow label="Pause when I take over" hint="Stop automated input when you start typing. Always on; the Web cannot change it."><SwitchControl label="Pause when I take over" checked disabled onToggle={() => {}} /></SettingsRow>
+      <SettingsRow label="Screen highlights" hint="Show where YCoding is working. Change it in the YCoding Mac app."><SettingsValue>Setting not reported</SettingsValue></SettingsRow>
       <SettingsRow label="Stop immediately"><kbd>Esc</kbd></SettingsRow>
     </SettingsGroup>
     <SettingsGroup id="control-mac-heading" title="On this Mac">
@@ -119,6 +120,7 @@ export function MachinePage(props: { readonly phoneLayout: boolean; readonly rec
   const setKeepAwake = createMutation(() => remote.queries.keepAwakeMutation(remote.scope()))
   const awake = () => keepAwakeView({ keepAwake: keepAwakeState(keepAwake()), reachable: reachable() })
   const machines = () => state().devices.filter((device) => device.status === "active" || device.id === state().activeDeviceID)
+  const agentSettings = useAgentSettings()
   return <>
     <SettingsGroup id="machine-connection-heading" title="Connection">
       <SettingsRow label="Active machine">
@@ -130,23 +132,23 @@ export function MachinePage(props: { readonly phoneLayout: boolean; readonly rec
           <For each={machines()}>{(device) => <option value={device.id} selected={device.id === state().activeDeviceID} disabled={!device.online && device.id !== state().activeDeviceID}>{remote.deviceName(device)}{device.online ? "" : " · Offline"}</option>}</For>
         </select>
       </SettingsRow>
-      <SettingsRow label="Backend" hint="Chosen on the machine where YCoding starts; this page is not told which one is in use." hintID="machine-page-backend">
-        <SegmentedControl label="Backend" describedBy="machine-page-backend" disabled value={undefined} options={[{ value: "shared", label: "Shared" }, { value: "own", label: "Own" }]} />
+      <SettingsRow label="Backend" hint={`Use a shared runtime or start a dedicated one. In use: ${runtimeName(agentSettings.status()?.runtime)}.`} hintID="machine-page-backend">
+        <SegmentedControl label="Backend" describedBy="machine-page-backend" disabled value={agentSettings.status()?.runtime === "shared" ? "shared" : agentSettings.status()?.runtime === "private" ? "own" : undefined} options={[{ value: "shared", label: "Shared" }, { value: "own", label: "Own" }]} />
       </SettingsRow>
-      <SettingsRow label="Keep machine awake" hint={awake().checked ? keepAwakeBatteryCaution : awake().detail} hintID="machine-page-awake">
+      <SettingsRow label="Keep machine awake" hint={awake().checked ? keepAwakeBatteryCaution : awake().disabled ? awake().detail : "While this machine is connected."} hintID="machine-page-awake">
         <Show when={awake().retry}><button type="button" class="button button--small" aria-label="Retry Keep machine awake" onClick={() => void keepAwake().refetch()}>Retry</button></Show>
         <SwitchControl label="Keep machine awake" describedBy="machine-page-awake" checked={awake().checked} disabled={awake().disabled} onToggle={() => setKeepAwake.mutate(!awake().checked)} />
       </SettingsRow>
     </SettingsGroup>
     <SettingsGroup id="machine-remote-heading" title="Remote & pairing">
-      <SettingsRow label="Remote access" hint={reachable() ? "On, because this page is connected through it. Turn it off in YCoding on that machine." : "Turn it on or off in YCoding on that machine."} hintID="machine-page-remote">
+      <SettingsRow label="Remote access" hint="Manage access from your other devices. Turn it on or off in YCoding on that machine." hintID="machine-page-remote">
         <Show when={reachable()} fallback={<SettingsValue>Not connected</SettingsValue>}>
           <SwitchControl label="Remote access" describedBy="machine-page-remote" checked disabled onToggle={() => {}} />
         </Show>
       </SettingsRow>
       <SettingsLink label="Paired devices" hint="Registered devices and account details." onOpen={props.openDevices} />
     </SettingsGroup>
-    <SettingsMore summary="Machine names, safety details and monitoring" open={props.recovery}>
+    <SettingsMore summary="More" open={props.recovery}>
       <MachineSettings phoneLayout={props.phoneLayout} recovery={props.recovery} compact />
     </SettingsMore>
   </>
@@ -201,7 +203,7 @@ function IntegrationSwitches() {
   </>
 }
 
-function DotsSwitch() {
+export function DotsSwitch(props: { readonly label?: string; readonly hint?: string }) {
   const remote = useRemote()
   const scope = () => remote.state().activeDeviceID !== undefined && remote.state().transport.kind === "open" ? remote.scope() : undefined
   const query = createRemoteQuery(remote.store.queryClient, () => {
@@ -222,11 +224,11 @@ function DotsSwitch() {
     await query().refetch()
     setSaving(false)
   }
-  const hint = () => failure() ?? (query().isError ? query().error?.message : undefined) ?? "Show personal assistants in the workspace."
+  const hint = () => failure() ?? (query().isError ? query().error?.message : undefined) ?? props.hint ?? "Show personal assistants in the workspace."
   return (
-    <SettingsRow label="Dots" hint={hint()} hintID="integrations-dots-status">
+    <SettingsRow label={props.label ?? "Dots"} hint={hint()} hintID="integrations-dots-status">
       <Show when={status()} fallback={<SettingsValue>State not reported</SettingsValue>}>
-        {(current) => <SwitchControl label="Dots" describedBy="integrations-dots-status" checked={current().access.enabled} disabled={saving()} onToggle={() => void toggle()} />}
+        {(current) => <SwitchControl label={props.label ?? "Dots"} describedBy="integrations-dots-status" checked={current().access.enabled} disabled={saving()} onToggle={() => void toggle()} />}
       </Show>
     </SettingsRow>
   )
@@ -247,7 +249,7 @@ export function IntegrationsPage(props: { readonly target?: CatalogTarget; reado
       <SettingsLink label="Saved permissions" hint="Review access on this device." onOpen={props.openPrivacy} />
     </SettingsGroup>
     <Show when={props.target} fallback={<SettingsGroup id="integrations-workspace-heading" title="Workspace"><SettingsLink label="Choose a workspace" hint="Load the integrations this machine offers." onOpen={() => navigateWorkspace(81)} /></SettingsGroup>}>
-      <SettingsMore summary="MCP resources in this workspace">
+      <SettingsMore summary="More">
         <For each={catalog()?.status === "ready" ? catalog()!.resources : []} fallback={<p class="preferences__notice" role="status">{catalog()?.status === "ready" ? "No resources advertised by this workspace." : catalog()?.status === "loading" ? "Loading catalog…" : "The catalog is unavailable."}</p>}>{(resource) => <p class="preferences__row">{resource.name}</p>}</For>
       </SettingsMore>
     </Show>
@@ -283,7 +285,7 @@ export function DiagnosticsPage(props: { readonly openMachine: (source: HTMLElem
       <SettingsLink label="Privacy & permissions" hint="Manage storage of diagnostic data." onOpen={props.openPrivacy} />
     </SettingsGroup>
     <Show when={details()}><LatencySettings /></Show>
-    <SettingsMore summary="About closing this browser and installing">
+    <SettingsMore summary="More">
       <AppSettings />
     </SettingsMore>
   </>
@@ -302,7 +304,7 @@ export function AccountPage(props: { readonly expanded: boolean; readonly openMa
       <For each={registered()}>{(device) => <SettingsRow label={remote.deviceName(device)} hint={device.id === state().activeDeviceID ? "Selected machine" : "Paired device"}><SettingsValue>{device.online ? "Online" : "Offline"}</SettingsValue></SettingsRow>}</For>
       <SettingsLink label="Machine & pairing" hint="Choose which machine to use." onOpen={props.openMachine} />
     </SettingsGroup>
-    <SettingsMore summary="Sign out, revoke and pair devices" open={props.expanded || !state().owner}>
+    <SettingsMore summary="More" open={props.expanded || !state().owner}>
       <AccountSettings />
       <DeviceSettings />
     </SettingsMore>

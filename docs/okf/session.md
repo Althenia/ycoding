@@ -59,9 +59,9 @@ One YCoding Step is one logical model call with one provider stream call per phy
 
 `session.switchModel` records the requested model and validates availability before activation. Activation waits for the current logical Step, including fallbacks and tool settlement, without interrupting the request or waking an idle Session. Pending decisions can settle on the same connection during a switch or its capacity check without reordering ordinary Session writes. The next Step reads the saved model after selection and context-fit checks settle.[^runtime-doc][^spec-v2]
 
-A silent `stop` can finish a handback, progress or TeamView observation without another reply. An internal tool-result follow-up or a completion-only Step can do the same only while work is still outstanding: an active child, an outstanding shell job of that Session, or one owned by a descendant task that is active or completed in the background (or with a question notification); the last completion needs an answer. A direct user prompt still needs a final reply across tool Steps, even with co-promoted notices, running children or background shells. Commentary and text before tools do not count as the final reply. A runtime notice such as a finished shell job is admitted first and follows the same wake gates when still pending and un-reverted: it wakes a root Session or a `running` task, and reactivates a `completed` or `supervising` task when no open review blocks resume; a waiting, held, terminal, reverted or review-blocked task is not resumed, and an admit-only notice wakes nothing.[^runtime-doc][^spec-v2]
+Every YCoding run ends with visible text after its last tool result, in root and child Sessions, including runs woken by handbacks, progress, TeamView updates or completions while other work is still running. Reasoning, whitespace, commentary and text before a tool call or provider tool result do not count.[^runtime-doc] A runtime notice such as a finished shell job is admitted first and follows the same wake gates when still pending and un-reverted: it wakes a root Session or a `running` task, and reactivates a `completed` or `supervising` task when no open review blocks resume; a waiting, held, terminal, reverted or review-blocked task is not resumed, and an admit-only notice wakes nothing.[^runtime-doc][^spec-v2]
 
-A silent response that needs an answer, a truncated response, a tool finish without a call, repeated malformed tool-call JSON (`tool.input-json`), or a safely recoverable malformed response can start up to three recovery Steps (four attempts total) for the same promoted input, waiting 1 s, 2 s, and 4 s. The first two keep tools with a volatile problem-specific instruction; the third is text-only and asks for an answer based on the available evidence without repeating tool calls. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool. If recovery ends with `provider.invalid-output` while an active Goal waits on a child or shell, the failure remains visible and the Goal waits without another steer or a change to its counters.[^runtime-doc][^spec-v2]
+A silent response, a truncated response, a Responses answer left open with `end_turn: false`, a tool call rejected at the Step limit, a tool finish without a call, repeated malformed tool-call JSON (`tool.input-json`), or a safely recoverable malformed response can start up to three recovery Steps (four attempts total) for the same promoted input, waiting 1 s, 2 s, and 4 s. The first two keep tools with a volatile problem-specific instruction; the third is text-only and asks for an answer based on the available evidence without repeating tool calls. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool. If recovery ends with `provider.invalid-output` while an active Goal waits on a child or shell, the failure remains visible and the Goal waits without another steer or a change to its counters.[^runtime-doc][^spec-v2]
 
 ## Autonomy
 
@@ -75,7 +75,7 @@ In the local TUI, the user can set execution once for the current Project roster
 
 `session_control get` reports suspension, staged revert, archival, pending input, open reviews and effective settings without changing them.[^runtime-doc]
 
-On explicit user request, `goal set` records the initial objective in the current unarchived root without synthesis, input admission or a second wake. `get` reads it back. A retained Goal or request or a stale revision blocks creation; family reviews block completion.[^runtime-doc]
+Every Session, including a subagent, can `set`, `update`, `stop` and `clear` its own Goal; a pending `/goal` request refuses these until settled. `update` keeps counters and open rework, replaced objectives appear in the transcript, a child's Goal ends with its task, a Session-set Goal never answers or approves a Manual request, and family reviews block completion.[^runtime-doc]
 
 Desktop routes `/goal <objective>` through the native `session.autonomy.set` request, not prompt admission. Bare `/goal` opens Session policy. Generated text stays a draft until submission, and replacing a Goal requires confirmation.[^runtime-doc]
 
@@ -112,6 +112,10 @@ The YCoding `shell` tool waits in the foreground by default. Explicit background
 YCoding presents a bounded current view of running shell work to the owning agent, including after compaction, and updates that view as work changes.[^runtime-doc]
 
 Visible text streams immediately, then in small batches. Incremental draft checkpoints preserve the verified prefix of an interrupted answer without resuming inference. Compaction checkpoints serve a different purpose.[^runtime-doc]
+
+## Checkouts and Snapshots
+
+The project ID is shared by every checkout of a repository, while a Location's project directory is the checkout that holds it, whether the Location was opened by folder or loaded from its Session. Each checkout therefore keeps its own snapshot repository for Undo and Redo, and instruction discovery reads that checkout.[^runtime-doc]
 
 ## Data Directory Housekeeping
 

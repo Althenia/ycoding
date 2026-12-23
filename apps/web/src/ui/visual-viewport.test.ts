@@ -53,6 +53,20 @@ describe("keyboard chrome", () => {
   })
 })
 
+describe("short keyboard chrome", () => {
+  test("marks an open keyboard that leaves under 480px visible, and only that", () => {
+    const paint = (layoutHeight: number, offsetTop: number, height: number) => {
+      const element = chrome()
+      paintKeyboardChrome(element, keyboardOcclusion({ layoutWidth: 844, layoutHeight, offsetTop, height }), height)
+      return element.dataset.keyboardOpen
+    }
+    expect(paint(390, 33, 260)).toBe("short")
+    expect(paint(844, 0, 479)).toBe("short")
+    expect(paint(844, 0, 480)).toBe("")
+    expect(paint(390, 0, 390)).toBeUndefined()
+  })
+})
+
 function propsOf(element: { readonly props: Map<string, string> }): string | undefined {
   return element.props.get("--yc-keyboard-inset")
 }

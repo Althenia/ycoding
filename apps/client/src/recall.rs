@@ -1,60 +1,210 @@
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 pub const HISTORY_LIMIT: usize = 20_000;
 
-/// Reads a Session's Recall receipts, and its lifecycle rows when asked, through the paged `session.log.read` operation. Rows keep Session sequence order.
+/// The newest rows of each kind, in Session sequence order.
+pub struct History {
+    pub rows: Vec<Value>,
+    /// Older Recall rows exceeded `HISTORY_LIMIT` and were left out.
+    pub older_left_out: bool,
+    /// A later page failed, so rows after it are missing.
+    pub incomplete: bool,
+    /// The log position these rows were read through.
+    pub watermark: Option<u64>,
+}
+
+const NEWEST_SPAN: u64 = 512;
+
+/// Reads a Session's Recall receipts, and its lifecycle rows when asked, through the paged `session.log.read` operation. After the first page the newest rows are read first, so a failed page loses older rows before newer ones. Rows keep Session sequence order and each kind keeps its newest `HISTORY_LIMIT` rows.
 pub async fn read_history(
     client: &crate::Client,
     session: &str,
     lifecycle: bool,
+) -> Result<History, crate::Error> {
+    let first = read_page(client, session, lifecycle, None).await?;
+    let watermark = first.watermark;
+    let mut rows = first.items;
+    let mut incomplete = false;
+    let mut stopped = false;
+    if let Some(covered) = first.next {
+        let end = first.watermark.unwrap_or(u64::MAX);
+        let (mut high, mut span) = (end, NEWEST_SPAN);
+        let mut receipts = rows.iter().filter(|row| is_receipt(row)).count();
+        let mut others = rows.len() - receipts;
+        while high > covered {
+            if receipts >= HISTORY_LIMIT && (!lifecycle || others >= HISTORY_LIMIT) {
+                stopped = true;
+                break;
+            }
+            let low = if high == u64::MAX {
+                covered
+            } else {
+                covered.max(high.saturating_sub(span))
+            };
+            let through = (high < end).then_some(high);
+            let (window, complete, _) = read_window(client, session, lifecycle, low, through).await;
+            let added = window.iter().filter(|row| is_receipt(row)).count();
+            receipts += added;
+            others += window.len() - added;
+            rows.extend(window);
+            if !complete {
+                incomplete = true;
+                break;
+            }
+            high = low;
+            span = (span * 2).min(HISTORY_LIMIT as u64);
+        }
+    }
+    rows.sort_by_key(sequence);
+    let watermark = watermark.map(|at| rows.last().map_or(at, |row| at.max(sequence(row))));
+    let (mut receipts, mut others, mut older_left_out) = (0, 0, stopped);
+    let mut kept = Vec::with_capacity(rows.len().min(2 * HISTORY_LIMIT));
+    for row in rows.into_iter().rev() {
+        let receipt = is_receipt(&row);
+        let count = if receipt { &mut receipts } else { &mut others };
+        if *count == HISTORY_LIMIT {
+            older_left_out |= receipt;
+            continue;
+        }
+        *count += 1;
+        kept.push(row);
+    }
+    kept.reverse();
+    Ok(History {
+        rows: kept,
+        older_left_out,
+        incomplete,
+        watermark,
+    })
+}
+
+/// The rows at the end of the log, read ahead of the whole history so the latest receipts can be shown first.
+pub async fn read_newest(
+    client: &crate::Client,
+    session: &str,
+    lifecycle: bool,
 ) -> Result<Vec<Value>, crate::Error> {
+    let first = read_page(client, session, lifecycle, None).await?;
+    let (Some(covered), Some(end)) = (first.next, first.watermark) else {
+        return Ok(first.items);
+    };
+    let low = covered.max(end.saturating_sub(NEWEST_SPAN));
+    Ok(read_window(client, session, lifecycle, low, None).await.0)
+}
+
+pub async fn read_since(
+    client: &crate::Client,
+    session: &str,
+    lifecycle: bool,
+    after: u64,
+) -> Result<History, crate::Error> {
+    let (rows, complete, watermark) = read_window(client, session, lifecycle, after, None).await;
+    if !complete {
+        return Err(crate::Error::Domain("Recall history could not be read"));
+    }
+    let through = rows
+        .iter()
+        .map(sequence)
+        .chain(watermark)
+        .fold(after, u64::max);
+    Ok(History {
+        rows,
+        older_left_out: false,
+        incomplete: false,
+        watermark: Some(through),
+    })
+}
+
+fn is_receipt(row: &Value) -> bool {
+    matches!(
+        text(row, "type"),
+        Some("session.cue.detected" | "session.recall.recorded")
+    )
+}
+
+fn sequence(row: &Value) -> u64 {
+    row["durable"]["seq"].as_u64().unwrap_or_default()
+}
+
+async fn read_window(
+    client: &crate::Client,
+    session: &str,
+    lifecycle: bool,
+    mut after: u64,
+    through: Option<u64>,
+) -> (Vec<Value>, bool, Option<u64>) {
     let mut rows = Vec::new();
-    let mut after = None::<u64>;
     loop {
-        let mut query = json!({"recall": true, "lifecycle": lifecycle});
-        if let Some(after) = after {
-            query["after"] = json!(after);
-        }
-        let request = json!({"params": {"sessionID": session}, "query": query});
-        let request = ycoding_schema::parse_json(&request.to_string())
-            .map_err(|_| crate::Error::Domain("invalid Recall history request"))?;
-        let page = client
-            .call(
-                "session.log.read",
-                crate::Scope::Session(session.into()),
-                crate::from_json(request),
-            )
-            .await?;
-        let page =
-            serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&crate::to_json(page)?))
-                .map_err(|_| crate::Error::Domain("invalid Recall history response"))?;
-        let data = &page["data"];
-        let items = data["items"]
-            .as_array()
-            .ok_or(crate::Error::Domain("Recall history response has no items"))?;
-        if rows.len() + items.len() > HISTORY_LIMIT {
-            return Err(crate::Error::Domain(
-                "Recall history exceeds the client limit",
-            ));
-        }
-        rows.extend(items.iter().cloned());
-        let Some(next) = data["next"].as_u64() else {
-            return Ok(rows);
+        let Ok(page) = read_page(client, session, lifecycle, Some(after)).await else {
+            return (rows, false, None);
         };
-        if after.is_some_and(|after| next <= after) {
-            return Err(crate::Error::Domain(
-                "Recall history cursor did not advance",
-            ));
+        rows.extend(
+            page.items
+                .into_iter()
+                .filter(|row| through.is_none_or(|through| sequence(row) <= through)),
+        );
+        match page.next {
+            Some(next) if through.is_some_and(|through| next >= through) => {
+                return (rows, true, page.watermark);
+            }
+            Some(next) if next > after => after = next,
+            Some(_) => return (rows, false, None),
+            None => return (rows, true, page.watermark),
         }
-        after = Some(next);
+    }
+}
+
+struct Page {
+    items: Vec<Value>,
+    next: Option<u64>,
+    watermark: Option<u64>,
+}
+
+async fn read_page(
+    client: &crate::Client,
+    session: &str,
+    lifecycle: bool,
+    after: Option<u64>,
+) -> Result<Page, crate::Error> {
+    let mut query = json!({"recall": true, "lifecycle": lifecycle});
+    if let Some(after) = after {
+        query["after"] = json!(after);
+    }
+    let request = json!({"params": {"sessionID": session}, "query": query});
+    let request = ycoding_schema::parse_json(&request.to_string())
+        .map_err(|_| crate::Error::Domain("invalid Recall history request"))?;
+    let page = client
+        .call(
+            "session.log.read",
+            crate::Scope::Session(session.into()),
+            crate::from_json(request),
+        )
+        .await?;
+    let mut page =
+        serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&crate::to_json(page)?))
+            .map_err(|_| crate::Error::Domain("invalid Recall history response"))?;
+    let next = page["data"]["next"].as_u64();
+    let watermark = page["data"]["watermark"].as_u64();
+    match page["data"]["items"].take() {
+        Value::Array(items) => Ok(Page {
+            items,
+            next,
+            watermark,
+        }),
+        _ => Err(crate::Error::Domain("Recall history response has no items")),
     }
 }
 
 #[derive(Default)]
 pub struct Recall {
     cues: VecDeque<(String, Value)>,
+    keys: HashSet<String>,
     pub entries: Vec<Value>,
+    pub older_left_out: bool,
+    pub incomplete: bool,
+    pub finished: bool,
+    revision: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,7 +282,7 @@ impl Recall {
                 }
             }
             Some("session.recall.recorded") => {
-                let (Some(id), Some(key), Some(_), Some(created)) = (
+                let (Some(_), Some(_), Some(_), Some(created)) = (
                     text(event, "id"),
                     text(data, "key"),
                     text(data, "trigger"),
@@ -170,25 +320,76 @@ impl Recall {
                 {
                     value["cue"] = cue.clone();
                 }
-                if summary(&value).is_none() {
+                if listed(&value).is_none() {
                     return;
                 }
                 value["type"] = json!("recall");
                 value["time"] = json!({"created":event["created"]});
-                self.entries.retain(|item| {
-                    text(item, "id") != Some(id) && text(&item["data"], "key") != Some(key)
-                });
-                let position = self.entries.partition_point(|item| {
-                    item["created"]
-                        .as_f64()
-                        .unwrap_or_default()
-                        .total_cmp(&created)
-                        .then_with(|| text(item, "id").cmp(&Some(id)))
-                        .is_lt()
-                });
-                self.entries.insert(position, value);
+                self.place(value);
             }
             _ => {}
+        }
+    }
+
+    /// Keeps receipts another load already holds, so a reload never drops a live row or its cue.
+    pub fn adopt(&mut self, previous: Vec<Value>) {
+        for value in previous {
+            self.place(value);
+        }
+    }
+
+    pub fn with_gaps(older_left_out: bool, incomplete: bool) -> Self {
+        Self {
+            older_left_out,
+            incomplete,
+            finished: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn place(&mut self, mut value: Value) {
+        self.revision += 1;
+        let id = text(&value, "id").unwrap_or_default().to_owned();
+        let key = text(&value["data"], "key").unwrap_or_default().to_owned();
+        let created = value["created"].as_f64().unwrap_or_default();
+        let slot = |entries: &[Value]| {
+            entries.binary_search_by(|item| {
+                item["created"]
+                    .as_f64()
+                    .unwrap_or_default()
+                    .total_cmp(&created)
+                    .then_with(|| text(item, "id").unwrap_or_default().cmp(&id))
+            })
+        };
+        match slot(&self.entries) {
+            Ok(at) => {
+                if value.get("cue").is_none()
+                    && let Some(cue) = self.entries[at].get("cue")
+                {
+                    value["cue"] = cue.clone();
+                }
+                self.entries[at] = value;
+            }
+            Err(mut at) => {
+                if !self.keys.insert(key.clone()) {
+                    self.entries.retain(|item| {
+                        text(item, "id") != Some(&id) && text(&item["data"], "key") != Some(&key)
+                    });
+                    at = slot(&self.entries).unwrap_or_else(|at| at);
+                }
+                self.entries.insert(at, value);
+                if self.entries.len() > HISTORY_LIMIT {
+                    self.older_left_out = true;
+                    let dropped = self.entries.remove(0);
+                    if let Some(key) = text(&dropped["data"], "key") {
+                        self.keys.remove(key);
+                    }
+                }
+            }
         }
     }
 }
@@ -206,7 +407,42 @@ fn explicit_reuse(data: &Value, items: &[&Value]) -> bool {
         })
 }
 
+fn cue_name(kind: &str) -> &str {
+    match kind {
+        "tool_error" => "tool error",
+        "path" => "file path",
+        other => other,
+    }
+}
+
+fn reason_name(reason: &str) -> &str {
+    match reason {
+        "tool-error" => "tool error",
+        "path" => "file path",
+        other => other,
+    }
+}
+
+fn nothing_shown(abstention: Option<&str>) -> &'static str {
+    match abstention {
+        Some("denied") => "no permission",
+        Some("below_threshold") => "too little evidence",
+        Some("out_of_budget") => "no space",
+        Some("explicit_unavailable") => "the requested item is unavailable",
+        Some("offline") => "offline",
+        _ => "no hit",
+    }
+}
+
 pub fn summary(event: &Value) -> Option<Summary> {
+    build(event, false)
+}
+
+pub fn listed(event: &Value) -> Option<Summary> {
+    build(event, true)
+}
+
+fn build(event: &Value, recall_view: bool) -> Option<Summary> {
     let data = &event["data"];
     let items = data["items"]
         .as_array()?
@@ -219,14 +455,17 @@ pub fn summary(event: &Value) -> Option<Summary> {
         .filter(|item| delivered(item))
         .collect::<Vec<_>>();
     let outcome = text(data, "outcome")?;
+    let uncued = outcome == "abstained" && !event["cue"].is_object();
     if !matches!(outcome, "injected" | "restored" | "abstained")
-        || (outcome == "abstained" && !event["cue"].is_object())
+        || (uncued && !(recall_view && data.get("cueID").is_none()))
         || (outcome != "abstained" && shown.is_empty())
     {
         return None;
     }
     let title = if explicit_reuse(data, &items) {
         "Already present".to_owned()
+    } else if uncued {
+        format!("Nothing shown: {}", nothing_shown(text(data, "abstention")))
     } else if outcome == "abstained" {
         match text(data, "abstention") {
             Some(reason) if reason != "no_match" => {
@@ -275,10 +514,12 @@ pub fn summary(event: &Value) -> Option<Summary> {
     };
     let cue = text(&event["cue"], "kind")
         .map(|kind| {
+            let joined = if kind == "tool_error" { " in " } else { " " };
             format!(
-                " · {kind}{}",
+                " · {}{}",
+                cue_name(kind),
                 text(&event["cue"], "subject")
-                    .map(|subject| format!(" {subject}"))
+                    .map(|subject| format!("{joined}{subject}"))
                     .unwrap_or_default()
             )
         })
@@ -356,7 +597,7 @@ fn item_details(rows: &mut Vec<Detail>, item: &Value, withheld: bool) {
         row(rows, "relevance", relevance.join(" · "));
     }
     if let Some(reason) = text(item, "reason") {
-        row(rows, "reason", reason);
+        row(rows, "reason", reason_name(reason));
     }
     if let (Some(id), Some(revision)) = (
         text(&item["source"], "id"),
@@ -412,7 +653,7 @@ pub fn details(event: &Value, withheld: bool) -> Vec<Detail> {
         row(
             &mut rows,
             "cue",
-            [Some(kind), text(&event["cue"], "subject")]
+            [Some(cue_name(kind)), text(&event["cue"], "subject")]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -602,6 +843,32 @@ mod tests {
         bad["data"]["items"][0]["source"]["revision"] = json!("");
         recall.event(&bad);
         assert_eq!(recall.entries.len(), 1);
+    }
+
+    #[test]
+    fn an_abstention_without_a_cue_is_listed_in_the_recall_view_only() {
+        let mut recall = Recall::default();
+        for (id, abstention, expected) in [
+            ("denied", "denied", "Nothing shown: no permission"),
+            (
+                "weak",
+                "below_threshold",
+                "Nothing shown: too little evidence",
+            ),
+            ("missed", "no_match", "Nothing shown: no hit"),
+            ("full", "out_of_budget", "Nothing shown: no space"),
+        ] {
+            recall.event(&json!({"type":"session.recall.recorded","id":id,"created":1,"data":{
+                "key":id,"trigger":"prompt","methods":[],"outcome":"abstained","abstention":abstention,
+                "items":[],"elapsedMs":2,"injectedTokens":0}}));
+            let entry = recall
+                .entries
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .unwrap();
+            assert_eq!(listed(entry).unwrap().title, expected);
+            assert!(summary(entry).is_none());
+        }
     }
 
     #[test]

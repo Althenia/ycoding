@@ -363,10 +363,108 @@ export function deviceSummary(devices: readonly RemoteDeviceInfo[]) {
   }
 }
 
+const diagnosticStaleMs = 15_000
+export const routesShown = 6
+
+export function readingTime(at: number, now: number, connected: boolean): string {
+  return `read ${new Date(at).toLocaleString()}${!connected || now - at > diagnosticStaleMs ? " · stale" : ""}`
+}
+
+export type WorkloadReading = {
+  readonly at: number
+  readonly running: readonly string[]
+  readonly waiting: number
+  readonly open?: { readonly shells?: number; readonly subagents?: number }
+  readonly defaults?: Readonly<Record<string, SessionDefaults | "failed">>
+}
+
+export type SessionDefaults = Pick<CatalogView, "agents" | "defaultModel">
+
+export type DiagnosticRow = { readonly label: string; readonly value: string; readonly note?: string }
+
+function routeLabel(model: NonNullable<SessionInfoView["model"]>) {
+  return [`${model.providerID}/${model.id}`, model.variant, model.profile].filter(Boolean).join(" · ")
+}
+
+function modelInUse(session: Pick<SessionInfoView, "model" | "agent"> | undefined, defaults: SessionDefaults | "failed" | undefined) {
+  if (session === undefined) return "loading model"
+  if (session.model !== undefined) return routeLabel(session.model)
+  if (defaults === undefined) return "loading default model"
+  if (defaults === "failed") return "default model failed to load"
+  const agent = defaults.agents.find((item) => session.agent === undefined ? item.mode !== "subagent" && !item.hidden : item.id === session.agent)
+  const model = agent?.model ?? defaults.defaultModel
+  return model === undefined ? "no default model set" : `${routeLabel(model)} · default`
+}
+
+export function workloadRows(input: {
+  readonly reading: WorkloadReading | undefined
+  readonly sessions: readonly Pick<SessionInfoView, "id" | "title" | "model" | "agent">[]
+  readonly connected: boolean
+  readonly now: number
+}): { readonly workload: readonly DiagnosticRow[]; readonly routing: readonly DiagnosticRow[] } {
+  const browser = { label: "This browser", value: input.connected ? "connected to the runtime" : "reconnecting" }
+  const reading = input.reading
+  if (reading === undefined) return { workload: [{ label: "Active workload", value: "not read yet" }], routing: [browser] }
+  const note = readingTime(reading.at, input.now, input.connected)
+  const counted = (value: number | undefined) => value ?? "not reported"
+  const more = reading.running.length - routesShown
+  return {
+    workload: [
+      { label: "Active workload", value: `${reading.running.length} running · ${reading.waiting} waiting`, note },
+      ...(reading.open === undefined ? [] : [{ label: "This Session", value: `${counted(reading.open.shells)} shells running · ${counted(reading.open.subagents)} subagents`, note }]),
+    ],
+    routing: [
+      ...reading.running.slice(0, routesShown).map((id) => {
+        const session = input.sessions.find((item) => item.id === id)
+        return { label: session?.title || id, value: modelInUse(session, reading.defaults?.[id]) }
+      }),
+      ...(more > 0 ? [{ label: `${more} more running Sessions`, value: "Open Sessions" }] : []),
+      browser,
+    ],
+  }
+}
+
 export function summarizeLatencyStale(lastTimestampMs: number | undefined, nowMs: number, thresholdSeconds = 60) {
   if (lastTimestampMs === undefined || !Number.isFinite(lastTimestampMs)) {
     return { stale: false, ageSeconds: undefined }
   }
   const ageSeconds = Math.max(0, Math.round((nowMs - lastTimestampMs) / 1000))
   return { stale: ageSeconds > thresholdSeconds, ageSeconds }
+}
+
+export function skillSourceLabel(source: SkillSource | undefined): string | undefined {
+  if (source === "builtin") return "Built-in"
+  if (source === "project") return "Project"
+  if (source === "global") return "Global"
+  if (source === "directory") return "Directory"
+  if (source === "url") return "URL"
+  return undefined
+}
+
+export function providerLine(item: ProviderRegistryItem): string {
+  const profiles = item.integration?.profiles ?? []
+  const usable = profiles.filter((profile) => profile.status === "connected")
+  const profile = usable.find((entry) => entry.active) ?? usable[0]
+  if (item.connected) return [profile?.name ?? "Connected", item.modelCount > 0 ? `${item.modelCount} models` : "models not reported"].join(" · ")
+  const broken = profiles.find((entry) => entry.status !== "connected")
+  if (broken) return `${broken.status === "expired" ? "Sign-in expired" : "Sign-in failed"} · ${broken.name}`
+  return ["Not connected", ...item.methods].join(" · ")
+}
+
+export function skillMode(skill: Pick<SkillCatalogItem, "active" | "autoinvoke" | "slash">): string {
+  if (skill.active) return "Active"
+  if (skill.autoinvoke === true) return "Auto"
+  if (skill.autoinvoke === false) return "Manual"
+  return skill.slash ? "Slash command" : "Skill"
+}
+
+export function skillLine(skill: Pick<SkillCatalogItem, "active" | "autoinvoke" | "slash" | "source" | "conflict" | "conflictingWith">): string {
+  if (skill.conflict) return ["Conflict", ...skill.conflictingWith].join(" · ")
+  return `${skillMode(skill)} · ${skillSourceLabel(skill.source) ?? "source not reported"}`
+}
+
+export function deviceLine(device: RemoteDeviceInfo, activeDeviceID: string | undefined): string {
+  if (device.status === "revoked") return "Revoked"
+  const presence = device.online ? "Online" : device.lastSeenAt === undefined ? "Offline · never seen" : `Offline · last seen ${new Date(device.lastSeenAt).toLocaleString()}`
+  return device.id === activeDeviceID ? `Selected machine · ${presence}` : presence
 }

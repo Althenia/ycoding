@@ -65,6 +65,9 @@ pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 const DEFAULT_REFRESH_INTERVAL_MS: i64 = 300_000;
 const MAX_BACKOFF: Duration = Duration::from_secs(3_600);
 const PROVIDER_CHECK_SLOTS: usize = 4;
+const MANUAL_CHECK_GAP: Duration = Duration::from_secs(10);
+const CHECK_IN_FLIGHT_LIMIT: Duration = Duration::from_secs(60);
+const RETRY_AFTER_LIMIT: Duration = Duration::from_secs(86_400);
 
 type OwnerKey = (LosslessString, Option<LosslessString>);
 type Target = (provider::Id, Option<LosslessString>);
@@ -82,7 +85,16 @@ struct Slot {
     failures: u32,
     retry_after: Option<Instant>,
     force_refresh: bool,
+    checking: Option<Instant>,
+    manual: bool,
     owners: BTreeSet<OwnerKey>,
+}
+
+impl Slot {
+    fn in_flight(&self, now: Instant) -> bool {
+        self.checking
+            .is_some_and(|since| now.saturating_duration_since(since) < CHECK_IN_FLIGHT_LIMIT)
+    }
 }
 
 fn backoff_wait(interval: Duration, failures: u32) -> Duration {
@@ -113,6 +125,13 @@ struct CheckRun {
     owner: OwnerKey,
     token: u64,
     generation: u64,
+    forced: Forced,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Forced {
+    app_server: bool,
+    antigravity: bool,
 }
 
 struct Running {
@@ -127,6 +146,10 @@ struct Checks {
     next_token: u64,
     slots: BTreeMap<Target, Slot>,
     running: BTreeMap<OwnerKey, Running>,
+    requested: BTreeSet<OwnerKey>,
+    checked_at: BTreeMap<Target, Instant>,
+    app_server_at: Option<Instant>,
+    antigravity_at: Option<Instant>,
 }
 
 impl Checks {
@@ -135,6 +158,16 @@ impl Checks {
             .get(owner)
             .is_some_and(|running| running.token == token)
     }
+}
+
+fn retry_after_ms(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    let wait = match value.trim().parse::<f64>() {
+        Ok(seconds) => (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 1000.0) as u64),
+        Err(_) => chrono::DateTime::parse_from_rfc2822(value.trim())
+            .ok()
+            .and_then(|until| u64::try_from((until.to_utc() - now).num_milliseconds()).ok()),
+    };
+    wait.map(|wait| wait.min(RETRY_AFTER_LIMIT.as_millis() as u64))
 }
 
 fn following_deadline(first: Instant, now: Instant, interval: Duration) -> Instant {
@@ -1016,6 +1049,7 @@ impl Service {
                 return Ok(false);
             }
             if self.check_due()
+                || self.manual_check_waiting(&key)
                 || state
                     .polled
                     .get(&key)
@@ -1077,7 +1111,24 @@ impl Service {
     }
 
     pub fn request_refresh(&self, location: &location::Ref, generation: u64) -> Result<(), Error> {
+        self.checks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .requested
+            .insert(publication_key(location));
         self.request_publication(location, generation, true)
+    }
+
+    fn manual_check_waiting(&self, owner: &OwnerKey) -> bool {
+        let checks = self
+            .checks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        checks.requested.contains(owner)
+            && checks
+                .running
+                .get(owner)
+                .is_none_or(|running| running.task.is_finished())
     }
 
     pub fn read_prepared(
@@ -1484,7 +1535,7 @@ impl Service {
             }
             let mut snapshots = snapshots
                 .into_iter()
-                .map(|quota| quota.snapshot)
+                .map(|quota| self.with_next_check(quota, now))
                 .collect::<Vec<_>>();
             snapshots.extend(
                 spend
@@ -2455,7 +2506,7 @@ impl Service {
     async fn auxiliary(
         &self,
         available: &BTreeSet<provider::Id>,
-        refresh: bool,
+        forced: Forced,
         now: i64,
     ) -> Vec<(Snapshot, Option<LosslessString>)> {
         let antigravity_id = provider::Id(antigravity::PROVIDER_ID.into());
@@ -2468,6 +2519,7 @@ impl Service {
             && available.contains(&provider::Id("openai".into()))
         {
             let command = command.clone();
+            let (checks, clock) = (self.checks.clone(), self.clock.clone());
             let result = self
                 .cache
                 .get(
@@ -2475,8 +2527,12 @@ impl Service {
                     0,
                     now,
                     self.refresh_interval_ms(),
-                    refresh,
+                    forced.app_server,
                     move || async move {
+                        checks
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .app_server_at = Some(clock());
                         record_refresh(
                             super::load_app_server(
                                 &command,
@@ -2505,19 +2561,24 @@ impl Service {
             }
         }
         if let Some(source) = antigravity {
-            let result =
-                self.cache
-                    .get(
-                        "antigravity:cli-usage".into(),
-                        0,
-                        now,
-                        self.refresh_interval_ms(),
-                        refresh,
-                        move || async move {
-                            record_refresh(super::load_antigravity(&source, now).await)
-                        },
-                    )
-                    .await;
+            let (checks, clock) = (self.checks.clone(), self.clock.clone());
+            let result = self
+                .cache
+                .get(
+                    "antigravity:cli-usage".into(),
+                    0,
+                    now,
+                    self.refresh_interval_ms(),
+                    forced.antigravity,
+                    move || async move {
+                        checks
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .antigravity_at = Some(clock());
+                        record_refresh(super::load_antigravity(&source, now).await)
+                    },
+                )
+                .await;
             let snapshot = match result {
                 Ok(snapshot) => {
                     if let Ok(mut errors) = self.auxiliary_errors.lock() {
@@ -2575,6 +2636,58 @@ impl Service {
             .retry_after(&cache_key(provider, selected), selected.generation(), now)
     }
 
+    fn with_next_check(&self, quota: PreparedQuota, now: NonNegativeInt) -> Snapshot {
+        let started = (self.clock)();
+        let saved = self
+            .credentials
+            .list(&quota.snapshot.provider_id.0)
+            .unwrap_or_default();
+        let wait = self
+            .checks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .slots
+            .iter()
+            .filter(|((provider, account), slot)| {
+                *provider == quota.snapshot.provider_id
+                    && account.as_ref().is_none_or(|id| {
+                        saved
+                            .iter()
+                            .find(|credential| credential.id() == id)
+                            .map(super::super::account_identity)
+                            == quota.account
+                    })
+                    && slot.retry_after.is_some_and(|until| until > started)
+            })
+            .map(|(_, slot)| slot.next.saturating_duration_since(started))
+            .max();
+        let mut snapshot = quota.snapshot;
+        let at = wait
+            .and_then(|wait| i64::try_from(wait.as_millis()).ok())
+            .and_then(|wait| {
+                chrono::DateTime::from_timestamp_millis(now.get().saturating_add(wait))
+            });
+        if let Some(at) = at {
+            let at = at.with_timezone(&chrono::Local);
+            let today = chrono::DateTime::from_timestamp_millis(now.get())
+                .map(|now| now.with_timezone(&chrono::Local).date_naive());
+            let pattern = if today == Some(at.date_naive()) {
+                "%H:%M (UTC%:z)"
+            } else {
+                "%a %-d %b %H:%M (UTC%:z)"
+            };
+            let previous = snapshot
+                .message
+                .as_ref()
+                .and_then(|message| message.as_str())
+                .map(|message| format!("{}. ", message.trim_end_matches('.')))
+                .unwrap_or_default();
+            snapshot.message =
+                Some(format!("{previous}Next check at {}", at.format(pattern)).into());
+        }
+        snapshot
+    }
+
     fn record_outcome(&self, target: &Target, started: Instant, outcome: CheckOutcome) {
         let interval = self.refresh_interval();
         let mut checks = self
@@ -2584,11 +2697,19 @@ impl Service {
         let Some(slot) = checks.slots.get_mut(target) else {
             return;
         };
+        slot.checking = None;
+        let manual = std::mem::take(&mut slot.manual);
         match outcome {
             CheckOutcome::Ok => {
                 slot.failures = 0;
                 slot.retry_after = None;
                 slot.next = following_deadline(slot.first, started, interval);
+            }
+            CheckOutcome::Failed { retry_after_ms } if manual => {
+                slot.retry_after = retry_after_ms.map(|ms| started + Duration::from_millis(ms));
+                if let Some(until) = slot.retry_after {
+                    slot.next = slot.next.max(until);
+                }
             }
             CheckOutcome::Failed { retry_after_ms } => {
                 slot.failures = slot.failures.saturating_add(1);
@@ -2645,7 +2766,11 @@ impl Service {
                     }),
             );
         }
-        snapshots.extend(self.auxiliary(&available, refresh, now).await);
+        let forced = Forced {
+            app_server: refresh,
+            antigravity: refresh,
+        };
+        snapshots.extend(self.auxiliary(&available, forced, now).await);
         if let Some(store) = &self.store {
             let store = store.clone();
             let local =
@@ -2711,10 +2836,54 @@ impl Service {
             && !replaced
             && !running.task.is_finished()
         {
-            return Some(running.progress.clone());
+            let progress = running.progress.clone();
+            let joined = targets
+                .iter()
+                .filter(|target| {
+                    checks
+                        .slots
+                        .get(*target)
+                        .is_some_and(|slot| slot.in_flight(started))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if checks.requested.contains(&owner) {
+                let all = joined.len() == targets.len();
+                for target in joined {
+                    checks.checked_at.insert(target, started);
+                }
+                if all {
+                    checks.requested.remove(&owner);
+                }
+            }
+            return Some(progress);
         }
+        let requested = checks.requested.remove(&owner);
+        let allowed = |checks: &Checks, target: &Target| {
+            checks
+                .checked_at
+                .get(target)
+                .is_none_or(|at| started.saturating_duration_since(*at) >= MANUAL_CHECK_GAP)
+        };
+        let forced = Forced {
+            app_server: requested && available.contains(&provider::Id("openai".into())),
+            antigravity: requested
+                && available.contains(&provider::Id(antigravity::PROVIDER_ID.into())),
+        };
+        let forced = Forced {
+            app_server: forced.app_server && self.app_server.is_some(),
+            antigravity: forced.antigravity && self.antigravity.is_some(),
+        };
+        let recent = |at: Option<Instant>| {
+            at.is_some_and(|at| started.saturating_duration_since(at) < MANUAL_CHECK_GAP)
+        };
+        let forced = Forced {
+            app_server: forced.app_server && !recent(checks.app_server_at),
+            antigravity: forced.antigravity && !recent(checks.antigravity_at),
+        };
         let mut due = Vec::new();
         for target in targets {
+            let permitted = allowed(&checks, &target);
             let slot = checks.slots.entry(target.clone()).or_insert_with(|| Slot {
                 first: started,
                 last_started: started,
@@ -2722,23 +2891,44 @@ impl Service {
                 failures: 0,
                 retry_after: None,
                 force_refresh: false,
+                checking: None,
+                manual: false,
                 owners: BTreeSet::new(),
             });
             slot.owners.insert(owner.clone());
-            if slot.next <= started {
-                let scheduled = slot.next != slot.first || std::mem::take(&mut slot.force_refresh);
-                tracing::debug!(
-                    stage = "check_start",
-                    scheduled,
-                    start_lag_ms = started.saturating_duration_since(slot.next).as_millis() as u64,
-                    "quota stage"
-                );
+            let automatic = slot.next <= started;
+            if slot.in_flight(started) {
+                if automatic {
+                    slot.manual = false;
+                    slot.last_started = started;
+                    slot.next = following_deadline(slot.first, started, interval);
+                }
+                continue;
+            }
+            let manual =
+                requested && permitted && slot.retry_after.is_none_or(|until| until <= started);
+            if !automatic && !manual {
+                continue;
+            }
+            let scheduled =
+                manual || slot.next != slot.first || std::mem::take(&mut slot.force_refresh);
+            tracing::debug!(
+                stage = "check_start",
+                scheduled,
+                manual,
+                start_lag_ms = started.saturating_duration_since(slot.next).as_millis() as u64,
+                "quota stage"
+            );
+            slot.checking = Some(started);
+            slot.manual = manual && !automatic;
+            if automatic {
                 slot.last_started = started;
                 slot.next = following_deadline(slot.first, started, interval);
-                due.push((target, scheduled));
             }
+            checks.checked_at.insert(target.clone(), started);
+            due.push((target, scheduled));
         }
-        if due.is_empty() && !first && !replaced {
+        if due.is_empty() && !first && !replaced && !forced.app_server && !forced.antigravity {
             return None;
         }
         checks.next_token = checks.next_token.wrapping_add(1);
@@ -2753,6 +2943,7 @@ impl Service {
                         owner: check_owner,
                         token,
                         generation,
+                        forced,
                     },
                     due,
                     available,
@@ -2780,6 +2971,7 @@ impl Service {
             owner,
             token,
             generation,
+            forced,
         }: CheckRun,
         due: Vec<(Target, bool)>,
         available: BTreeSet<provider::Id>,
@@ -2795,7 +2987,7 @@ impl Service {
         let accepted = || progress.send_modify(|_| {});
         self.poll(&due, Some(started), now, &live, &accepted).await;
         let auxiliary = self
-            .auxiliary(&available, false, now)
+            .auxiliary(&available, forced, now)
             .await
             .into_iter()
             .filter(|(snapshot, _)| snapshot.source == "local_client_rpc".into())
@@ -3426,13 +3618,7 @@ impl Service {
                     .headers()
                     .get("retry-after")
                     .and_then(|value| value.to_str().ok())
-                    .and_then(|value| {
-                        value
-                            .parse::<f64>()
-                            .ok()
-                            .filter(|value| value.is_finite() && *value >= 0.0)
-                            .map(|value| (value * 1000.0) as u64)
-                    })
+                    .and_then(|value| retry_after_ms(value, chrono::Utc::now()))
                 {
                     return Err(Error::RequestWithRetry {
                         status: response.status().as_u16(),

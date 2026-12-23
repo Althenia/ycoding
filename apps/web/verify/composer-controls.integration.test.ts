@@ -91,7 +91,7 @@ test("composer is one radius-composer card whose draft field has no inner outlin
     await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__input-wrap') !== null`)
     const read = () => page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'), row=getComputedStyle(mount.querySelector('.composer__body')), wrap=getComputedStyle(mount.querySelector('.mini-composer__input-wrap')), disclosure=mount.querySelector('.composer__attachment-disclosure').getBoundingClientRect(); return { card:row.borderTopLeftRadius, field:wrap.borderTopLeftRadius, fieldBorder:wrap.borderTopWidth, border:row.borderTopColor, visibleDisclosure:disclosure.width>1 && disclosure.height>1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, card: (decodeString)(record["card"]), field: (decodeString)(record["field"]), fieldBorder: (decodeString)(record["fieldBorder"]), border: (decodeString)(record["border"]), visibleDisclosure: (decodeBoolean)(record["visibleDisclosure"]) } })
     const rest = await read()
-    expect(rest).toMatchObject({ card: "20px", field: "0px", fieldBorder: "0px", visibleDisclosure: false })
+    expect(rest).toMatchObject({ card: "22px", field: "0px", fieldBorder: "0px", visibleDisclosure: false })
     await page.evaluate(`document.querySelector('.mini-composer__mount .composer__input').focus()`)
     await wait(page, `getComputedStyle(document.querySelector('.mini-composer__mount .composer__body')).borderTopColor !== ${JSON.stringify(rest.border)}`)
     const focused = await read()
@@ -309,6 +309,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["l
       if (width === 390) await page.setCoarsePointer(true)
       await page.setReducedMotion(true)
       await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
+      await wait(page, `typeof window.composerSetPending === 'function'`)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetPending('steer'); window.composerSetGoalStatus('active')`)
       await wait(page, `document.querySelector('.transcript-message__receipt .delivery-status')?.dataset.state === 'processing'`)
       expect(await page.evaluate(`document.querySelector('.transcript-message__receipt')?.getAttribute('aria-label')`)).toBe("Sent")
@@ -342,7 +343,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["l
 }
 
 const activityState = `(() => document.querySelector('.transcript-activity')?.textContent.trim() ?? '')()`
-const liveLine = (label: string) => label === "" ? `${activityState} === ''` : `(() => { const parts = ${activityState}.split(' · '); return parts.at(-1) === ${JSON.stringify(label)} && (parts.length === 1 || /^\\d+ steps?$/.test(parts.at(-2))) })()`
+const liveLine = (label: string) => label === "" ? `${activityState} === ''` : `(() => { const parts = ${activityState}.split(' · '); return parts.at(-1) === ${JSON.stringify(label)} && parts.slice(0, -1).every((part) => part === "Slow down" || /^\\d+ steps?$|^[\\d.]+(ms|s|m|h)( [\\d.]+(s|m))*$/.test(part)) })()`
 
 test("transcript activity names progress and disappears at idle without entering the composer", async () => {
   for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["light", "dark"]) {
@@ -351,7 +352,7 @@ test("transcript activity names progress and disappears at idle without entering
       await page.setViewport(width!, height!)
       await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetRetryPhase('countdown')`)
-      for (const [phase, expected] of [["countdown", "Thinking"], ["retrying", "Thinking"], ["progress", "Writing the answer"], ["next", "Thinking"], ["idle", ""], ["failed", "Provider error"]] as const) {
+      for (const [phase, expected] of [["countdown", "retry 2"], ["retrying", "retry 2"], ["progress", "Writing the answer"], ["next", "Thinking"], ["idle", ""], ["failed", "Provider error"]] as const) {
         await page.evaluate(`window.composerSetRetryPhase(${JSON.stringify(phase)})`)
         const matches = phase === "failed" ? `${activityState}.startsWith(${JSON.stringify(expected)})` : liveLine(expected)
         await wait(page, matches)
@@ -836,8 +837,7 @@ test("new-session heading, repository picker and refresh action remain visible",
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
     await wait(page, `document.querySelector('.new-session-composer h2') !== null`)
     expect(await page.evaluate(`document.querySelector('.new-session-composer__brand')`)).toBeNull()
-    expect(await page.evaluate(`document.querySelector('.new-session-composer h2 .landing__ask').innerText`)).toBe("What shall we build?")
-    expect(await page.evaluate(`document.querySelector('.new-session-composer h2 .landing__greeting').innerText`)).toMatch(/^Good (morning|afternoon|evening)\.$/)
+    expect(await page.evaluate(`document.querySelector('.new-session-composer h2.new-session-composer__headline').innerText.trim().length > 0`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.new-session-composer h2').getBoundingClientRect().height > 0`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Repository"]') !== null`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Refresh repositories"] svg') !== null`)).toBe(true)
@@ -929,7 +929,7 @@ test("lightning toggles paired fast models, preserves available effort, and keep
     expect(await page.evaluate(`[...document.querySelectorAll('.model-control__model')].find(item => item.textContent.includes('GPT-6 Sol') && !item.textContent.includes('Fast'))?.getAttribute('aria-selected')`)).toBe("true")
     expect(await page.evaluate(`[...document.querySelectorAll('.model-control__model')].map(item => item.textContent.trim())`)).toEqual(expect.arrayContaining(["GLM Fast Latestglm-fast-latest", "Quant FP8 Fastquant-fp8-fast"]))
     expect(await page.evaluate(`[...document.querySelectorAll('.model-control__model')].some(item => item.textContent.includes('gpt-6-sol-fast') || item.textContent.includes('claude-opus-5-5-fast'))`)).toBe(false)
-    await page.evaluate(`[...document.querySelectorAll('.model-control__model')].find(item => item.textContent.includes('Claude Opus 5.5'))?.click()`)
+    await page.evaluate(`[...document.querySelectorAll('.model-control__model')].find(item => item.textContent.trim().startsWith('Claude Opus 5.5'))?.click()`)
     expect(await page.evaluate(`document.querySelector('button[aria-label="Model speed"]')?.getAttribute('aria-pressed')`)).toBe("true")
     expect(await page.evaluate(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("No effort override")
     await type(page, ".mini-composer__mount textarea", "Use Claude fast")
@@ -1167,7 +1167,7 @@ test("paste, picker and drop add removable file chips and send exact file inputs
     await wait(page, `document.querySelector('.mini-composer__mount .composer__attachment img')?.complete === true`)
     expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__attachment img')?.naturalWidth`)).toBe(1)
     expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__attachment')?.textContent`)).toContain("B")
-    await page.evaluate(`(() => { const input = document.querySelector('.mini-composer__mount input[type=file]'); const click = input.click.bind(input); input.click = () => { window.pickerOpened = true }; document.querySelector('.mini-composer__mount button[aria-label="Attach files"]').click(); input.click = click; const transfer = new DataTransfer(); transfer.items.add(new File(['file content'], 'notes.txt', { type: 'text/plain' })); input.files = transfer.files; input.dispatchEvent(new Event('change', { bubbles: true })); })()`)
+    await page.evaluate(`(() => { const input = document.querySelector('.mini-composer__mount input[type=file]'); const click = input.click.bind(input); input.click = () => { window.pickerOpened = true }; document.querySelector('.mini-composer__mount button[aria-label="Add to conversation"]').click(); [...document.querySelectorAll('.mini-composer__mount .composer-shortcuts [role="menuitem"]')].find((item) => item.textContent.trim() === 'Attach a file').click(); input.click = click; const transfer = new DataTransfer(); transfer.items.add(new File(['file content'], 'notes.txt', { type: 'text/plain' })); input.files = transfer.files; input.dispatchEvent(new Event('change', { bubbles: true })); })()`)
     expect(await page.evaluate(`window.pickerOpened === true`)).toBe(true)
     await wait(page, `document.querySelectorAll('.mini-composer__mount .composer__attachment').length === 2`)
     await page.evaluate(`(() => { const transfer = new DataTransfer(); transfer.items.add(new File(['drop content'], 'drop.txt', { type: 'text/plain' })); document.querySelector('.mini-composer__mount .composer__row').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer })); })()`)
@@ -1512,7 +1512,7 @@ test("selected slash, dollar, at and hash suggestions dispatch their TUI-equival
 for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [false, true]) {
   test(`setting a goal keeps one stable announced indicator at ${width} reduced ${reduced}`, async () => {
   const mount = ".workspace__main .mini-composer__mount"
-  const stable = [".composer", ".composer__input", ":is(.mini-composer__send, .mini-composer__interrupt)", ".composer__attach", ".composer__delivery-toggle", ".session-status__autonomous-trigger", ".session-status__goal-trigger"]
+  const stable = [".composer", ".composer__input", ":is(.mini-composer__send, .mini-composer__interrupt)", 'button[aria-label="Add to conversation"]', ".composer__delivery-toggle", ".session-status__autonomous-trigger", ".session-status__goal-trigger"]
     const page = await browser!.openPage()
     try {
       await page.setViewport(width!, height!)
@@ -1541,7 +1541,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [
         await wait(page, open ? goalVisible : `!${goalVisible}`)
       }
       await toggleControls(true)
-      const indicatorBounds = await page.evaluate(`(() => { const chip = document.querySelector('${chipSelector}'), composer = document.querySelector('${mount} ${width === 390 ? '[aria-label="Composer controls"]' : ".composer"}'), goal = document.querySelector('${mount} .session-status__goal-trigger'), chipBox = chip.getBoundingClientRect(), composerBox = composer.getBoundingClientRect(), goalBox = goal.getBoundingClientRect(), controls = ['.composer__attach', '.composer__delivery-toggle', ':is(.mini-composer__send, .mini-composer__interrupt)', '.session-status__autonomous-trigger', '.session-status__goal-trigger']; return { insideComposer: chipBox.left >= composerBox.left && chipBox.right <= composerBox.right && chipBox.top >= composerBox.top && chipBox.bottom <= composerBox.bottom, insideGoalTrigger: goal.contains(chip) && chipBox.left >= goalBox.left && chipBox.right <= goalBox.right && chipBox.top >= goalBox.top && chipBox.bottom <= goalBox.bottom, overlaps: controls.filter(selector => { const control = document.querySelector('${mount} ' + selector); if (control.contains(chip)) return false; const box = control.getBoundingClientRect(); return chipBox.left < box.right && chipBox.right > box.left && chipBox.top < box.bottom && chipBox.bottom > box.top }) } })()`)
+      const indicatorBounds = await page.evaluate(`(() => { const chip = document.querySelector('${chipSelector}'), composer = document.querySelector('${mount} ${width === 390 ? '[aria-label="Composer controls"]' : ".composer"}'), goal = document.querySelector('${mount} .session-status__goal-trigger'), chipBox = chip.getBoundingClientRect(), composerBox = composer.getBoundingClientRect(), goalBox = goal.getBoundingClientRect(), controls = ['button[aria-label="Add to conversation"]', '.composer__delivery-toggle', ':is(.mini-composer__send, .mini-composer__interrupt)', '.session-status__autonomous-trigger', '.session-status__goal-trigger']; return { insideComposer: chipBox.left >= composerBox.left && chipBox.right <= composerBox.right && chipBox.top >= composerBox.top && chipBox.bottom <= composerBox.bottom, insideGoalTrigger: goal.contains(chip) && chipBox.left >= goalBox.left && chipBox.right <= goalBox.right && chipBox.top >= goalBox.top && chipBox.bottom <= goalBox.bottom, overlaps: controls.filter(selector => { const control = document.querySelector('${mount} ' + selector); if (control.contains(chip)) return false; const box = control.getBoundingClientRect(); return chipBox.left < box.right && chipBox.right > box.left && chipBox.top < box.bottom && chipBox.bottom > box.top }) } })()`)
       await page.evaluate(`Promise.allSettled(document.querySelector('${chipSelector}').getAnimations().map(a => a.finished))`)
       await Bun.write(join(captures, `goal-visible-${width}-${reduced}.png`), Buffer.from(await page.screenshot(), "base64"))
       expect(indicatorBounds).toEqual({ insideComposer: true, insideGoalTrigger: true, overlaps: [] })
@@ -1752,7 +1752,7 @@ test("failed catalogs explain disabled selectors and recover through Retry at ph
       await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
       await wait(page, `document.querySelector('.mini-composer__mount .model-control__trigger')?.disabled === false`)
       await page.evaluate(`window.composerFailCatalogs()`)
-      expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__catalog-status')?.textContent ?? ''`)).toContain("Catalog could not be loaded")
+      expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__catalog-retry')?.getAttribute('data-tooltip') ?? ''`)).toContain("Catalog could not be loaded")
       expect(await page.evaluate(`document.querySelector('.mini-composer__mount textarea').disabled`)).toBe(false)
       await page.evaluate(`document.querySelector('.mini-composer__mount [aria-label="Retry agent and model catalog"]').click()`)
       await wait(page, `document.querySelector('.mini-composer__mount .model-control__trigger')?.disabled === false`)

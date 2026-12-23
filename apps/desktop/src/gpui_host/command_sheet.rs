@@ -116,6 +116,10 @@ impl Desktop {
         let width = (f32::from(viewport.width) - 48.).min(896.);
         let height = (f32::from(viewport.height) - 120.).clamp(320., 560.);
         let body = self.models_panel(palette, window, cx);
+        if self.screen_index.model_page {
+            let narrow = f32::from(viewport.width) < 760.;
+            return self.models_page(body, narrow, palette);
+        }
         let sheet = shell::overlay(div(), palette)
             .id("model-panel")
             .scene_probe("model-panel")
@@ -129,6 +133,125 @@ impl Desktop {
             .overflow_hidden()
             .child(body);
         self.sheet_over_scrim(sheet, "models", Action::CloseModels, animate, palette)
+    }
+
+    fn models_page(&self, body: Div, narrow: bool, palette: ShellPalette) -> AnyElement {
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_end()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(panels::caps("Session tools", palette))
+                    .child(
+                        div()
+                            .id("model-page-title")
+                            .role(Role::Heading)
+                            .aria_label("Profile & effort")
+                            .text_size(px(28.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child("Profile & effort"),
+                    ),
+            )
+            .child(self.button("model-page-close", "Close", None, Action::CloseModels));
+        let page = div()
+            .id("model-panel")
+            .scene_probe("model-panel")
+            .role(Role::Dialog)
+            .aria_label("Models")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(if narrow { 16. } else { 48. }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(920.))
+                    .mx_auto()
+                    .gap(px(24.))
+                    .child(header)
+                    .when(self.model.is_none(), |page| {
+                        page.child(self.model_rows(palette))
+                    })
+                    .child(body),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .top(px(65.))
+            .flex()
+            .occlude()
+            .bg(rgb(palette.canvas))
+            .when(!narrow, |layer| {
+                layer.child(self.access_nav(77, false, palette))
+            })
+            .child(page)
+            .into_any_element()
+    }
+
+    fn model_rows(&self, palette: ShellPalette) -> Div {
+        let source = self.model_source();
+        let menus = view::visible(&self.state.models, self.state.connection.revision())
+            .filter(|catalog| catalog.source == source)
+            .and_then(|catalog| {
+                let (identity, profile, variant) = self.model_prior(catalog)?;
+                let item = catalog
+                    .items
+                    .iter()
+                    .find(|item| &item.identity == identity)?;
+                Some(model_menus(&catalog.items, item, profile, variant))
+            })
+            .unwrap_or_else(|| {
+                ["Profile", "Reasoning", "Speed"]
+                    .map(|name| (name, "Model not in catalog".to_owned(), Vec::new()))
+            });
+        let mut rows = div().flex().flex_col();
+        for (name, current, choices) in menus {
+            let value = if choices.len() > 1 {
+                let id = format!("model-row-{}", name.to_lowercase());
+                let entries = choices
+                    .into_iter()
+                    .map(|(label, active, choice)| {
+                        let sender = self.sender.clone();
+                        let activate: Rc<dyn Fn()> = Rc::new(move || {
+                            let _ = sender.try_send(Action::Model(choice.clone()));
+                        });
+                        (format!("{id}-{label}"), label, active, activate)
+                    })
+                    .collect();
+                settings_pages::PrefMenu::new(id, name, current, entries, palette)
+                    .into_any_element()
+            } else {
+                div()
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(current)
+                    .into_any_element()
+            };
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(rgb(palette.divider))
+                    .child(div().text_size(px(16.)).child(name))
+                    .child(value),
+            );
+        }
+        rows
     }
 
     pub(super) fn sheet_over_scrim(
@@ -319,5 +442,104 @@ impl Desktop {
             .child(search)
             .child(list);
         self.sheet_over_scrim(sheet, "palette", Action::Palette, animate, palette)
+    }
+}
+
+type ModelMenu = (&'static str, String, Vec<(String, bool, ui::ModelChoice)>);
+
+fn model_menus(
+    items: &[ui::ModelItem],
+    item: &ui::ModelItem,
+    profile: Option<&str>,
+    variant: Option<&str>,
+) -> [ModelMenu; 3] {
+    let choice = |profile: Option<&str>, variant: Option<&str>| ui::ModelChoice {
+        identity: item.identity.clone(),
+        profile: profile.map(str::to_owned),
+        variant: variant.map(str::to_owned),
+    };
+    let profiles = item
+        .enabled
+        .then(|| {
+            (
+                "Provider default".to_owned(),
+                profile.is_none(),
+                choice(None, None),
+            )
+        })
+        .into_iter()
+        .chain(item.profiles.iter().map(|option| {
+            (
+                view::safe_text(&option.name),
+                profile == Some(option.name.as_str()),
+                choice(Some(&option.name), None),
+            )
+        }))
+        .collect::<Vec<_>>();
+    let variants = view::variants(item, profile).unwrap_or_default();
+    let reasoning = if variants.is_empty() {
+        Vec::new()
+    } else {
+        std::iter::once((
+            "Default".to_owned(),
+            variant.is_none(),
+            choice(profile, None),
+        ))
+        .chain(variants.iter().map(|value| {
+            (
+                view::safe_text(value),
+                variant == Some(value.as_str()),
+                choice(profile, Some(value)),
+            )
+        }))
+        .collect()
+    };
+    let speeds = crate::model_picker::speeds(items, item, profile, variant)
+        .map(|(label, active, choice)| (label.to_owned(), active, choice))
+        .collect::<Vec<_>>();
+    [
+        ("Profile", profiles),
+        ("Reasoning", reasoning),
+        ("Speed", speeds),
+    ]
+    .map(|(name, choices)| {
+        let current = match choices.iter().find(|(_, active, _)| *active) {
+            Some((label, _, _)) => label.clone(),
+            None if choices.is_empty() => "Not offered by this model".to_owned(),
+            None => "No option selected".to_owned(),
+        };
+        (name, current, choices)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_reasoning_and_speed_rows_offer_only_what_the_catalog_reports() {
+        let item = ui::ModelItem {
+            identity: ui::ModelIdentity {
+                provider_id: "openai".into(),
+                id: "sol".into(),
+            },
+            name: "Sol".into(),
+            enabled: true,
+            context_limit: 128_000,
+            variants: vec!["high".into()],
+            profiles: Vec::new(),
+            speed: None,
+        };
+        let [profile, reasoning, speed] =
+            model_menus(std::slice::from_ref(&item), &item, None, Some("high"));
+        assert_eq!(
+            (profile.0, profile.1.as_str()),
+            ("Profile", "Provider default")
+        );
+        assert_eq!((reasoning.1.as_str(), reasoning.2.len()), ("high", 2));
+        assert_eq!(
+            (speed.1.as_str(), speed.2.len()),
+            ("Not offered by this model", 0)
+        );
     }
 }

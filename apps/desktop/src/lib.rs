@@ -39,6 +39,7 @@ pub mod pending;
 pub mod preferences;
 pub mod presentation;
 pub mod project_home;
+pub mod project_notify;
 pub mod quota_interval;
 #[cfg(any(target_os = "macos", test))]
 mod reasoning_markdown;

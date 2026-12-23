@@ -431,6 +431,7 @@ impl<I: Index> Projection<I> {
         Ok(crate::session::index::Recovery {
             recovered: report.rebuilt_partitions > 0 || report.applied > 0,
             more: report.has_more,
+            reason: report.rebuild_reason,
         })
     }
 
@@ -483,6 +484,7 @@ impl<I: Index> Projection<I> {
                 held_partitions: 0,
                 build_epoch: plan.next_build_epoch,
                 has_more: ingest_more,
+                rebuild_reason: plan.rebuild_reason,
             });
         }
         let mut report = journal::ReplayReport {
@@ -493,6 +495,7 @@ impl<I: Index> Projection<I> {
             held_partitions: 0,
             build_epoch: plan.current_build_epoch,
             has_more: ingest_more,
+            rebuild_reason: None,
         };
         if plan.pending_partitions.is_empty() {
             return Ok(report);

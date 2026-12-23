@@ -38,7 +38,7 @@ export function inviteOutcomePhase(status: number): "expired" | "invalid" | "err
 
 export function inviteLandingView(phase: InvitePhase) {
   return {
-    title: "You're invited to YCoding Remote",
+    title: "Join YCoding Remote",
     canAccept: phase === "ready" || phase === "error",
     canDecline: phase === "ready" || phase === "error",
     showDetails: phase === "ready" || phase === "accepting" || phase === "error",

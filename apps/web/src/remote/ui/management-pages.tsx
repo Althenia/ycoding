@@ -1,11 +1,12 @@
-import type { ProviderAuthOperation } from "@ycoding-ai/remote"
+import { deviceAliasLimit, type ProviderAuthOperation, type RemoteDeviceInfo } from "@ycoding-ai/remote"
 import { McpServersSection } from "./mcp-servers-section"
 import { createEffect, createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, untrack, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { pwaInstall } from "../../pwa/install"
 import { appUpdate, type createAppUpdate } from "../../pwa/update"
 import { Icon } from "../../ui/icon"
-import { catalogKey, type CatalogTarget, type CatalogView, type PluginKind, type SkillScopeKind, type SkillSource } from "../catalog"
+import { Modal } from "../../ui/modal"
+import { catalogKey, type CatalogTarget, type CatalogView, type PluginKind, type SkillScopeKind, readCatalog } from "../catalog"
 import { useRemote } from "../context"
 import { dotsClient } from "../dots"
 import type { LatencySample } from "../latency"
@@ -14,13 +15,18 @@ import { remoteKeys, usageRead, type QueryScope } from "../queries"
 import { createRemoteQuery } from "../query"
 import { MachineUpdateSection } from "./machine-update"
 import type { MachineUpdateState } from "../update-state"
-import type { SkillScope } from "../store"
+import { parseSessionStatus, type SkillScope } from "../store"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "../transport"
 import { dotsConnectionView, summarizeConnection, type RemoteConnectionState } from "../view-model"
 import { navigateWorkspace } from "./composer-shortcuts"
+import { SwitchControl } from "./switch-control"
+import { KeyedRows } from "./keyed-rows"
+import { DotsSwitch } from "./settings-v3-pages"
+import { FocusScenery } from "./workspace-overview"
 import {
   browserTargetSummary,
   createSkillsSessionController,
+  deviceLine,
   deviceSummary,
   dotsSessions,
   filterMcpItems,
@@ -28,8 +34,17 @@ import {
   filterSkills,
   flattenProviderAccounts,
   groupProviders,
+  providerLine,
+  skillLine,
+  skillMode,
+  skillSourceLabel,
   skillFilterLabel,
+  readingTime,
   summarizeLatencyStale,
+  workloadRows,
+  routesShown,
+  type DiagnosticRow,
+  type WorkloadReading,
   type SkillFilterMode,
 } from "./management-pages-model"
 import { ProviderLogo } from "./provider-logo"
@@ -51,6 +66,7 @@ export function createManagementNavigation() {
     plugin: "",
     machineQuery: "",
     machineFilter: "all" as "all" | "online" | "offline" | "revoked",
+    machine: "",
   })
   return { state, set }
 }
@@ -213,6 +229,7 @@ function SystemOverviewPage(props: ManagementPageProps): JSX.Element {
     return Number.isNaN(parsed) ? undefined : parsed
   }
   const freshness = () => summarizeLatencyStale(latestMs(), Date.now())
+  const latestRequestMs = () => latency().samples.flatMap((sample) => sample.kind === "request" ? [sample.totalMs] : []).at(-1)
   const runningCount = () => state().sessions.filter((session) => session.running).length
   onMount(() => {
     const unsubscribe = remote.store.latency.subscribe(() => setLatency(remote.store.latency.snapshot()))
@@ -220,17 +237,11 @@ function SystemOverviewPage(props: ManagementPageProps): JSX.Element {
   })
   return (
     <div class="mg-stack" data-management-page="101">
-      <div class="mg-band mg-band--landscape">
-        <div class="mg-band__landscape" aria-hidden="true" />
-        <div class="mg-band__body">
-          <span class="mg-band__kicker">{connection().label} · {state().transport.kind === "open" ? "Transport open" : state().transport.kind}</span>
-          <h2 class="mg-band__title">{activeDevice() ? remote.deviceName(activeDevice()!) : "No machine selected"}</h2>
-          <span class="mg-band__meta">
-            {state().sessionGroups.length} workspaces · {state().sessions.length} loaded Sessions · {runningCount()} running · {devices().online} online of {devices().active} active devices · {state().unhandledEvents} unhandled
-            {freshness().ageSeconds !== undefined ? ` · latest sample ${freshness().ageSeconds}s ago${freshness().stale ? " (stale)" : ""}` : ""}
-            {monitor().data ? ` · monitor ${monitor().data!.live.state}` : ""}
-          </span>
-        </div>
+      <div class="mg-band focus-scenery">
+        <FocusScenery />
+        <span class="mg-band__kicker">{connection().label} · {state().transport.kind === "open" ? "Transport open" : state().transport.kind}</span>
+        <h2 class="mg-band__title">{activeDevice() ? remote.deviceName(activeDevice()!) : "No machine selected"}</h2>
+        <span class="mg-band__meta">Latest request {latestRequestMs() === undefined ? "not reported" : `${latestRequestMs()} ms`}</span>
       </div>
       <section class="mg-stack" aria-labelledby="mg-overview-list-heading">
         <h3 id="mg-overview-list-heading" class="mg-section-title">Manage</h3>
@@ -241,7 +252,6 @@ function SystemOverviewPage(props: ManagementPageProps): JSX.Element {
                 <span class="mg-row__icon" aria-hidden="true"><Icon name={page.icon} size={16} /></span>
                 <span class="mg-row__copy">
                   <strong>{page.title}</strong>
-                  <small>{page.terms.split(" ").slice(0, 4).join(" · ")}</small>
                 </span>
                 <span class="mg-row__chevron" aria-hidden="true"><Icon name="chevron-right" size={15} /></span>
               </button>
@@ -249,7 +259,65 @@ function SystemOverviewPage(props: ManagementPageProps): JSX.Element {
           </For>
         </div>
       </section>
+      <details class="mg-more"><summary>More</summary>
+          <span class="mg-note">
+            {state().sessionGroups.length} workspaces · {state().sessions.length} loaded Sessions · {runningCount()} running · {devices().online} online of {devices().active} active devices · {state().unhandledEvents} unhandled
+            {freshness().ageSeconds !== undefined ? ` · latest sample ${freshness().ageSeconds}s ago${freshness().stale ? " (stale)" : ""}` : ""}
+            {monitor().data ? ` · monitor ${monitor().data!.live.state}` : ""}
+          </span>
+      </details>
     </div>
+  )
+}
+
+const pickedRows = 6
+
+function PickList<T>(props: {
+  readonly label: string
+  readonly noun: string
+  readonly items: readonly T[]
+  readonly identity: (item: T) => string
+  readonly selected: string | undefined
+  readonly icon: (item: () => T) => JSX.Element
+  readonly title: (item: T) => string
+  readonly line: (item: T) => string
+  readonly onSelect: (id: string) => void
+}): JSX.Element {
+  const [all, setAll] = createSignal(false)
+  const shown = createMemo(() => {
+    if (all() || props.items.length <= pickedRows) return props.items
+    const head = props.items.slice(0, pickedRows)
+    const chosen = props.items.find((item) => props.identity(item) === props.selected)
+    if (!chosen || head.some((item) => props.identity(item) === props.selected)) return head
+    return [...head.slice(0, -1), chosen]
+  })
+  return (
+    <>
+      <div class="mg-list" role="list" aria-label={props.label}>
+        <KeyedRows rows={shown()} identity={props.identity}>
+          {(item) => (
+            <button type="button" class="mg-row mg-row--pick" aria-pressed={props.selected === props.identity(item())} onClick={() => { setAll(false); props.onSelect(props.identity(item())) }}>
+              {props.icon(item)}
+              <span class="mg-row__copy">
+                <strong>{props.title(item())}</strong>
+                <small>{props.line(item())}</small>
+              </span>
+              <span class="mg-row__trailing">
+                <Show when={props.selected === props.identity(item())}>
+                  <span class="mg-row__check" aria-hidden="true"><Icon name="check" size={15} /></span>
+                </Show>
+                <span class="mg-row__chevron" aria-hidden="true"><Icon name="chevron-right" size={15} /></span>
+              </span>
+            </button>
+          )}
+        </KeyedRows>
+      </div>
+      <Show when={props.items.length > pickedRows}>
+        <button type="button" class="button button--ghost mg-list__all" aria-expanded={all()} onClick={() => setAll((open) => !open)}>
+          {all() ? `Show fewer ${props.noun}` : `Show all ${props.items.length} ${props.noun}`}
+        </button>
+      </Show>
+    </>
   )
 }
 
@@ -271,6 +339,64 @@ function ProviderRegistryPage(props: ManagementPageProps): JSX.Element {
     <div class="mg-stack" data-management-page="102">
       <div class="mg-toolbar">
         <input type="search" class="mg-search" placeholder="Search providers" aria-label="Search providers" value={props.navigation.state.providerQuery} onInput={(event) => props.navigation.set("providerQuery", event.currentTarget.value)} />
+      </div>
+      <Show when={auth.state().phase === "loading"}><p class="mg-empty" role="status">Loading provider registry…</p></Show>
+      <Show when={auth.state().message}>
+        <p class="mg-note" role={auth.state().phase === "failed" ? "alert" : "status"}>{auth.state().message}</p>
+      </Show>
+      <Show when={filtered().length > 0} fallback={<Show when={auth.state().phase !== "loading"}><p class="mg-empty">No providers match the current filter.</p></Show>}>
+        <PickList
+          label="Provider registry"
+          noun="providers"
+          items={filtered()}
+          identity={(item) => item.id}
+          selected={selected()?.id}
+          icon={(item) => <ProviderLogo providerID={item().id} />}
+          title={(item) => item.name}
+          line={providerLine}
+          onSelect={(id) => props.navigation.set("provider", id)}
+        />
+      </Show>
+      <Show when={selected()}>
+        {(item) => (
+          <section class="mg-detail" aria-label="Selected provider details">
+            <h2>{item().name}</h2>
+            <p class="mg-card__meta">{providerLine(item())}</p>
+            <div class="mg-actions">
+              <button type="button" class="button button--secondary button--small" onClick={(event) => {
+                const target = managementPages.find((page) => page.id === 103)
+                if (target) props.onOpenPage(target, event.currentTarget)
+              }}>Manage accounts</button>
+              <button type="button" class="button button--secondary button--small" onClick={() => navigateWorkspace(77)}>Choose model</button>
+            </div>
+            <div class="mg-row mg-row--pick">
+              <span class="mg-row__copy">
+                <strong>Connected</strong>
+                <small id="mg-provider-connected">{item().connected ? "Disconnect in YCoding Desktop on the connected machine." : props.target ? "Turning this on opens the sign-in handoff." : "Select a workspace or Session to connect."}</small>
+              </span>
+              <SwitchControl label="Connected" describedBy="mg-provider-connected" checked={item().connected} disabled={item().connected || !props.target} onToggle={(source) => { if (props.target) props.connect(props.target, source) }} />
+            </div>
+            <Show when={props.target}>
+              {(target) => <button type="button" class="button button--secondary button--small mg-detail__add" onClick={(event) => props.connect(target(), event.currentTarget)}><Icon name="plus" size={14} />Add provider</button>}
+            </Show>
+            <details class="mg-more"><summary>More</summary>
+              <dl>
+                <dt>Provider ID</dt><dd>{item().id}</dd>
+                <dt>Status</dt><dd>{item().connected ? "Connected" : "Not connected"}</dd>
+                <dt>Models</dt><dd>{item().modelCount}</dd>
+                <dt>Profiles</dt><dd>{item().profileCount}</dd>
+                <dt>Auth methods</dt><dd>{item().methods.length > 0 ? item().methods.join(", ") : "None advertised"}</dd>
+              </dl>
+            </details>
+          </section>
+        )}
+      </Show>
+      <Show when={!selected() ? props.target : undefined}>
+        {(target) => <button type="button" class="button button--secondary button--small mg-detail__add" onClick={(event) => props.connect(target(), event.currentTarget)}><Icon name="plus" size={14} />Add provider</button>}
+      </Show>
+      <p class="mg-note">Configure custom provider endpoints on the connected machine.</p>
+      <details class="mg-more"><summary>More</summary>
+        <div class="mg-toolbar">
         <div class="mg-filters" role="group" aria-label="Filter providers">
           <For each={["all", "connected", "available"] as const}>
             {(mode) => (
@@ -281,57 +407,8 @@ function ProviderRegistryPage(props: ManagementPageProps): JSX.Element {
           </For>
         </div>
         <button type="button" class="button button--secondary" onClick={() => { auth.reload(); refresh() }}>Refresh</button>
-        <Show when={props.target}>
-          {(target) => <button type="button" class="button button--primary" onClick={(event) => props.connect(target(), event.currentTarget)}>Connect provider</button>}
-        </Show>
-      </div>
-      <Show when={auth.state().phase === "loading"}><p class="mg-empty" role="status">Loading provider registry…</p></Show>
-      <Show when={auth.state().message}>
-        <p class="mg-note" role={auth.state().phase === "failed" ? "alert" : "status"}>{auth.state().message}</p>
-      </Show>
-      <Show when={filtered().length > 0} fallback={<Show when={auth.state().phase !== "loading"}><p class="mg-empty">No providers match the current filter.</p></Show>}>
-        <div class="mg-list" role="list" aria-label="Provider registry">
-          <For each={filtered()}>
-            {(item) => (
-              <button type="button" class="mg-row" aria-pressed={selected()?.id === item.id} onClick={() => props.navigation.set("provider", item.id)}>
-                <ProviderLogo providerID={item.id} />
-                <span class="mg-row__copy">
-                  <strong>{item.name}</strong>
-                  <small>{item.methods.length > 0 ? item.methods.join(" · ") : "Configured on machine or catalog"}</small>
-                </span>
-                <span class="mg-row__meta">
-                  <span class={item.connected ? "mg-tone-ok" : undefined}>{item.connected ? "Connected" : "Available"}</span>
-                  {` · ${item.modelCount} models · ${item.profileCount} profiles`}
-                </span>
-              </button>
-            )}
-          </For>
         </div>
-      </Show>
-      <Show when={selected()}>
-        {(item) => (
-          <section class="mg-detail" aria-label="Selected provider details">
-            <h2>{item().name}</h2>
-            <dl>
-              <dt>Provider ID</dt><dd>{item().id}</dd>
-              <dt>Status</dt><dd>{item().connected ? "Connected" : "Not connected"}</dd>
-              <dt>Models</dt><dd>{item().modelCount}</dd>
-              <dt>Profiles</dt><dd>{item().profileCount}</dd>
-              <dt>Auth methods</dt><dd>{item().methods.length > 0 ? item().methods.join(", ") : "None advertised"}</dd>
-            </dl>
-            <div class="mg-actions">
-              <button type="button" class="button button--secondary" onClick={(event) => {
-                const target = managementPages.find((page) => page.id === 103)
-                if (target) props.onOpenPage(target, event.currentTarget)
-              }}>Manage accounts</button>
-              <Show when={props.target}>
-                {(target) => <button type="button" class="button" onClick={(event) => props.connect(target(), event.currentTarget)}>Open authentication handoff</button>}
-              </Show>
-            </div>
-          </section>
-        )}
-      </Show>
-      <p class="mg-note">Configure custom provider endpoints on the connected machine.</p>
+      </details>
     </div>
   )
 }
@@ -378,18 +455,28 @@ function ProviderAccountsPage(props: ManagementPageProps): JSX.Element {
       <Show when={selected()}>
         {(item) => (
           <section class="mg-detail" aria-label="Selected profile details">
-            <h2>{item().profileName}</h2>
+            <label class="field"><span class="field__label">Display name</span><input class="input" value={item().profileName} readOnly /></label>
+            <div class="mg-row">
+              <span class="mg-row__copy"><strong>Connection method</strong></span>
+              <select aria-label="Connection method" disabled><option>{item().kind}</option></select>
+            </div>
+            <p class="mg-note">Continue in the provider’s sign-in window. Rename and disconnect in YCoding Desktop on the connected machine.</p>
+            <div class="mg-actions">
+              <button type="button" class="button button--primary" disabled>Save name</button>
+              <Show when={props.target}>{(target) => <button type="button" class="button button--secondary" onClick={(event) => props.connect(target(), event.currentTarget)}>Connect account</button>}</Show>
+              <button type="button" class="button button--danger" disabled>Disconnect</button>
+            </div>
+            <details class="mg-more"><summary>More</summary>
             <dl>
               <dt>Integration</dt><dd>{item().integrationName}</dd>
-              <dt>Auth kind</dt><dd>{item().kind}</dd>
               <dt>Status</dt><dd>{item().state}</dd>
               <dt>Default</dt><dd>{item().active ? "Yes" : "No"}</dd>
               <Show when={item().message}><dt>Detail</dt><dd>{item().message}</dd></Show>
             </dl>
+            </details>
           </section>
         )}
       </Show>
-      <p class="mg-note">To rename a profile, make it the default or disconnect it, open Provider accounts in YCoding Desktop on the connected machine.</p>
     </div>
   )
 }
@@ -444,15 +531,6 @@ function McpServersPage(props: ManagementPageProps): JSX.Element {
   )
 }
 
-function skillSourceLabel(source: SkillSource | undefined): string {
-  if (source === "builtin") return "Built-in"
-  if (source === "project") return "Project"
-  if (source === "global") return "Global"
-  if (source === "directory") return "Directory"
-  if (source === "url") return "URL"
-  return "Not advertised"
-}
-
 function skillScopeLabel(scope: SkillScopeKind | undefined): string {
   if (scope === "project") return "Project"
   if (scope === "global") return "Global"
@@ -499,6 +577,68 @@ function SkillsPage(props: ManagementPageProps): JSX.Element {
     <div class="mg-stack" data-management-page="105">
       <div class="mg-toolbar mg-toolbar--stacked">
         <input type="search" class="mg-search mg-search--full" placeholder="Search installed skills" aria-label="Search installed skills" value={props.navigation.state.skillQuery} onInput={(event) => props.navigation.set("skillQuery", event.currentTarget.value)} />
+      </div>
+      <Show when={!props.target}><p class="mg-empty" role="status">Select a workspace or Session to inspect installed skills.</p></Show>
+      <Show when={controller.sessionSkillsError()}><p class="mg-note" role="alert">{controller.sessionSkillsError()}</p></Show>
+      <Show when={catalog()?.status === "loading"}><p class="mg-empty" role="status">Loading skills…</p></Show>
+      <Show when={catalog()?.status === "error" || catalog()?.status === "unsupported"}>
+        <p class="mg-note" role="alert">{catalog()?.message ?? "Could not load workspace skills."}</p>
+      </Show>
+      <Show when={catalog()?.status === "ready"}>
+        <Show when={items().length > 0} fallback={<p class="mg-empty">No skills match the current filter.</p>}>
+          <PickList
+            label="Installed skills"
+            noun="skills"
+            items={items()}
+            identity={(skill) => skill.id}
+            selected={selected()?.id}
+            icon={() => <span class="mg-row__glyph" aria-hidden="true"><Icon name="layers" size={17} /></span>}
+            title={(skill) => skill.name}
+            line={skillLine}
+            onSelect={(id) => props.navigation.set("skill", id)}
+          />
+        </Show>
+      </Show>
+      <Show when={selected()}>
+        {(skill) => (
+          <section class="mg-detail" aria-label="Selected skill details">
+            <h2>{skill().name}</h2>
+            <p class="mg-card__meta">{`${skillMode(skill())} · ${skillSourceLabel(skill().source) ?? "source not reported"}`}</p>
+            <p class="mg-card__meta">{`Source · ${skillSourceLabel(skill().source) ?? "not reported"} · ${skill().scope ? `${skillScopeLabel(skill().scope)} scope` : "scope not reported"}`}</p>
+            <Show when={items().some((entry) => entry.conflict)}>
+              <button type="button" class="button button--secondary button--small mg-detail__wide" onClick={() => navigateWorkspace(95)}>Skill conflict</button>
+            </Show>
+            <div class="mg-row mg-row--pick">
+              <span class="mg-row__copy"><strong>Enabled for this project</strong></span>
+              <span class="mg-row__meta">Status not reported</span>
+            </div>
+            <div class="mg-row mg-row--pick">
+              <span class="mg-row__copy">
+                <strong>Active in this Session</strong>
+                <small id="mg-skill-active">{controller.scope() && controller.sessionSkills() && !controller.sessionSkillsError() ? "This page can turn a skill on for the Session, not off." : sessionStateText(skill().active, skill().conflict, skill().conflictingWith)}</small>
+              </span>
+              <Show when={controller.scope() && controller.sessionSkills() && !controller.sessionSkillsError()}>
+                <SwitchControl label="Active in this Session" describedBy="mg-skill-active" checked={skill().active} disabled={skill().active || controller.activating() || remote.state().transport.kind !== "open"} onToggle={() => void controller.activate(skill().id)} />
+              </Show>
+            </div>
+            <Show when={controller.activationStatus()}><p class="mg-note" role="status">{controller.activationStatus()}</p></Show>
+            <details class="mg-more"><summary>More</summary>
+              <dl>
+                <dt>Skill ID</dt><dd><code>{skill().id}</code></dd>
+                <dt>Source</dt><dd>{skillSourceLabel(skill().source) ?? "Not advertised"}</dd>
+                <dt>Scope</dt><dd>{skillScopeLabel(skill().scope)}</dd>
+                <dt>Invocation</dt><dd>{skillInvocationLabel(skill().slash, skill().autoinvoke)}</dd>
+                <dt>Session state</dt><dd>{sessionStateText(skill().active, skill().conflict, skill().conflictingWith)}</dd>
+                <dt>Conflict</dt><dd>{conflictStateText(skill().conflict, skill().conflictingWith)}</dd>
+                <dt>Description</dt><dd>{skill().description ?? "No description advertised."}</dd>
+              </dl>
+            </details>
+          </section>
+        )}
+      </Show>
+      <p class="mg-note">To add, edit or remove installed skills, open Skills on the connected machine. Turn an available skill on for an active Session above.</p>
+      <details class="mg-more"><summary>More</summary>
+        <div class="mg-toolbar">
         <div class="mg-toolbar__row">
           <div class="mg-filters" role="group" aria-label="Filter skills">
             <For each={["all", "active", "slash", "conflicts"] as const}>
@@ -511,70 +651,8 @@ function SkillsPage(props: ManagementPageProps): JSX.Element {
           </div>
           <button type="button" class="button button--secondary" disabled={!props.target} onClick={() => { refresh(); controller.refresh() }}>Refresh</button>
         </div>
-      </div>
-      <Show when={!props.target}><p class="mg-empty" role="status">Select a workspace or Session to inspect installed skills.</p></Show>
-      <Show when={controller.sessionSkillsError()}><p class="mg-note" role="alert">{controller.sessionSkillsError()}</p></Show>
-      <Show when={catalog()?.status === "loading"}><p class="mg-empty" role="status">Loading skills…</p></Show>
-      <Show when={catalog()?.status === "error" || catalog()?.status === "unsupported"}>
-        <p class="mg-note" role="alert">{catalog()?.message ?? "Could not load workspace skills."}</p>
-      </Show>
-      <Show when={catalog()?.status === "ready"}>
-        <Show when={items().length > 0} fallback={<p class="mg-empty">No skills match the current filter.</p>}>
-          <div class="mg-list mg-list--roomy" role="list" aria-label="Installed skills">
-            <For each={items()}>
-              {(skill) => {
-                const isSelected = () => selected()?.id === skill.id
-                return (
-                  <button type="button" class="mg-row mg-row--roomy" aria-pressed={isSelected()} onClick={() => props.navigation.set("skill", skill.id)}>
-                    <span class="mg-row__icon" aria-hidden="true"><Icon name="list" size={16} /></span>
-                    <span class="mg-row__copy">
-                      <strong>{skill.name}</strong>
-                      <small>
-                        {skill.conflict ? <span class="mg-tone-warn">Conflict · </span> : skill.active ? <span class="mg-tone-ok">Active · </span> : undefined}
-                        {skill.id}
-                        {skill.source ? ` · ${skillSourceLabel(skill.source)}` : ""}
-                      </small>
-                    </span>
-                    <span class="mg-row__trailing">
-                      <span class="mg-row__meta">{skill.active ? "Active" : skill.slash ? "Slash" : "Skill"}</span>
-                      <Show when={isSelected()}>
-                        <span class="mg-row__check" aria-hidden="true"><Icon name="check" size={15} /></span>
-                      </Show>
-                      <span class="mg-row__chevron" aria-hidden="true"><Icon name="chevron-right" size={15} /></span>
-                    </span>
-                  </button>
-                )
-              }}
-            </For>
-          </div>
-        </Show>
-      </Show>
-      <Show when={selected()}>
-        {(skill) => (
-          <section class="mg-detail" aria-label="Selected skill details">
-            <h2>{skill().name}</h2>
-            <dl>
-              <dt>Skill ID</dt><dd><code>{skill().id}</code></dd>
-              <dt>Source</dt><dd>{skillSourceLabel(skill().source)}</dd>
-              <dt>Scope</dt><dd>{skillScopeLabel(skill().scope)}</dd>
-              <dt>Invocation</dt><dd>{skillInvocationLabel(skill().slash, skill().autoinvoke)}</dd>
-              <dt>Session state</dt><dd>{sessionStateText(skill().active, skill().conflict, skill().conflictingWith)}</dd>
-              <dt>Conflict</dt><dd>{conflictStateText(skill().conflict, skill().conflictingWith)}</dd>
-              <dt>Description</dt><dd>{skill().description ?? "No description advertised."}</dd>
-            </dl>
-            <div class="mg-actions">
-              <Show when={controller.scope() !== undefined && remote.state().transport.kind === "open" && !skill().active}>
-                <button type="button" class="button button--primary" disabled={controller.activating()} onClick={() => void controller.activate(skill().id)}>Activate in Session</button>
-              </Show>
-              <Show when={skill().conflict}>
-                <button type="button" class="button button--secondary" onClick={() => navigateWorkspace(95)}>Resolve conflict</button>
-              </Show>
-            </div>
-            <Show when={controller.activationStatus()}><p class="mg-note" role="status">{controller.activationStatus()}</p></Show>
-          </section>
-        )}
-      </Show>
-      <p class="mg-note">To add, edit or remove installed skills, open Skills on the connected machine. Activate an available skill in an active Session above.</p>
+        </div>
+      </details>
     </div>
   )
 }
@@ -599,9 +677,6 @@ function PluginsPage(props: ManagementPageProps): JSX.Element {
     <div class="mg-stack" data-management-page="106">
       <div class="mg-toolbar mg-toolbar--stacked">
         <input type="search" class="mg-search mg-search--full" placeholder="Search installed plugins" aria-label="Search installed plugins" value={props.navigation.state.pluginQuery} onInput={(event) => props.navigation.set("pluginQuery", event.currentTarget.value)} />
-        <div class="mg-toolbar__row">
-          <button type="button" class="button button--secondary" disabled={!props.target} onClick={refresh}>Refresh</button>
-        </div>
       </div>
       <Show when={!props.target}><p class="mg-empty" role="status">Select a workspace or Session to inspect installed plugins.</p></Show>
       <Show when={catalog()?.status === "loading"}><p class="mg-empty" role="status">Loading plugins…</p></Show>
@@ -653,6 +728,13 @@ function PluginsPage(props: ManagementPageProps): JSX.Element {
         )}
       </Show>
       <p class="mg-note">Installed plugins are read-only here; to configure, install or remove installed plugins, open Plugins on the connected machine.</p>
+      <details class="mg-more"><summary>More</summary>
+        <div class="mg-toolbar">
+        <div class="mg-toolbar__row">
+          <button type="button" class="button button--secondary" disabled={!props.target} onClick={refresh}>Refresh</button>
+        </div>
+        </div>
+      </details>
     </div>
   )
 }
@@ -686,29 +768,14 @@ function DotsManagementPage(props: ManagementPageProps): JSX.Element {
   const linkedSessions = createMemo(() => dotsSessions(remote.state().sessions))
   return (
     <div class="mg-stack" data-management-page="107">
-      <div class="mg-band">
-        <span class="mg-band__kicker">Dots · {view().access}</span>
-        <h2 class="mg-band__title">{view().name ?? "Linked assistant"}</h2>
-        <span class="mg-band__meta">{view().transport} · {view().configuration}</span>
+      <div class="mg-band focus-scenery">
+        <FocusScenery />
+        <span class="mg-band__kicker">Linked assistant</span>
+        <h2 class="mg-band__title">{view().name ?? "Not linked"}</h2>
       </div>
-      <div class="mg-actions">
-        <button type="button" class="button button--secondary" disabled={!scope() || query().isFetching} onClick={() => void query().refetch({ cancelRefetch: false })}>Refresh status</button>
-        <button type="button" class="button button--primary" onClick={(event) => props.dots(event.currentTarget)}>Open Dots connection</button>
-      </div>
+      <DotsSwitch label="Available to this workspace" />
       <Show when={view().notice}><p class="mg-note" role={query().isError ? "alert" : "status"}>{view().notice}</p></Show>
-      <section class="mg-detail" aria-label="Dots connection facts">
-        <h2>Connection details</h2>
-        <dl>
-          <dt>Computer</dt><dd>{view().computer ?? "None selected"}</dd>
-          <dt>Profile</dt><dd>{view().profile}</dd>
-          <dt>Access</dt><dd>{view().access}</dd>
-          <dt>Transport</dt><dd>{view().transport}</dd>
-          <Show when={view().executor}><dt>Executor</dt><dd>{view().executor?.label}</dd></Show>
-          <Show when={view().executor?.usableForTasks}><dt>Dots tasks</dt><dd>{view().executor?.usableForTasks}</dd></Show>
-        </dl>
-      </section>
       <section class="mg-stack" aria-label="Dots-origin Sessions">
-        <h2>Dots-origin Sessions</h2>
         <Show when={linkedSessions().length > 0} fallback={<p class="mg-empty">No loaded Sessions originated from Dots.</p>}>
           <div class="mg-list" role="list">
             <For each={linkedSessions()}>
@@ -729,7 +796,26 @@ function DotsManagementPage(props: ManagementPageProps): JSX.Element {
           </div>
         </Show>
       </section>
+      <button type="button" class="button button--secondary" onClick={() => navigateWorkspace(60)}>Integration settings</button>
+      <details class="mg-more"><summary>More</summary>
+      <p class="mg-note">{view().transport} · {view().configuration}</p>
+      <div class="mg-actions">
+        <button type="button" class="button button--secondary" disabled={!scope() || query().isFetching} onClick={() => void query().refetch({ cancelRefetch: false })}>Refresh status</button>
+        <button type="button" class="button button--primary" onClick={(event) => props.dots(event.currentTarget)}>Open Dots connection</button>
+      </div>
+      <section class="mg-detail" aria-label="Dots connection facts">
+        <h2>Connection details</h2>
+        <dl>
+          <dt>Computer</dt><dd>{view().computer ?? "None selected"}</dd>
+          <dt>Profile</dt><dd>{view().profile}</dd>
+          <dt>Access</dt><dd>{view().access}</dd>
+          <dt>Transport</dt><dd>{view().transport}</dd>
+          <Show when={view().executor}><dt>Executor</dt><dd>{view().executor?.label}</dd></Show>
+          <Show when={view().executor?.usableForTasks}><dt>Dots tasks</dt><dd>{view().executor?.usableForTasks}</dd></Show>
+        </dl>
+      </section>
       <p class="mg-note">Open Dots on the connected machine to read and reply to threads.</p>
+      </details>
     </div>
   )
 }
@@ -737,33 +823,137 @@ function DotsManagementPage(props: ManagementPageProps): JSX.Element {
 function BrowserTargetsPage(): JSX.Element {
   const remote = useRemote()
   const summary = createMemo(() => browserTargetSummary(remote.state().interaction, remote.state().transport.kind))
+  const [search, setSearch] = createSignal("")
+  const [chosen, setChosen] = createSignal("chrome")
+  const targets = () => [
+    { id: "chrome", name: "Chrome", detail: summary().label },
+    { id: "tab", name: "New tab", detail: "Open in paired browser" },
+    { id: "isolated", name: "Isolated browser", detail: "Separate browsing data" },
+  ]
+  const shown = () => targets().filter((target) => target.name.toLowerCase().includes(search().trim().toLowerCase()))
+  const current = () => targets().find((target) => target.id === chosen())!
   return (
     <div class="mg-stack" data-management-page="108">
-      <div class="mg-band">
-        <span class="mg-band__kicker">{summary().state}</span>
-        <h2 class="mg-band__title">{summary().label}</h2>
-        <span class="mg-band__meta">{summary().detail}</span>
+      <input type="search" class="input" aria-label="Search browser" placeholder="Search browser" value={search()} onInput={(event) => setSearch(event.currentTarget.value)} />
+      <div class="mg-list" role="list" aria-label="Browser targets">
+        <For each={shown()} fallback={<p class="mg-empty">No browser targets match.</p>}>{(target) => (
+          <button type="button" class="mg-row" aria-pressed={chosen() === target.id} onClick={() => setChosen(target.id)}>
+            <Icon name="globe" size={17} />
+            <span class="mg-row__copy"><strong>{target.name}</strong><small>{target.detail}</small></span>
+            <Show when={chosen() === target.id}><Icon name="check" size={16} /></Show>
+          </button>
+        )}</For>
       </div>
-      <div class="mg-grid">
-        <div class="mg-card">
-          <span class="mg-card__head"><Icon name="globe" size={17} /><strong>Paired Chrome tab</strong></span>
-          <span class="mg-card__meta">Uses an approved tab in your Chrome extension. Target loss pauses control without auto-reconnecting.</span>
-        </div>
-        <div class="mg-card">
-          <span class="mg-card__head"><Icon name="plus" size={17} /><strong>New tab</strong></span>
-          <span class="mg-card__meta">Opens a YCoding-owned tab in the paired browser when requested from Live Control.</span>
-        </div>
-        <div class="mg-card">
-          <span class="mg-card__head"><Icon name="shield" size={17} /><strong>Isolated browser</strong></span>
-          <span class="mg-card__meta">Runs with separate browsing data; requires runtime support on the connected machine.</span>
-        </div>
-      </div>
+      <section class="mg-detail" aria-label="Selected browser target">
+        <h2>{current().name}</h2>
+        <p class="mg-note">{chosen() === "chrome" ? `${summary().state} · ${summary().detail}` : chosen() === "tab" ? "Opens a YCoding-owned tab when requested from Live Control." : "Requires runtime support on the connected machine."}</p>
+        <Show when={chosen() === "chrome"}>
+          <div class="mg-row">
+            <span class="mg-row__copy"><strong>Active</strong><small>Start or stop control from Live Control.</small></span>
+            <SwitchControl label="Active" checked={summary().state === "active"} disabled onToggle={() => {}} />
+          </div>
+        </Show>
+      </section>
+      <details class="mg-more"><summary>More</summary>
       <div class="mg-actions">
         <button type="button" class="button button--primary" onClick={() => navigateWorkspace(116)}>Open Live Control</button>
         <button type="button" class="button button--secondary" onClick={() => navigateWorkspace(115)}>Mac setup</button>
       </div>
-      <p class="mg-note">Start Live Control in a Session to choose a tab or open a new browser window.</p>
+      <p class="mg-note">Target loss pauses control without reconnecting. Uses an approved tab in your Chrome extension.</p>
+      </details>
     </div>
+  )
+}
+
+function DeviceCard(props: { readonly device: RemoteDeviceInfo; readonly line: string; readonly openSettings: (source: HTMLElement) => void }): JSX.Element {
+  const remote = useRemote()
+  const [name, setName] = createSignal<string>()
+  const [saving, setSaving] = createSignal(false)
+  const [error, setError] = createSignal<string>()
+  const [forget, setForget] = createSignal<HTMLElement>()
+  let rename: HTMLButtonElement | undefined
+  const revoked = () => props.device.status === "revoked"
+  const active = () => props.device.id === remote.state().activeDeviceID
+  const stop = () => {
+    setName(undefined)
+    setError(undefined)
+    queueMicrotask(() => rename?.focus())
+  }
+  const save = async () => {
+    if (saving()) return
+    const alias = (name() ?? "").trim()
+    setSaving(true)
+    setError(undefined)
+    const result = await remote.store.setDeviceAlias(props.device.id, alias === "" || alias === props.device.name ? null : alias)
+    setSaving(false)
+    if (!result.ok) {
+      setError(`${result.message}. Refresh the account before retrying.`)
+      return
+    }
+    stop()
+  }
+  const revoke = async (close: () => void) => {
+    if (saving()) return
+    setSaving(true)
+    setError(undefined)
+    const result = await remote.store.revokeDevice(props.device.id)
+    setSaving(false)
+    if (!result.ok) {
+      setError(result.message)
+      return
+    }
+    close()
+    queueMicrotask(() => document.querySelector<HTMLElement>('[data-management-page="109"] .mg-row--pick[aria-pressed="true"]')?.focus())
+  }
+  return (
+    <section class="mg-detail" aria-label="Selected device">
+      <h2>{remote.deviceName(props.device)}</h2>
+      <p class="mg-card__meta">{`${props.line} · platform not reported`}</p>
+      <div class="mg-actions">
+        <Show when={!active() && !revoked() && props.device.online}>
+          <button type="button" class="button button--primary button--small" onClick={() => remote.store.connect(props.device.id)}>Connect</button>
+        </Show>
+        <button type="button" class="button button--secondary button--small" onClick={() => navigateWorkspace(67)}>Pair a device</button>
+        <button type="button" class="button button--secondary button--small" onClick={(event) => props.openSettings(event.currentTarget)}>Machine settings</button>
+      </div>
+      <div class="mg-row mg-row--pick">
+        <span class="mg-row__copy"><strong>Paired device</strong><small id="mg-device-paired">{revoked() ? "Revoked. Pair a device to add it again." : "Turning this off forgets the pairing after you confirm."}</small></span>
+        <SwitchControl label="Paired device" describedBy="mg-device-paired" checked={!revoked()} disabled={revoked() || saving()} onToggle={(source) => setForget(source)} />
+      </div>
+      <Show when={name() !== undefined} fallback={
+        <button ref={rename} type="button" class="button button--secondary button--small mg-detail__add" disabled={revoked()}
+          onClick={(event) => {
+            const card = event.currentTarget.closest("section")
+            setName(remote.deviceName(props.device))
+            queueMicrotask(() => {
+              const input = card?.querySelector("input")
+              input?.focus()
+              input?.select()
+            })
+          }}>Rename device</button>
+      }>
+        <form class="mg-actions" aria-busy={saving()} onSubmit={(event) => { event.preventDefault(); void save() }}
+          onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); stop() } }}>
+          <input class="input mg-detail__name" aria-label={`Name for ${props.device.name}`} value={name() ?? ""} maxLength={deviceAliasLimit} disabled={saving()} onInput={(event) => setName(event.currentTarget.value)} />
+          <button type="submit" class="button button--primary button--small" disabled={saving()}>{saving() ? "Saving…" : "Save"}</button>
+          <button type="button" class="button button--ghost button--small" disabled={saving()} onClick={stop}>Cancel</button>
+        </form>
+      </Show>
+      <Show when={error() && !forget()}><p class="mg-note" role="alert">{error()}</p></Show>
+      <Show when={forget()} keyed>
+        {(source) => {
+          let close: (() => void) | undefined
+          return <Modal class="overlay--confirm" label="Forget this device" returnFocus={source} onClose={() => { setForget(undefined); setError(undefined) }} requestClose={(handoff) => { close = handoff }}>
+            <p>{`Forget ${remote.deviceName(props.device)}? It loses access to this account and must be paired again.`}</p>
+            <Show when={error()}><p class="settings__hint" role="alert">{error()}</p></Show>
+            <div class="device-cleanup-actions">
+              <button type="button" class="button button--secondary" onClick={() => close?.()}>Cancel</button>
+              <button type="button" class="button button--danger" disabled={saving()} onClick={() => void revoke(() => close?.())}>{saving() ? "Forgetting…" : "Forget device"}</button>
+            </div>
+          </Modal>
+        }}
+      </Show>
+    </section>
   )
 }
 
@@ -784,14 +974,23 @@ function MachineManagerPage(props: ManagementPageProps): JSX.Element {
     }
     navigateWorkspace(59)
   }
+  const listed = createMemo(() => {
+    const state = remote.state()
+    const mode = props.navigation.state.machineFilter
+    const term = props.navigation.state.machineQuery.trim().toLowerCase()
+    return state.devices.filter((device) => {
+      const kept = mode === "all" ? device.status === "active" || device.id === state.activeDeviceID
+        : mode === "revoked" ? device.status === "revoked" : device.status === "active" && device.online === (mode === "online")
+      return kept && (!term || `${remote.deviceName(device)} ${device.name} ${device.id}`.toLowerCase().includes(term))
+    })
+  })
+  const selected = createMemo(() =>
+    listed().find((device) => device.id === props.navigation.state.machine) ??
+    listed().find((device) => device.id === remote.state().activeDeviceID) ??
+    listed()[0])
+  const line = (device: RemoteDeviceInfo) => deviceLine(device, remote.state().activeDeviceID)
   return (
     <div class="mg-stack" data-management-page="109">
-      <div class="mg-stats">
-        <div class="mg-stat"><span class="mg-stat__label">Active</span><span class="mg-stat__value">{counts().active}</span></div>
-        <div class="mg-stat"><span class="mg-stat__label">Online</span><span class="mg-stat__value">{counts().online}</span></div>
-        <div class="mg-stat"><span class="mg-stat__label">Offline</span><span class="mg-stat__value">{counts().offline}</span></div>
-        <div class="mg-stat"><span class="mg-stat__label">Revoked</span><span class="mg-stat__value">{counts().revoked}</span></div>
-      </div>
       <div class="mg-toolbar mg-toolbar--stacked">
         <input
           type="search"
@@ -801,6 +1000,41 @@ function MachineManagerPage(props: ManagementPageProps): JSX.Element {
           value={props.navigation.state.machineQuery}
           onInput={(event) => props.navigation.set("machineQuery", event.currentTarget.value)}
         />
+      </div>
+      <Show when={listed().length > 0} fallback={<p class="mg-empty" role="status">{remote.state().devices.length === 0 ? "No devices are paired." : "No devices match the current filter."}</p>}>
+        <PickList
+          label="Devices"
+          noun="devices"
+          items={listed()}
+          identity={(device) => device.id}
+          selected={selected()?.id}
+          icon={() => <span class="mg-row__glyph" aria-hidden="true"><Icon name="monitor" size={17} /></span>}
+          title={(device) => remote.deviceName(device)}
+          line={line}
+          onSelect={(id) => props.navigation.set("machine", id)}
+        />
+      </Show>
+      <KeyedRows rows={selected() ? [selected()!] : []} identity={(device) => device.id}>
+        {(device) => <DeviceCard device={device()} line={line(device())} openSettings={openMachineSettings} />}
+      </KeyedRows>
+      <Show when={!selected()}>
+        <div class="mg-actions"><button type="button" class="button button--secondary button--small" onClick={() => navigateWorkspace(67)}>Pair a device</button></div>
+      </Show>
+      <details class="mg-more"><summary>More</summary>
+      <MachineSettings
+        phoneLayout={props.phoneLayout}
+        compact
+        filterQuery={props.navigation.state.machineQuery}
+        statusFilter={props.navigation.state.machineFilter}
+        showRefresh={false}
+      />
+      <DeviceSettings showRefresh={false} />
+      <div class="mg-stats">
+        <div class="mg-stat"><span class="mg-stat__label">Active</span><span class="mg-stat__value">{counts().active}</span></div>
+        <div class="mg-stat"><span class="mg-stat__label">Online</span><span class="mg-stat__value">{counts().online}</span></div>
+        <div class="mg-stat"><span class="mg-stat__label">Offline</span><span class="mg-stat__value">{counts().offline}</span></div>
+        <div class="mg-stat"><span class="mg-stat__label">Revoked</span><span class="mg-stat__value">{counts().revoked}</span></div>
+      </div>
         <div class="mg-toolbar__row">
           <div class="mg-filters" role="group" aria-label="Filter devices">
             <For each={["all", "online", "offline", "revoked"] as const}>
@@ -826,23 +1060,9 @@ function MachineManagerPage(props: ManagementPageProps): JSX.Element {
             >
               {refreshing() ? "Refreshing…" : "Refresh"}
             </button>
-            <button type="button" class="button button--secondary" onClick={() => navigateWorkspace(67)}>
-              Pair a device
-            </button>
-            <button type="button" class="button button--secondary" onClick={(event) => openMachineSettings(event.currentTarget)}>
-              Machine settings
-            </button>
           </div>
         </div>
-      </div>
-      <MachineSettings
-        phoneLayout={props.phoneLayout}
-        compact
-        filterQuery={props.navigation.state.machineQuery}
-        statusFilter={props.navigation.state.machineFilter}
-        showRefresh={false}
-      />
-      <DeviceSettings showRefresh={false} />
+      </details>
     </div>
   )
 }
@@ -896,6 +1116,53 @@ function RuntimeDiagnosticsPage(): JSX.Element {
   const monitor = () => usageRead(monitoring())
   const incidents = createRemoteQuery(remote.store.queryClient, () => remote.queries.incidentReport(remote.scope(), reachable(), { group: "model", limit: 10 }))
   const incidentData = () => usageRead(incidents())
+  const activity = createRemoteQuery(remote.store.queryClient, () => {
+    const scope = remote.scope()
+    const sessionID = remote.state().activeSessionID
+    return {
+      queryKey: [...remoteKeys.scope(scope ?? { deviceID: "", generation: 0 }), "diagnostics-activity", sessionID ?? ""],
+      enabled: scope !== undefined && reachable(),
+      retry: false,
+      refetchOnMount: "always" as const,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      queryFn: async (): Promise<WorkloadReading> => {
+        const read = async (operation: "session.status" | "session.team.shell.list" | "session.subagent.list" | "catalog.get", id?: string) => {
+          const outcome = await remote.store.link.request(scope!, operation, { ...(id === undefined ? {} : { sessionID: id }), timeoutMs: 5_000 })
+          return outcome.status === "ok" ? outcome.value : undefined
+        }
+        const [status, shells, subagents] = await Promise.all([
+          read("session.status"),
+          sessionID === undefined ? undefined : read("session.team.shell.list", sessionID),
+          sessionID === undefined ? undefined : read("session.subagent.list", sessionID),
+        ])
+        const parsed = parseSessionStatus(status)
+        if (parsed === undefined) throw new Error("The machine did not report its active Sessions.")
+        const list: unknown = typeof shells === "object" && shells !== null ? Reflect.get(shells, "data") : undefined
+        const summary: unknown = typeof subagents === "object" && subagents !== null ? Reflect.get(subagents, "summary") : undefined
+        const active: unknown = typeof summary === "object" && summary !== null ? Reflect.get(summary, "active") : undefined
+        const state = remote.state()
+        const sessions = [...state.sessions, ...(state.carouselSessions ?? []), ...(state.selectedSessionInfo === undefined ? [] : [state.selectedSessionInfo])]
+        const defaults = await Promise.all([...parsed.running]
+          .filter((id) => sessions.some((session) => session.id === id && session.model === undefined))
+          .slice(0, routesShown)
+          .map(async (id) => {
+            const catalog = readCatalog(await read("catalog.get", id))
+            return [id, catalog === undefined ? "failed" as const : { agents: catalog.agents, defaultModel: catalog.defaultModel }] as const
+          }))
+        return {
+          defaults: Object.fromEntries(defaults),
+          at: Date.now(),
+          running: [...parsed.running],
+          waiting: [...parsed.attention].filter((id) => !parsed.failed.has(id) && !parsed.lost.has(id)).length,
+          ...(sessionID === undefined ? {} : { open: {
+            ...(Array.isArray(list) ? { shells: list.filter((shell) => typeof shell === "object" && shell !== null && Reflect.get(shell, "status") === "running").length } : {}),
+            ...(typeof active === "number" ? { subagents: active } : {}),
+          } }),
+        }
+      },
+    }
+  })
   const [snapshot, setSnapshot] = createSignal(remote.store.latency.snapshot())
   const [nowMs, setNowMs] = createSignal(Date.now())
   onMount(() => {
@@ -903,7 +1170,12 @@ function RuntimeDiagnosticsPage(): JSX.Element {
       setSnapshot(remote.store.latency.snapshot())
       setNowMs(Date.now())
     })
-    const timer = window.setInterval(() => setNowMs(Date.now()), 5_000)
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now())
+      if (document.visibilityState !== "visible" || !reachable()) return
+      void activity().refetch({ cancelRefetch: false })
+      void monitoring().refetch({ cancelRefetch: false })
+    }, 5_000)
     onCleanup(() => {
       unsubscribe()
       window.clearInterval(timer)
@@ -924,9 +1196,62 @@ function RuntimeDiagnosticsPage(): JSX.Element {
   }
   const recentSamples = () => [...snapshot().samples].slice(-8).reverse()
   const running = () => remote.state().sessions.filter((session) => session.running).length
+  const diagnostics = () => {
+    const state = remote.state()
+    return workloadRows({
+      reading: activity().data,
+      sessions: [...state.sessions, ...(state.carouselSessions ?? []), ...(state.selectedSessionInfo === undefined ? [] : [state.selectedSessionInfo])],
+      connected: reachable(),
+      now: nowMs(),
+    })
+  }
+  const monitoringReading = () => {
+    const observed = monitor().data?.live.observedAtMs
+    return observed === undefined ? "not reported" : readingTime(observed, nowMs(), reachable())
+  }
   const drop = () => remote.state().lastRelayDrop
+  const latestRequestMs = () => snapshot().samples.flatMap((sample) => sample.kind === "request" && nowMs() - Date.parse(sample.at) <= 60_000 ? [sample.totalMs] : []).at(-1)
   return (
     <div class="mg-stack" data-management-page="110">
+      <section class="mg-detail" aria-label="Round trip">
+        <h2 class="mg-band__title">{latestRequestMs() === undefined ? "Round trip not reported" : `${latestRequestMs()} ms`}</h2>
+        <p class="mg-note">Round trip · last 60 seconds</p>
+        <Show when={chart().points.length > 0}>
+          <svg class="mg-chart" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="Round-trip samples in the last 60 seconds">
+            <polyline points={polylinePoints()} />
+          </svg>
+        </Show>
+      </section>
+      <div class="mg-list mg-list--roomy">
+        <For each={[
+          { label: "Transport", value: remote.state().transport.kind === "open" ? "Open" : remote.state().transport.kind },
+          { label: "Projection delay", value: "Delay not reported" },
+          { label: "Active streams", value: "Stream count not reported" },
+          { label: "Last interruption", value: drop() ? "Relay connection dropped" : "No interruption reported" },
+        ]}>
+          {(row) => <div class="mg-row mg-row--roomy"><span class="mg-row__icon" aria-hidden="true"><Icon name="usage" size={16} /></span><span class="mg-row__copy"><strong>{row.label}</strong><small>{row.value}</small></span></div>}
+        </For>
+      </div>
+      <For each={[
+        { title: "Workload", rows: [{ label: "Monitoring reading", value: monitoringReading() }, ...diagnostics().workload] },
+        { title: "Routing", rows: diagnostics().routing },
+      ]}>
+        {(group) => (
+          <section class="mg-detail" aria-label={group.title}>
+            <h2>{group.title}</h2>
+            <dl>
+              <For each={group.rows}>
+                {(row: DiagnosticRow) => <><dt>{row.label}</dt><dd>{row.note === undefined ? row.value : `${row.value} · ${row.note}`}</dd></>}
+              </For>
+            </dl>
+          </section>
+        )}
+      </For>
+      <div class="mg-actions">
+        <button type="button" class="button button--secondary" onClick={() => void remote.store.load()}>Reconnect</button>
+        <button type="button" class="button button--secondary" onClick={() => navigateWorkspace(61)}>Diagnostic preferences</button>
+      </div>
+      <details class="mg-more"><summary>More</summary>
       <section class="mg-detail" aria-label="Round-trip latency">
         <div class="mg-toolbar">
           <h2>Round-trip latency</h2>
@@ -1014,6 +1339,7 @@ function RuntimeDiagnosticsPage(): JSX.Element {
         </div>
       </Show>
       <LatencySettings />
+      </details>
     </div>
   )
 }
@@ -1036,19 +1362,16 @@ function UpdatesPage(props: { readonly update?: ReturnType<typeof createAppUpdat
   }
   return (
     <div class="mg-stack" data-management-page="111">
-      <div class="mg-band">
+      <div class="mg-band focus-scenery">
+        <FocusScenery />
         <span class="mg-band__kicker">Web client</span>
         <h2 class="mg-band__title">{pwaInstall.isInstalled() ? "Installed app" : "Browser"}</h2>
         <span class="mg-band__meta">This browser's own build, and the update state of the connected machine.</span>
       </div>
       <section class="mg-detail" aria-label="Web client update status">
         <h2>Web client update</h2>
-        <dl>
-          <dt>Status</dt>
-          <dd role="status">{statusLabel()}</dd>
-          <dt>Details</dt>
-          <dd>{statusDetail()}</dd>
-        </dl>
+        <p class="mg-note" role="status">{statusLabel()}</p>
+        <p class="mg-note">{statusDetail()}</p>
         <Show when={currentUpdate().pending()}>
           <div class="mg-actions">
             <Show when={!currentUpdate().applying() && !currentUpdate().dismissed()}>

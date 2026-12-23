@@ -1,4 +1,5 @@
 import { isSessionID, noticeSequence } from "@ycoding-ai/remote"
+import { CueRecallPage, NewChatLocationPage, PendingMessagesPage, PromptMapPage, SideChatsPage } from "./session-tool-pages"
 import { VoiceAudioDialog } from "./voice-audio-settings"
 import { setVoiceConnection, setVoiceReadiness, setVoiceSettingsOpen, voiceAccount, composerVoiceBusy, setConversationBusy, voiceChatPlan, voiceConnection, voicePreferences, voiceReadiness, voiceRoute, voiceSelection, voiceUnreadable } from "../voice-preference"
 import { openVoiceAudio } from "../voice-audio"
@@ -93,6 +94,7 @@ import { ArtifactDock } from "./artifact-dock"
 import { SessionFilesPage } from "./session-files"
 import { QuickActivity, QuickDock, QuickSessions, QuickSettings, dockTitles, type DockScreen } from "./quick-dock"
 import { UsageDock } from "./usage-dock"
+import { readDockReturn } from "./usage-period"
 import { onScreenEvent } from "./intelligent/screen-events"
 import { isIntelligentNavScreen, routeIntelligentScreen, type JumpElement } from "./intelligent/screen-nav"
 import { AccountSettings, moveRadio, DeviceSettings } from "./settings"
@@ -101,6 +103,7 @@ import { RequestCard } from "./conversation"
 import { FocusChanges } from "./focus-changes"
 import { PendingDecisions } from "./pending-decisions"
 import { DecisionHistoryPage, ReviewBox, ReviewItemCard, TeamReviewPage } from "./review-box"
+import { RequestPage, type RequestPageScreen } from "./request-page"
 import { SkillConflictPage } from "./skill-conflict"
 import { PresenceList } from "./presence-list"
 import { TranscriptNavigation } from "./transcript-nav"
@@ -113,7 +116,7 @@ import { JumpControls, jumpBehavior } from "./transcript-rail"
 import { NotificationCenter, NotificationsInboxPage, ToastLayer } from "./notifications"
 import { TodoPanel } from "./todo-panel"
 import { SessionIdentity } from "./session-identity"
-import { SessionManageActions } from "./session-actions"
+import { ManageSessionScreen, SessionManageActions } from "./session-actions"
 import { LoadingPlaceholder } from "./loading"
 import { SubagentBar, TeamAnswerForm } from "./subagent-bar"
 import { createRowVirtualizer, sameKeys, scrollParent } from "./virtual-rows"
@@ -123,7 +126,7 @@ import { parseOpsScreenEvent, parseProjectScreenEvent, resolveOpsScreenSelection
 import { createSwarmExecution } from "./team-children"
 import { interactionControlVisible } from "../interaction-control"
 import { accessCapabilities, missingInteractionAccess } from "./access-capabilities"
-import { InteractionControl, InteractionPreview, isAllowedSettingsUrl } from "./interaction-control"
+import { IdleControlPill, InteractionControl, InteractionPreview, isAllowedSettingsUrl } from "./interaction-control"
 import { MacSetupPanel } from "./interaction-control-mac"
 import { settingsDestination } from "./settings-navigation"
 import { applyVoiceScreenEvent, VoiceAudioPage } from "./voice-audio-page"
@@ -175,6 +178,7 @@ import {
   resolveFocusAnchor,
   resolveSettingsCatalogTarget,
   screenRouteHash,
+  companionLayoutChange,
   shouldAutoOpenCompanion,
   shouldShowPresentationSwitch,
   remoteActivityDestinations,
@@ -191,7 +195,6 @@ import {
   sessionRowSignal,
   transcriptContextMessages,
   sessionCompanionSummary,
-  summarizeSession,
   routePanelExitMs,
   views,
   shouldClearOverlayOnDeviceChange,
@@ -203,14 +206,30 @@ import {
 } from "./shell-model"
 export { filterSessionLibraryRows, type SessionLibraryLifecycle } from "./shell-model"
 
-type SuiteOverlayScreen = 64 | 67 | 68 | 70 | 88 | 94 | 95 | 96 | 99
+type SuiteOverlayScreen = 64 | 67 | 68 | 69 | 70 | 72 | 73 | 74 | 75 | 78 | 80 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 95 | 96 | 99 | 112
+
+const requestPageScreen = (screen: number): RequestPageScreen | undefined =>
+  screen === 89 || screen === 90 || screen === 91 || screen === 92 || screen === 93 ? screen : undefined
 
 function suiteOverlaySpec(screen: number): { readonly screen: SuiteOverlayScreen; readonly group: string } | undefined {
   if (screen === 64) return { screen: 64, group: "Access & navigation" }
   if (screen === 67) return { screen: 67, group: "Access & navigation" }
   if (screen === 68) return { screen: 68, group: "Access & navigation" }
+  if (screen === 69) return { screen: 69, group: "Access & navigation" }
   if (screen === 70) return { screen: 70, group: "Access & navigation" }
+  if (screen === 72) return { screen: 72, group: "Session tools" }
+  if (screen === 73) return { screen: 73, group: "Session tools" }
+  if (screen === 74) return { screen: 74, group: "Session tools" }
+  if (screen === 112) return { screen: 112, group: "Audio & access" }
+  if (screen === 75) return { screen: 75, group: "Session tools" }
+  if (screen === 78) return { screen: 78, group: "Session tools" }
+  if (screen === 80) return { screen: 80, group: "Session tools" }
   if (screen === 88) return { screen: 88, group: "Decisions & recovery" }
+  if (screen === 89) return { screen: 89, group: "Decisions & recovery" }
+  if (screen === 90) return { screen: 90, group: "Decisions & recovery" }
+  if (screen === 91) return { screen: 91, group: "Decisions & recovery" }
+  if (screen === 92) return { screen: 92, group: "Decisions & recovery" }
+  if (screen === 93) return { screen: 93, group: "Decisions & recovery" }
   if (screen === 94) return { screen: 94, group: "Decisions & recovery" }
   if (screen === 95) return { screen: 95, group: "Decisions & recovery" }
   if (screen === 96) return { screen: 96, group: "Files & results" }
@@ -558,6 +577,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const audioActive = createMemo(() => audioScreen() !== undefined)
   const [suiteOverlay, setSuiteOverlay] = createSignal<SuiteOverlayScreen>()
   const suitePageActive = createMemo(() => suiteOverlay() !== undefined)
+  const [paletteHost, setPaletteHost] = createSignal<HTMLElement>()
   const suitePageSpec = () => {
     const screen = suiteOverlay()
     return screen === undefined ? undefined : suiteOverlaySpec(screen)
@@ -681,7 +701,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       return
     }
     const shortcut = atelierShortcut(event)
-    if (shortcut?.kind === "select" && shortcut.view === "focus" && workspaceDisplay().keys.focus !== "Alt+2") return
+    if (shortcut?.kind === "select" && shortcut.view === "focus" && !["Alt+2", "Mod+2"].includes(workspaceDisplay().keys.focus)) return
     if (runAtelierShortcut(event, atelier.view(), atelier.set, () => plainShortcutBlocked(event.target))) return
     runComposerShortcut(event, () => plainShortcutBlocked(event.target), () => {
       const field = document.querySelector<HTMLTextAreaElement>(".composer-resident:not([inert]) .composer__input")
@@ -751,7 +771,8 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const projects = createProjectsData(() => true, openSession)
   const [reviewAt, setReviewAt] = createSignal<number>()
   const [projectScreen, setProjectScreen] = createSignal<number>()
-  const activeProjectScreen = () => projectScreen() ?? (projects.creating() ? 82 : 83)
+  const projectsOverview = () => (projectScreen() ?? 7) === 7 && projectID() === undefined && !projects.creating()
+  const activeProjectScreen = () => projectsOverview() ? 7 : projectScreen() === 7 ? 83 : projectScreen() ?? (projects.creating() ? 82 : 83)
   const openProjectHome = (groupID: string | undefined, replace = false) => {
     const current = state().activeSessionID
     if (current !== undefined && !conversationHidden() && state().history !== undefined) rememberReader(current, atelier.view())
@@ -768,9 +789,10 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     return project === undefined ? undefined : { id: project.detail.id, role: project.role, name: project.detail.name }
   }
   const projectContext = () => view() === "/remote/session" ? projects.membership() : undefined
-  const visibleVoiceScope = () => {
+  const visibleVoiceScope = () => conversationHidden() || officeShown() || newSessionOpen() ? undefined : activeVoiceScope()
+  const activeVoiceScope = () => {
     const session = activeSession()
-    if (conversationHidden() || officeShown() || newSessionOpen() || !session || session.id !== state().activeSessionID ||
+    if (!session || session.id !== state().activeSessionID ||
       standalonePlacement(session.scope, state().view?.scope) || !projects.connected() || !projects.ready() || projects.query().isError) return undefined
     return voiceScope(session, projectContext())
   }
@@ -960,6 +982,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
         : undefined
   }
   const [dockScreen, setDockScreen] = createSignal<DockScreen>()
+  const [idlePill, setIdlePill] = createSignal(false)
   const [usageProject, setUsageProject] = createSignal<string>()
   const companionStorage = () => browserStorage("sessionStorage")
   const companionCloseScope = (): CompanionCloseScope => ({
@@ -969,7 +992,6 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   })
   const closeCompanion = (explicit: boolean) => {
     if (!teamOpen()) return
-    setReviewScreenJump(undefined)
     applyCompanionClose(companionStorage(), companionCloseScope(), {
       explicit,
       dockActive: dockScreen() !== undefined,
@@ -981,7 +1003,11 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   }
   const closeTeam = () => closeCompanion(false)
   const dismissCompanion = () => closeCompanion(true)
+  let companionAutoOpened = false
+  let companionHiddenForPhone = false
   const showTeam = (focusTab: boolean, dock?: DockScreen) => {
+    companionAutoOpened = false
+    companionHiddenForPhone = false
     if (dock === undefined) recordCompanionExplicitClose(companionStorage(), companionCloseScope(), false)
     setFloor(undefined)
     setDockScreen(dock)
@@ -997,12 +1023,9 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     teamFrame = requestAnimationFrame(() => setTeamEntering(false))
     if (focusTab) queueMicrotask(() => teamLayer?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true }))
   }
-  let reviewJumpSeq = 0
-  const [reviewScreenJump, setReviewScreenJump] = createSignal<{ readonly screen: number; readonly seq: number }>()
   const openTeam = () => { setSuiteOverlay(undefined); showTeam(true) }
   const openActivity = () => { setSuiteOverlay(undefined); setCompanionTab("activity"); openTeam() }
   const openReviewDock = () => { setSuiteOverlay(undefined); setCompanionTab("activity"); setReviewRequest((value) => value + 1); showTeam(false); queueMicrotask(() => teamLayer?.querySelector<HTMLElement>('[role="tab"][data-tab="review"]')?.focus()) }
-  const openReview = () => { setReviewScreenJump(undefined); openReviewDock() }
   const revealInteraction = (revealed: boolean) => {
     if (revealed && interactionDocked()) {
       setCompanionTab("activity")
@@ -1011,7 +1034,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     remote.store.revealInteraction(revealed)
   }
   const openCompanion = (event: Event) => {
-    if (event instanceof CustomEvent && event.detail === "review") return openReview()
+    if (event instanceof CustomEvent && event.detail === "review") return openReviewDock()
     if (!(event instanceof CustomEvent) || !["activity", "running", "changes", "context"].includes(event.detail)) return
     setCompanionTab(event.detail)
     openTeam()
@@ -1026,7 +1049,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   createEffect(on(appScope, (scope) => {
     if (mcpPicker() !== scope) setMcpPicker(undefined)
   }, { defer: true }))
-  createEffect(() => { void appScope(); setCompanionApp(undefined); setReviewScreenJump(undefined) })
+  createEffect(() => { void appScope(); setCompanionApp(undefined) })
   const openCompanionApp = (event: Event) => {
     if (!(event instanceof CustomEvent) || !appScope() || event.detail?.scope !== appScope()) return
     setCompanionApp(event.detail)
@@ -1249,7 +1272,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       onReadBranch={readAgentBranch}
     connected={state().transport.kind === "open"}
     connectionKey={`${state().activeDeviceID}:${state().generation}`}
-    reviewEnabled reviewRequest={reviewRequest()} reviewCount={() => reviewView()?.items.length ?? 0} reviewContent={<ReviewBox review={reviewView} onOpenSession={openFromTeam} screenJump={reviewScreenJump} />} reviewItems={reviewView()?.items} onDecideRecovery={(itemID, choice) => remote.store.decideReview(itemID, { kind: "recovery", choice })}
+    reviewEnabled reviewRequest={reviewRequest()} reviewCount={() => reviewView()?.items.length ?? 0} reviewContent={<ReviewBox review={reviewView} onOpenSession={openFromTeam} />} reviewItems={reviewView()?.items} onDecideRecovery={(itemID, choice) => remote.store.decideReview(itemID, { kind: "recovery", choice })}
     data={() => state().team!} currentSessionID={state().activeSessionID ?? ""} now={Date.now} sheet={true}
     answerBlocked={childQuestionBlocked(state().view, state().activeSessionID)} onClose={dismissCompanion} onOpen={openFromTeam} onCancel={remote.store.cancelSubagent} onAnswer={remote.store.answerSubagent} onPin={remote.store.pinSubagent} onContinueRecovery={remote.store.continueRecovery}
     onLoadOlder={remote.store.loadMoreTeam} onViewShell={remote.store.teamShellOutput} onKillShell={remote.store.killTeamShell}
@@ -1297,7 +1320,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       </Show>
       <Show when={screen() === 6}>
         <QuickSettings
-          scopeLabel={activeSession()?.title}
+          goalText={state().view?.autonomy?.goal?.status === "active" ? state().view?.autonomy?.goal?.text : undefined}
           goalLabel={goalLabel()}
           agentLabel={activeSession()?.agent ?? "Default agent"}
           reasoningLabel={activeSession()?.model?.variant ?? "Default"}
@@ -1313,13 +1336,13 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
         />
       </Show>
       <Show when={screen() === 16 || screen() === 17}>
-      <UsageDock initialRange={screen() === 17 ? "4w" : "7d"} initialMetric={screen() === 17 ? "cost" : "tokens"} initialOpenQuota={screen() === 17}
+      <UsageDock returnScreen={screen() === 17 ? 17 : 16} initialRange={screen() === 17 ? "4w" : "7d"} initialMetric={screen() === 17 ? "cost" : "tokens"} initialOpenQuota={screen() === 17}
         onRefreshQuotas={() => {
           const scope = remote.scope()
           if (scope) void remote.queries.refreshUsage(scope)
         }}
-        onOpenReports={() => handleScreenJump(117, reviewAt() !== undefined)}
-        onOpenProject={key => { handleScreenJump(123, reviewAt() !== undefined); setUsageProject(key) }}
+        onOpenReports={() => handleScreenJump(117, reviewAt() !== undefined, false)}
+        onOpenProject={key => { handleScreenJump(123, reviewAt() !== undefined, false); setUsageProject(key) }}
         onOpenContext={() => handleScreenJump(14, reviewAt() !== undefined)} />
       </Show>
     </QuickDock>
@@ -1402,6 +1425,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     peer?.focus({ preventScroll: true })
   })
   const sessionStatusShown = () => !suitePageActive() && view() === "/remote/session" && selected() && ownsSessionDevice()
+  const componentShown = () => componentState() !== undefined && (sessionStatusShown() || state().activeSessionID === undefined)
   const reader = createReadingRoom(atelier, () => sessionStatusShown() && !conversationHidden(), phoneLayout)
   let previousDisplaySide = untrack(() => workspaceDisplay().side)
   createEffect(() => {
@@ -1434,7 +1458,15 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     setCompanionTab("context")
     setTeamVisible(true)
     setTeamOpen(true)
+    companionAutoOpened = true
   })
+  createEffect(on(phoneLayout, (phone) => {
+    const change = companionLayoutChange({ phoneLayout: phone, open: teamOpen(), autoOpened: companionAutoOpened, hiddenForPhone: companionHiddenForPhone })
+    if (!change) return
+    companionHiddenForPhone = change === "hide"
+    setTeamVisible(change === "restore")
+    setTeamOpen(change === "restore")
+  }, { defer: true }))
   const review = createScreenReview(() => screenReviewKey(state().owner?.id, state().activeDeviceID))
   const [screenIndexOpen, setScreenIndexOpen] = createSignal(false)
   const [componentState, setComponentState] = createSignal<ComponentStateScreen>()
@@ -1517,14 +1549,14 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const requiresSessionForScreen = (screen: number): boolean => {
     if (screen === 5 || screen === 87 || screen === 116) return true
     if ((screen >= 8 && screen <= 15) || (screen >= 18 && screen <= 22) || (screen >= 31 && screen <= 41) || (screen >= 43 && screen <= 45)) return true
-    if (screen === 48 || (screen >= 74 && screen <= 80) || (screen >= 89 && screen <= 93) || (screen >= 96 && screen <= 98)) return true
-    return screen >= 130 && screen <= 135
+    if (screen === 48 || (screen >= 73 && screen <= 80) || (screen >= 89 && screen <= 93) || (screen >= 96 && screen <= 98)) return true
+    return false
   }
   const isAudioPage = (screen: number) => isMeetingJumpScreen(screen) || screen === 28 || screen === 115
   const expectedRouteForScreen = (screen: number, hasSession: boolean): RemoteView | undefined => {
     if (!hasSession && screen === 99) return "/remote/sessions"
     if (hasSession && (screen === 4 || screen === 6)) return "/remote/session"
-    if (screen === 4 || screen === 71 || screen === 73) return "/remote/sessions"
+    if (screen === 4 || screen === 71) return "/remote/sessions"
     if (isAudioPage(screen)) return undefined
     if (suiteOverlaySpec(screen) !== undefined) return undefined
     if (screen === 6 || settingsDestination(screen) !== undefined) return "/remote/settings"
@@ -1533,7 +1565,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     if (isUsageReportScreenNumber(screen)) return "/remote/usage"
     if (screen === 81) return "/remote/workspaces"
     if (screen === 72) return "/remote"
-    if (screen === 69 || screen === 70 || screen === 112) return undefined
+    if (screen === 69 || screen === 70) return undefined
     return hasSession ? "/remote/session" : undefined
   }
   const currentHeldComposerSend = (current: RemoteStoreState, id?: string): ComposerHeldMutation | undefined => {
@@ -1554,7 +1586,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   }
   const closeTransientScreenModals = (nextScreen: number) => {
     if (nextScreen !== 100) setMcpPicker(undefined)
-    if (nextScreen !== 112 && voicePanelOpen()) setVoicePanelOpen(false)
+    if (voicePanelOpen()) setVoicePanelOpen(false)
     if (macSetupOpen()) setMacSetupOpen(false)
     const trigger = document.querySelector<HTMLButtonElement>(".yc-notification-center__trigger")
     if (trigger && trigger.getAttribute("aria-expanded") === "true") trigger.click()
@@ -1569,7 +1601,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     setUsageProject(undefined)
     if (dockScreen() && screen !== 16 && screen !== 17 && !(dockScreen() === 20 && screen === 99)) closeTeam()
     setUsageScreen(screen === 16 || screen === 17 || isUsageReportScreenNumber(screen) ? screen : undefined)
-    setProjectScreen(screen >= 82 && screen <= 86 ? screen : screen === 7 ? 83 : undefined)
+    setProjectScreen(screen >= 82 && screen <= 86 ? screen : screen === 7 ? 7 : undefined)
     closeTransientScreenModals(screen)
     if (screen === 28 && !voicePage()) voiceOrigin = meetingScreen() ? audioScreen() : undefined
     if (!isAudioPage(screen)) setAudioScreen(undefined)
@@ -1585,7 +1617,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     }
     setSuiteOverlay(undefined)
     if (transition.active !== undefined) {
-      if (!ensureActiveSessionRoute(hash)) return
+      ensureActiveSessionRoute(hash)
       captureVisibleConversation()
       atelier.set("focus", true)
       closeTeam()
@@ -1619,15 +1651,12 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       if (view() !== "/remote/settings") void navigate({ to: "/remote/settings", ...hashOption })
       return
     }
-    if (screen === 72) { setOpsView(undefined); void navigate({ to: "/remote", ...hashOption }); return }
-    if (screen === 69) { openCommandPalette(screensButton ?? document.body, { catalog: true }); return }
     if (screen === 81) { setOpsView(undefined); void navigate({ to: "/remote/workspaces", ...hashOption }); return }
     if (screen === 7 || (screen >= 82 && screen <= 86)) { setOpsView(undefined); void navigate(projectScreenRouteOptions(view(), search(), hash)); return }
     if (screen === 87) {
       openFloor()
       return
     }
-    if (screen === 112) { openVoiceConversation(); return }
     if (screen === 116) { ensureActiveSessionRoute(hash); revealInteraction(true); return }
     if (screen === 16 || screen === 17 || isUsageReportScreenNumber(screen)) {
       setOpsView(undefined)
@@ -1707,14 +1736,8 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       setMcpPicker(appScope() ?? "no-session")
       return
     }
-    if (screen >= 89 && screen <= 93) {
-      if (!ensureActiveSessionRoute(hash)) return
-      setOpsView(undefined)
-      setReviewScreenJump({ screen, seq: ++reviewJumpSeq })
-      openReviewDock()
-      return
-    }
     if ((screen >= 31 && screen <= 33) || screen === 43 || screen === 48) {
+      setIdlePill(true)
       ensureActiveSessionRoute(hash)
       return
     }
@@ -1724,13 +1747,6 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       closeTeam()
       setOpsView(undefined)
       window.dispatchEvent(new Event("ycoding:composer-expand"))
-      return
-    }
-    if (screen === 74) {
-      if (!ensureActiveSessionRoute(hash)) return
-      setOpsView(undefined)
-      setCompanionTab("activity")
-      showTeam(false)
       return
     }
     if (isFilesScreenNumber(screen) || (screen >= 75 && screen <= 80)) {
@@ -1788,7 +1804,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       if (reviewAt() !== undefined) clearScreenReview()
       return
     }
-    const sessionDock = screen === 4 || screen === 6 || screen === 16 || screen === 17 || screen === 88 || screen === 94 || screen === 95 || screen === 99 || screen === 100
+    const sessionDock = screen === 4 || screen === 6 || screen === 16 || screen === 17 || (screen >= 88 && screen <= 95) || screen === 99 || screen === 100
     const awaitingTarget = requested() !== undefined && !ownsSessionRoute()
     const sessionRequired = requiresSessionForScreen(screen)
     if ((sessionRequired && state().activeSessionID === undefined) || (awaitingTarget && (sessionDock || sessionRequired))) {
@@ -1807,6 +1823,29 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   })
   window.addEventListener("hashchange", applyScreenHash)
   onCleanup(() => window.removeEventListener("hashchange", applyScreenHash))
+  let dockReturnFrame: number | undefined
+  const reopenUsageDock = () => {
+    if (dockReturnFrame !== undefined) cancelAnimationFrame(dockReturnFrame)
+    dockReturnFrame = undefined
+    const back = readDockReturn(history.state)
+    if (!back) return
+    let remaining = 30
+    const reopen = () => {
+      if (view() !== back.path && remaining > 0) {
+        remaining -= 1
+        dockReturnFrame = requestAnimationFrame(reopen)
+        return
+      }
+      dockReturnFrame = undefined
+      if (view() === back.path) handleScreenJump(back.screen, reviewAt() !== undefined, false)
+    }
+    dockReturnFrame = requestAnimationFrame(reopen)
+  }
+  window.addEventListener("popstate", reopenUsageDock)
+  onCleanup(() => {
+    window.removeEventListener("popstate", reopenUsageDock)
+    if (dockReturnFrame !== undefined) cancelAnimationFrame(dockReturnFrame)
+  })
   onMount(() => {
     applyScreenHash()
   })
@@ -1816,6 +1855,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   window.addEventListener("ycoding-navigate", onWorkspaceNavigate)
   onCleanup(() => window.removeEventListener("ycoding-navigate", onWorkspaceNavigate))
   const onShellScreen = (event: Event) => {
+    if (event instanceof CustomEvent && typeof event.detail === "number") setIdlePill((event.detail >= 31 && event.detail <= 33) || event.detail === 43 || event.detail === 48)
     if (!(event instanceof CustomEvent)) return
     if (isValidScreenNumber(event.detail)) {
       if (isAudioPage(event.detail)) {
@@ -1829,14 +1869,6 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       }
       setAudioScreen(undefined)
       setSuiteOverlay(undefined)
-      if (event.detail >= 89 && event.detail <= 93) {
-        if (ensureActiveSessionRoute()) {
-          setOpsView(undefined)
-          setReviewScreenJump({ screen: event.detail, seq: ++reviewJumpSeq })
-          openReviewDock()
-        }
-        return
-      }
     }
     const opsTarget = parseOpsScreenEvent(event.detail)
     const eventHash = typeof event.detail === "number" ? screenRouteHash(event.detail, reviewAt() === event.detail) : undefined
@@ -1880,20 +1912,9 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
         return
       }
       setOpsView(undefined)
-      setProjectScreen(event.detail === 7 ? 83 : typeof event.detail === "number" && event.detail >= 82 && event.detail <= 86 ? event.detail : undefined)
+      setProjectScreen(typeof event.detail === "number" && (event.detail === 7 || event.detail >= 82 && event.detail <= 86) ? event.detail : undefined)
       if (view() !== "/remote/projects") void navigate(projectScreenRouteOptions(view(), search(), eventHash))
       return
-    }
-    if (event.detail === 112) openVoiceConversation()
-    if (event.detail === 69) openCommandPalette(screensButton ?? document.body, { catalog: true })
-    if (event.detail === 73) {
-      queueMicrotask(() => {
-        const activeID = state().activeSessionID
-        const row = activeID
-          ? document.querySelector<HTMLElement>(`.sessions-table__row[data-session-id="${CSS.escape(activeID)}"]`)
-          : document.querySelector<HTMLElement>(".sessions-table__row")
-        row?.querySelector<HTMLButtonElement>(".session-pin__button")?.focus({ preventScroll: true })
-      })
     }
   }
   window.addEventListener("ycoding-screen", onShellScreen)
@@ -2011,7 +2032,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       <Show when={accessPage()} fallback={
         <Show when={voicePage()} fallback={<>
           <button type="button" aria-label="Open workspace" onClick={exitScreenReview}><Icon name="panel-left" size={18} /><span>Workspace</span></button>
-          <button type="button" aria-label="Live Control" onClick={() => navigateAudio(115)}><Icon name="crosshair" size={18} /><span>Live Control</span></button>
+          <button type="button" aria-label="Live Control" onClick={() => navigateAudio(115)}><Icon name="pointer" size={18} /><span>Live Control</span></button>
           <button type="button" aria-label="Voice & audio" onClick={() => navigateAudio(28)}><Icon name="audio-lines" size={18} /><span>Voice &amp; audio</span></button>
         </>}>
           <button type="button" aria-label="Back" onClick={backAudio}><Icon name="arrow-left" size={18} /><span>{voiceOrigin === 27 ? "Recap" : voiceOrigin !== undefined ? "Meetings" : "Back"}</span></button>
@@ -2055,14 +2076,14 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
         <a class="skip-link" href="#remote-main">Skip to content</a>
         <EvidenceContext.Provider value={reader.evidence}>
           <VoiceAudioDialog />
-          <CommandPalette view={view()} canCreateSession={canCreateSession()} sessionSelected={paletteSessionSelected()} managedChild={managedChild()} workspaceID={newSessionWorkspaceID()} modelBinding={paletteModel()} hasTeam={sessionStatusShown()} atelierView={sessionStatusShown() && !officeShown() ? atelier.view() : undefined} handlers={{ ...paletteHandlers, openTeam, onReturnToIndex: openScreenIndex }} />
+          <CommandPalette pageHost={suiteOverlay() === 69 ? paletteHost() : undefined} view={view()} canCreateSession={canCreateSession()} sessionSelected={paletteSessionSelected()} managedChild={managedChild()} workspaceID={newSessionWorkspaceID()} modelBinding={paletteModel()} hasTeam={sessionStatusShown()} atelierView={sessionStatusShown() && !officeShown() ? atelier.view() : undefined} handlers={{ ...paletteHandlers, openTeam, onReturnToIndex: openScreenIndex }} />
         <SharedWorkspaceFrame topBar={<>
           <Show when={componentState() === undefined} fallback={componentStateBar()}>
           <Show when={!audioScreen()} fallback={audioBar()}>
           <Show when={!floorDesks()} fallback={<OfficeBar onIndex={openScreenIndex} onSettings={() => navigateFromOffice(49)} onMenu={openSessionsNavigation} onClose={closeFloor} />}>
           <AtelierTopBar
             switcher={{ expanded: navOpen() && !navClosing(), attention: navigationAttention().sessions, repository: switcherRepository(), title: switcherTitle(), ref: (element) => { workspaceNavTrigger = element }, onOpen: openSessionsNavigation }}
-            middle={<><Show when={projectsActive() && audioScreen() === undefined && !suitePageActive()}><nav class="atelier-tabs project-views" aria-label="Session views"><For each={ATELIER_VIEWS}>{option => <button type="button" class="atelier-tabs__tab" onClick={() => handleScreenJump(option.id === "focus" ? 1 : option.id === "board" ? 2 : 3, reviewAt() !== undefined)}>{option.label}</button>}</For></nav></Show><Show when={workspaceTabsShown() && !officeShown() && !suitePageActive()}><AtelierViewTabs value={atelier.view()} onChange={atelier.set} /></Show><Show when={sessionStatusShown()}><Show when={shouldShowPresentationSwitch({ sessionStatusShown: sessionStatusShown(), phoneLayout: phoneLayout(), presentation: office.presentation(), suitePageActive: suitePageActive() })}><PresentationSwitch value={office.presentation()} attention={(state().view?.requests.length ?? 0) > 0} onChange={next => { if (next === "conversation") showConversation() }} /></Show><Show when={reviewView()?.items.length}>{(count) => <button type="button" class="top-bar__review" aria-label="Open Review" onClick={openReview}>review {count()}</button>}</Show></Show></>}
+            middle={<><Show when={projectsActive() && audioScreen() === undefined && !suitePageActive()}><nav class="atelier-tabs project-views" aria-label="Session views"><For each={ATELIER_VIEWS}>{option => <button type="button" class="atelier-tabs__tab" onClick={() => handleScreenJump(option.id === "focus" ? 1 : option.id === "board" ? 2 : 3, reviewAt() !== undefined)}>{option.label}</button>}</For></nav></Show><Show when={workspaceTabsShown() && !officeShown() && !suitePageActive()}><AtelierViewTabs value={atelier.view()} onChange={atelier.set} /></Show><Show when={sessionStatusShown()}><Show when={shouldShowPresentationSwitch({ sessionStatusShown: sessionStatusShown(), phoneLayout: phoneLayout(), presentation: office.presentation(), suitePageActive: suitePageActive() })}><PresentationSwitch value={office.presentation()} attention={(state().view?.requests.length ?? 0) > 0} onChange={next => { if (next === "conversation") showConversation() }} /></Show><Show when={reviewView()?.items.length}>{(count) => <button type="button" class="top-bar__review" aria-label="Open Review" onClick={openReviewDock}>review {count()}</button>}</Show></Show></>}
             actions={<Show when={settingsVisible() || suitePageActive()} fallback={<>
               <Show when={activity()}>{(current) => <span class="top-bar__activity" data-tone={current().tone} role="status"><span class="top-bar__activity-dot" aria-hidden="true" />{current().word}</span>}</Show>
               <Show when={sessionCost()}>{(cost) => <span class="top-bar__cost" aria-label={`Session cost ${cost()}`}>{cost()}</span>}</Show>
@@ -2070,7 +2091,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
               <Show when={projectContext()}>{(context) => <button ref={projectContextTrigger} type="button" class="button button--ghost button--icon project-context-toggle" aria-label="Project" data-tooltip="Project" aria-expanded={projectOpen()} aria-controls={projectDocked() && projectSheet() === undefined ? "project-context-panel" : undefined} aria-haspopup={projectDocked() && projectSheet() === undefined ? undefined : "dialog"} data-stale={projects.freshness().stale} aria-description={`${liveCounts(context().detail).waiting} waiting${projects.freshness().stale ? ` · ${projects.freshness().text}` : ""}`} onClick={openProjectContext} onKeyDown={dismissProjectContext}><Icon name="team" size={18} /></button>}</Show>
               <RemoteConnection />
               <button type="button" class="button button--ghost button--icon top-bar__utility" aria-label="Meetings" data-tooltip="Meetings" onClick={() => handleScreenJump(23, false)}><Icon name="audio-lines" size={18} /></button>
-              <button type="button" class="button button--ghost button--icon top-bar__utility" aria-label="Live Control" data-tooltip="Live Control" onClick={openMacSetup}><Icon name="crosshair" size={18} /></button>
+              <button type="button" class="button button--ghost button--icon top-bar__utility" aria-label="Live Control" data-tooltip="Live Control" onClick={openMacSetup}><Icon name="pointer" size={18} /></button>
               <button type="button" class="button button--ghost button--icon top-bar__utility" aria-label="Voice & audio" data-tooltip="Voice & audio" onClick={() => handleScreenJump(56, false)}><Icon name="settings" size={18} /></button>
               <button type="button" class="button button--ghost button--icon top-bar__utility" aria-label="Quick settings" data-tooltip="Quick settings" onClick={() => handleScreenJump(6, false)}><Icon name="settings" size={18} /></button>
               <NotificationCenter onOpenSession={openSession} onOpenTurn={openTurn} onOpenUsage={openUsage} />
@@ -2087,7 +2108,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
           <Show when={sessionStatusShown() && meeting.room()?.sessionID === state().activeSessionID && meeting.room()?.scope.deviceID === state().activeDeviceID}>
             <MeetingBar managedByHost meeting={meeting} activity={state().view?.id === meeting.room()?.sessionID ? activity()?.word : undefined} connected={canCreateSession()} generation={state().generation} />
           </Show>
-        </>} opsNav={<Show when={componentState() === undefined && !suitePageActive() && shouldShowOpsNav({ audioActive: audioActive(), settingsVisible: settingsVisible(), floorDesks: floorDesks(), usageActive: usageActive(), sessionsActive: sessionsActive(), workspacesActive: view() === "/remote/workspaces", projectsActive: view() === "/remote/projects", reviewAt: reviewAt() })}>
+        </>} opsNav={<Show when={componentState() === undefined && !suitePageActive() && shouldShowOpsNav({ audioActive: audioActive(), settingsVisible: settingsVisible(), floorDesks: floorDesks(), usageActive: usageActive(), sessionsActive: sessionsActive(), workspacesActive: view() === "/remote/workspaces", projectsActive: view() === "/remote/projects" && !projectsOverview(), reviewAt: reviewAt() })}>
           <WorkspaceOpsNav
             active={activeOpsNav()}
             subagents={opsCounts()?.subagents === undefined ? undefined : { count: opsCounts()!.subagents!, partial: opsCounts()!.partialTasks }}
@@ -2152,7 +2173,10 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             <Show when={!conversationHidden() && interactionControlVisible(state().interaction) ? state().interaction : undefined}>{(interaction) =>
               <InteractionControl view={interaction()} inlinePreview={!interactionDocked()} machine={macMachine() ?? activeDeviceName()} missingCapabilities={missingInteractionAccess(missingMacCapabilities(), interactionPlatform())} onRefreshAccess={refreshMacCapabilities} onOpenSettings={openSettingsUrl} onReveal={revealInteraction} onStop={remote.store.stopInteraction} onResume={remote.store.resumeInteraction} onRefresh={remote.store.refreshInteraction} onSteer={remote.store.steerInteraction} onPause={remote.store.pauseInteraction} onStopAction={remote.store.stopInteractionAction} />
             }</Show>
-            <Show when={sessionStatusShown() && componentState() ? componentState() : undefined}>{(active) =>
+            <Show when={idlePill() && !conversationHidden() && state().activeSessionID !== undefined && !interactionControlVisible(state().interaction)}>
+              <IdleControlPill onSend={(text) => remote.store.sendPrompt({ text, delivery: "steer" })} onClose={() => setIdlePill(false)} missingCapabilities={missingMacCapabilities()} onOpenSettings={openSettingsUrl} />
+            </Show>
+            <Show when={componentShown() ? componentState() : undefined}>{(active) =>
               <ComponentStatePanel
                 screen={active()}
                 atelierView={atelier.view()}
@@ -2190,7 +2214,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                 closeOverlayToken={componentOverlayClose()}
                 onSelectScreen={(screen) => handleScreenJump(screen, reviewAt() !== undefined)}
                 onSetAtelierView={(next) => atelier.set(next, true)}
-                onOpenReview={openReview}
+                onOpenReview={openReviewDock}
                 onOpenScreenIndex={openScreenIndex}
                 onOpenSessionsSheet={(opener) => openSessionsNavigation(opener)}
                 onOpenCommandPalette={(opener) => openCommandPalette(opener)}
@@ -2210,7 +2234,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                 }}
               />
             }</Show>
-            <div class="workspace__scroll" hidden={sessionStatusShown() && componentState() !== undefined} ref={scrollHost} onScroll={() => {
+            <div class="workspace__scroll" hidden={componentShown()} ref={scrollHost} onScroll={() => {
               if (!scrollHost || conversationHidden() || atelier.view() !== "focus") return
               const sessionID = state().activeSessionID
               if (sessionID === undefined || state().history === undefined) return
@@ -2254,7 +2278,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                   </RoutePanel>
                   <RoutePanel active={audioScreen() === undefined && !suitePageActive() && view() === "/remote/projects" && !projectsActive()}><Show when={routeError()} fallback={<LoadingPlaceholder kind="screen" label="Finding the Project’s machine…" />}><p class="notice-strip" role="alert">{routeError()} <Link to="/remote/projects">Back to Projects</Link></p></Show></RoutePanel>
                   <RoutePanel active={audioScreen() === undefined && !suitePageActive() && projectsActive()}>
-                    <SuitePages screen={activeProjectScreen()} group="Project coordination" wide hideHeading centered active={audioScreen() === undefined && !suitePageActive() && projectsActive()} onNavigate={screen => handleScreenJump(screen, reviewAt() !== undefined)} onIndex={openScreenIndex} onCommands={openCommandPalette}>
+                    <SuitePages screen={activeProjectScreen()} group="Project coordination" wide hideHeading centered bare={projectsOverview()} active={audioScreen() === undefined && !suitePageActive() && projectsActive() && !projectsOverview()} onNavigate={screen => handleScreenJump(screen, reviewAt() !== undefined)} onIndex={openScreenIndex} onCommands={openCommandPalette}>
                       <ProjectsPage data={projects} onFocus={() => handleScreenJump(1, reviewAt() !== undefined)} phoneLayout={phoneLayout()} active={projectsActive()} projectID={projectID()} onSelectProject={openProjectHome} work={projectWork} onOpenTeam={openProjectTeam} onRemoveProject={id => controlProject(id, "remove")} onStopProjectTasks={id => controlProject(id, "stop")} onRestartProjectTasks={id => controlProject(id, "restart")} />
                     </SuitePages>
                   </RoutePanel>
@@ -2296,6 +2320,9 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                         <Show when={spec().screen === 68}>
                           <RecoveryPage onClose={() => handleScreenJump(1, reviewAt() !== undefined)} />
                         </Show>
+                        <Show when={spec().screen === 69}>
+                          <div ref={setPaletteHost} class="session-tool-page command-palette-page" />
+                        </Show>
                         <Show when={spec().screen === 70}>
                           <NotificationsInboxPage
                             onOpenSession={openSession}
@@ -2303,6 +2330,44 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                             onOpenUsage={openUsage}
                             onOpenSettings={() => handleScreenJump(51, reviewAt() !== undefined)}
                           />
+                        </Show>
+                        <Show when={spec().screen === 72}>
+                          <NewChatLocationPage
+                            selectedID={newSessionWorkspaceID() ?? meetingWorkspaceID()}
+                            machineName={opsMachines().find((machine) => machine.id === state().activeDeviceID)?.name}
+                            canCreate={canCreateSession()}
+                            onSelect={setNewSessionWorkspaceID}
+                            onAddFolder={() => { setSuiteOverlay(undefined); openNewSession() }}
+                            onNewChat={() => { setSuiteOverlay(undefined); openNewSession() }}
+                            onNewProject={() => handleScreenJump(82, reviewAt() !== undefined)}
+                          />
+                        </Show>
+                        <Show when={spec().screen === 73}>
+                          <ManageSessionScreen
+                            onLibrary={() => handleScreenJump(71, reviewAt() !== undefined)}
+                            onRestoreChanges={() => handleScreenJump(98, reviewAt() !== undefined)}
+                            onConversation={() => handleScreenJump(1, reviewAt() !== undefined)}
+                          />
+                        </Show>
+                        <Show when={spec().screen === 112}>
+                          <VoiceConversationHost
+                            sessionID={activeVoiceScope() && ownsSessionDevice() ? state().activeSessionID : undefined}
+                            start={remote.store.startVoice}
+                            onChooseVoice={() => handleScreenJump(56, reviewAt() !== undefined)}
+                            onUseText={() => { handleScreenJump(1, reviewAt() !== undefined); queueMicrotask(focusComposerField) }}
+                          />
+                        </Show>
+                        <Show when={spec().screen === 74}>
+                          <SideChatsPage onOpenSession={openSession} />
+                        </Show>
+                        <Show when={spec().screen === 75}>
+                          <PendingMessagesPage onComposer={() => handleScreenJump(1, reviewAt() !== undefined)} />
+                        </Show>
+                        <Show when={spec().screen === 78}>
+                          <PromptMapPage onOpenTurn={openTurn} onTimeline={() => handleScreenJump(3, reviewAt() !== undefined)} />
+                        </Show>
+                        <Show when={spec().screen === 80}>
+                          <CueRecallPage onMemorySettings={() => handleScreenJump(49, reviewAt() !== undefined)} onViewContext={() => handleScreenJump(14, reviewAt() !== undefined)} />
                         </Show>
                         <Show when={spec().screen === 88}>
                           <TeamReviewPage
@@ -2317,6 +2382,15 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                             } : undefined}
                           />
                         </Show>
+                        <Show when={requestPageScreen(spec().screen)}>{(screen) => (
+                          <RequestPage
+                            screen={screen()}
+                            view={() => suiteSessionScoped() ? state().view : undefined}
+                            onOpenSession={openFromTeam}
+                            onOpenReview={() => handleScreenJump(88, reviewAt() !== undefined)}
+                            onOpenHistory={() => handleScreenJump(94, reviewAt() !== undefined)}
+                          />
+                        )}</Show>
                         <Show when={spec().screen === 94}>
                           <DecisionHistoryPage
                             decisions={suiteDecisionHistory}
@@ -3060,85 +3134,19 @@ function SessionTableRows(props: {
     layout: () => keys().length > 0,
   })
   onMount(() => props.onVirtualizer(rows))
+  let listed = new Set<string>()
+  createEffect(on(keys, (next) => requestAnimationFrame(() => requestAnimationFrame(() => { listed = new Set(next) }))))
   return (
     <div ref={body} class="sessions-table__body" data-stagger role="rowgroup" style={{ "block-size": `${rows.virtualizer.getTotalSize()}px` }}>
       <For each={rows.rendered()}>
         {(id) => {
           const row = rows.row(id)
-          return <SessionSummaryRow project={props.project} session={byID().get(id)!} readOnly={props.readOnly} onSelectSession={props.onSelectSession} onArchived={props.onArchived} onRemoved={props.onRemoved} rowIndex={row.index() + 2} top={row.top()} measure={row.measure} />
+          const enter = !listed.has(id)
+          return <SessionSummaryRow enter={enter} project={props.project} session={byID().get(id)!} readOnly={props.readOnly} onSelectSession={props.onSelectSession} onArchived={props.onArchived} onRemoved={props.onRemoved} rowIndex={row.index() + 2} top={row.top()} measure={row.measure} />
         }}
       </For>
     </div>
   )
-}
-
-function SessionPin(props: { readonly session: SessionInfoView; readonly disabled?: boolean }): JSX.Element {
-  const remote = useRemote()
-  const [pending, setPending] = createSignal(false)
-  const [error, setError] = createSignal("")
-  const pinned = () => props.session.pinnedAt !== undefined
-  const label = () => `${pinned() ? "Unpin" : "Pin"} ${props.session.title}`
-  return <span class="session-pin">
-    <button type="button" class="session-pin__button" aria-label={label()} data-tooltip={label()} aria-pressed={pinned()} disabled={props.disabled || pending()} onClick={async () => {
-      setPending(true)
-      setError("")
-      const result = await remote.store.pinSession(props.session.id, !pinned())
-      if (result.status !== "ok") setError(result.message)
-      setPending(false)
-    }}><Icon name="pin" size={16} /></button>
-    <Show when={error()}>{(message) => <span role="alert" class="session-pin__error">{message()}</span>}</Show>
-  </span>
-}
-
-function SessionDelete(props: { readonly session: SessionInfoView }): JSX.Element {
-  const remote = useRemote()
-  const [confirmOpen, setConfirmOpen] = createSignal(false)
-  const [error, setError] = createSignal("")
-  let trigger: HTMLButtonElement | undefined
-  let closeDialog: (() => void) | undefined
-  const offline = () => remote.state().transport.kind !== "open" || remote.state().connection.kind === "offline"
-  const pending = () => remote.state().mutations.some((entry) => entry.kind === "remove" && entry.sessionID === props.session.id && entry.state === "sending")
-  const label = () => pending() ? `Deleting ${props.session.title}…` : `Delete ${props.session.title}`
-  const confirmDelete = async () => {
-    if (pending() || offline()) return
-    setError("")
-    const result = await remote.store.deleteSession(props.session.id)
-    if (result.status === "ok") {
-      closeDialog?.()
-      return
-    }
-    setError(result.message)
-  }
-  return <span class="session-delete">
-    <button
-      ref={trigger}
-      type="button"
-      class="session-pin__button"
-      aria-label={label()}
-      aria-busy={pending() || undefined}
-      data-tooltip={pending() ? "Deleting…" : "Delete session"}
-      disabled={offline() || pending()}
-      onClick={() => { setError(""); setConfirmOpen(true) }}
-    >
-      <Icon name="trash" size={16} />
-    </button>
-    <Show when={confirmOpen()}>
-      <Modal
-        class="overlay--confirm"
-        label="Delete Session"
-        returnFocus={trigger!}
-        onClose={() => setConfirmOpen(false)}
-        requestClose={(close) => { closeDialog = close }}
-      >
-        <p>Delete <strong>{props.session.title}</strong> permanently? This stops any running turn and deletes the Session and its history. It cannot be undone.</p>
-        <Show when={error()}>{(message) => <p role="alert" class="session-pin__error">{message()}</p>}</Show>
-        <div class="device-cleanup-actions">
-          <button type="button" class="button button--secondary" onClick={() => closeDialog?.()}>Cancel</button>
-          <button type="button" class="button button--danger" aria-busy={pending() || undefined} disabled={offline() || pending()} onClick={() => void confirmDelete()}>{pending() ? "Deleting…" : "Delete Session"}</button>
-        </div>
-      </Modal>
-    </Show>
-  </span>
 }
 
 function SessionRow(props: {
@@ -3184,46 +3192,40 @@ function SessionSummaryRow(props: {
   readonly onSelectSession: (sessionID: string) => void
   readonly onArchived?: (session: SessionInfoView) => void
   readonly onRemoved?: (session: SessionInfoView) => void
+  readonly enter: boolean
   readonly rowIndex: number
   readonly top: number
   readonly measure: (element: HTMLElement) => void
 }): JSX.Element {
   const remote = useRemote()
-  const summary = () => summarizeSession(props.session, remote.state().view, props.project(props.session.id))
   const chips = () => sessionChips(props.session, remote.state().view, props.project(props.session.id))
   const statusChips = () => chips().filter((chip) => chip.origin === undefined)
   const originChips = () => chips().filter((chip) => chip.origin !== undefined)
   return (
-    <div class="sessions-table__row" role="row" aria-rowindex={props.rowIndex} data-session-id={props.session.id} data-device-id={remote.state().activeDeviceID} data-workspace-id={props.session.workspaceID} data-project-id={props.session.projectID} data-index={props.rowIndex - 2} style={{ "inset-block-start": `${props.top}px` }} ref={props.measure}>
+    <div class="sessions-table__row" role="row" data-enter={props.enter ? "" : undefined} aria-rowindex={props.rowIndex} data-session-id={props.session.id} data-device-id={remote.state().activeDeviceID} data-workspace-id={props.session.workspaceID} data-project-id={props.session.projectID} data-index={props.rowIndex - 2} style={{ "inset-block-start": `${props.top}px` }} ref={props.measure}>
       <span class="sessions-table__title" role="cell">
-        <button
-          type="button"
-          class="sessions-table__select"
-          aria-label={`Open ${props.session.title}`}
-          disabled={props.readOnly}
-          onClick={() => props.onSelectSession(props.session.id)}
-        >
+        <span class="sessions-table__heading">
           <Show when={props.session.running === true}>
             <span class="live-dot" aria-hidden="true" />
           </Show>
+          <Icon name="message-square" size={16} />
           <span class="sessions-table__name">{props.session.title}</span>
           <AttentionMark show={sessionNeedsAttention(props.session, remote.state().view)} />
-          <span class="sessions-table__open-cue" aria-hidden="true">Open</span>
-        </button>
+          <Show when={props.session.pinnedAt !== undefined}><Icon name="pin" size={16} /><span class="visually-hidden">Pinned</span></Show>
+          <span class="sessions-table__status"><For each={statusChips().filter((chip, index) => chip.label !== "Idle" && (index === 0 || chip.label.startsWith("review ") || chip.label.startsWith("Master · ") || chip.label.startsWith("Member · ")))}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For></span>
+          <For each={originChips()}>{(chip) => <span class="chip" data-origin={chip.origin}>{chip.label}</span>}</For>
+        </span>
         <SessionIdentity session={props.session} />
       </span>
-      <span class="sessions-table__status" role="cell">
-        <For each={statusChips().filter((chip, index) => index === 0 || chip.label.startsWith("review ") || chip.label.startsWith("Master · ") || chip.label.startsWith("Member · "))}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
-        <Show when={statusChips().length === 0}><Chip label="Idle" tone="neutral" /></Show>
-        <For each={originChips()}>{(chip) => <span class="chip" data-origin={chip.origin}>{chip.label}</span>}</For>
-      </span>
-      <span class="sessions-table__updated" role="cell">
-        {summary().updatedAt === undefined ? "No update time" : new Date(props.session.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}
-      </span>
-      <span class="sessions-table__pin" role="cell">
-        <SessionPin session={props.session} disabled={props.readOnly} />
-        <SessionDelete session={props.session} />
+      <span class="sessions-table__actions" role="cell">
         <SessionManageActions session={props.session} disabled={props.readOnly} manageOnly onArchived={props.onArchived} onRemoved={props.onRemoved} />
+        <button
+          type="button"
+          class="button button--secondary button--small sessions-table__select"
+          aria-label={`Open ${props.session.title}`}
+          disabled={props.readOnly}
+          onClick={() => props.onSelectSession(props.session.id)}
+        >Open</button>
       </span>
     </div>
   )
@@ -3817,7 +3819,7 @@ function SessionsPage(props: {
               <NewSessionButton secondary workspace={remote.state().selectedWorkspaceID === undefined ? undefined : workspaceTitle()} disabled={!props.canCreateSession} onClick={props.onNewWorkspaceSession} />
             </div>
             <div class="sessions-page__find">
-              <div class="sessions-page__workspace-select"><WorkspaceSelector /></div>
+              <details class="sessions-page__more"><summary>More</summary><div class="sessions-page__workspace-select"><WorkspaceSelector /></div></details>
               <div class="filter-bar">
                 <label class="field" style={{ flex: "1" }}>
                   <span class="visually-hidden">Filter sessions</span>
@@ -3834,6 +3836,7 @@ function SessionsPage(props: {
             </div>
             <Show when={cached()}>{(view) => <p class="panel__note">{view().note}</p>}</Show>
             <div class="session-filters" role="group" aria-label="Session status">
+              <details class="sessions-page__more"><summary>Status</summary>
               <For each={["all", "waiting", "running", "idle"] as const}>
                 {(value) => (
                   <button
@@ -3850,6 +3853,7 @@ function SessionsPage(props: {
                   </button>
                 )}
               </For>
+              </details>
               <div class="session-filters__lifecycle" role="group" aria-label="Lifecycle">
                 <button
                   type="button"
@@ -3942,12 +3946,6 @@ function SessionsPage(props: {
             }>
               <div class="sessions-results" aria-busy={remote.state().sessionRowsStale === true}>
                 <div class="sessions-table" role="table" aria-label="Sessions" aria-rowcount={displayedSessions().length + 1}>
-                  <div class="sessions-table__head" role="row" aria-rowindex={1}>
-                    <span role="columnheader">Title</span>
-                    <span role="columnheader">Status</span>
-                    <span role="columnheader">Updated</span>
-                    <span role="columnheader" class="visually-hidden">Pin</span>
-                  </div>
                   <SessionTableRows
                     project={props.project}
                     onVirtualizer={(rows) => { feedRows = rows }}

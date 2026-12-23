@@ -2,6 +2,7 @@ use crate::resources::{
     config::Configuration,
     discovery,
     filesystem::{self, Hooks, MutationRequest},
+    recall::evidence,
 };
 use chrono::{DateTime, Utc};
 use std::{
@@ -17,6 +18,7 @@ pub mod boundary;
 mod bundle;
 pub mod cutover;
 mod edit;
+mod events;
 pub mod experience;
 pub mod format;
 pub mod graph;
@@ -30,6 +32,7 @@ pub mod schema;
 mod search;
 pub mod templates;
 use bundle::{indexes, prefixes, refresh, scan};
+pub use events::EventHit;
 pub use format::{Concept, Summary, Warning};
 use format::{parse, require_id, require_readable_id, sha256, text_value};
 
@@ -572,12 +575,37 @@ impl Service {
         self.search_at(&self.describe(scope)?, options)
     }
     pub fn search_at(&self, state: &State, options: Search<'_>) -> Result<SearchResult, Error> {
+        if options.query.encode_utf16().count() > evidence::PIECE_UNITS {
+            return Err(Error::InvalidConcept);
+        }
+        let pieces = [options.query.to_owned()];
+        self.search_pieces(state, options, &pieces)
+    }
+    pub fn recall_at(&self, state: &State, prompt: &str) -> Result<SearchResult, Error> {
+        let pieces = evidence::pieces(prompt);
+        let Some(first) = pieces.first() else {
+            return Err(Error::InvalidConcept);
+        };
+        self.search_pieces(
+            state,
+            Search {
+                query: first,
+                limit: Some(5),
+                type_: None,
+                tag: None,
+            },
+            &pieces,
+        )
+    }
+    fn search_pieces(
+        &self,
+        state: &State,
+        options: Search<'_>,
+        pieces: &[String],
+    ) -> Result<SearchResult, Error> {
         self.require_current(state)?;
         let limit = options.limit.unwrap_or(10);
-        if !(1..=50).contains(&limit)
-            || discovery::trim(options.query).is_empty()
-            || options.query.encode_utf16().count() > 1024
-        {
+        if !(1..=50).contains(&limit) || discovery::trim(options.query).is_empty() {
             return Err(Error::InvalidConcept);
         }
         let bundle = scan(state, self.now())?;
@@ -606,6 +634,7 @@ impl Service {
                 self.semantic.clone(),
                 &search::Query {
                     text: options.query,
+                    pieces,
                     limit,
                     type_: options.type_,
                     tag: options.tag,

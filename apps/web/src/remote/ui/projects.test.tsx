@@ -12,6 +12,7 @@ import {
   resolveProjectScreenEvent,
   resolveProjectSelectionID,
   shouldOfferDetachUndo,
+  stopAndRemoveInput,
   submitProjectCreate,
   type ProjectsData,
 } from "./projects"
@@ -49,6 +50,7 @@ function projectData(groups: NonNullable<ReturnType<ProjectsData["query"]>["data
     queryFn: async () => { throw new Error("Initial Project rows do not start queries") },
   })
   return {
+    overviewReturn: {},
     now: () => 1, notice: () => undefined, pending: () => false,
     freshness: () => ({ stale: false, text: "Updated just now", cause: undefined, lastGood: "Updated just now" }),
     get remote(): ProjectsData["remote"] {
@@ -75,6 +77,25 @@ function projectData(groups: NonNullable<ReturnType<ProjectsData["query"]>["data
     open: () => { throw new Error("Unexpected navigation") },
   }
 }
+
+test("a removal refused for running work offers Stop and remove, which resends that removal with stop", () => {
+  const input = { groupID: project.id, sessionID: "ses_member" }
+  const message = "Projects: Session ses_member was not removed from the Project because work is running now. Use Stop and remove, or interrupt and cancel it first: Session ses_member is executing."
+  const refused = { reached: false, message } as const
+  expect(stopAndRemoveInput("coordination.detach", input, refused)).toEqual({ ...input, stop: true })
+  expect(stopAndRemoveInput("coordination.detach", { ...input, stop: true }, refused)).toBeUndefined()
+  expect(stopAndRemoveInput("coordination.attach", input, refused)).toBeUndefined()
+  expect(stopAndRemoveInput("coordination.detach", input, { reached: false, message: "Projects: not a member" })).toBeUndefined()
+  expect(stopAndRemoveInput("coordination.detach", input, { reached: true })).toBeUndefined()
+
+  const data = projectData()
+  data.notice = () => ({ tone: "danger", text: message, stopAndRemove: () => {} })
+  const offered = renderToString(() => <ProjectPanel data={data} project={project} />)
+  expect(offered).toContain(message)
+  expect(offered).toContain(">Stop and remove</button>")
+  data.notice = () => ({ tone: "danger", text: "Projects: not a member" })
+  expect(renderToString(() => <ProjectPanel data={data} project={project} />)).not.toContain(">Stop and remove</button>")
+})
 
 test("Project rows keep waiting requests and navigation visible while details mount on demand", () => {
   const html = renderToString(() => <ProjectPanel data={projectData()} project={project} />)
@@ -203,7 +224,7 @@ test("the populated Home preserves server order, sections and reported provenanc
 test("Project provenance and cancellation disclosures own their expandable indicators", () => {
   const html = knownHome()
   const summaries = [...html.matchAll(/<summary>(.*?)<\/summary>/g)].map((match) => match[1])
-  expect(summaries).toHaveLength(6)
+  expect(summaries).toHaveLength(7)
   for (const summary of summaries) expect(summary).toMatch(/<svg[^>]+aria-hidden="true"/)
 })
 
@@ -883,7 +904,8 @@ test("Screen 82 CreateProject renders start-aligned compact form with collapsed 
   expect(html).not.toContain("Name it, set an optional outcome")
   expect(html).toContain('maxlength="120"')
   expect(html).toContain('maxlength="2000"')
-  expect(html).toContain("Does not create a task, Goal, permission, or prompt")
+  expect(html).toContain('placeholder="What should the team deliver?"')
+  expect(html).not.toContain("Does not create a task")
   expect(html).not.toContain("Not supported on project creation")
   expect(html).toContain("Cancel")
   expect(html).toContain("Create project")

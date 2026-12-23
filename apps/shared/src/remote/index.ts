@@ -38,6 +38,8 @@ export const remoteOperations = [
   ...providerAuthOperations,
   "integration.switches.get",
   "integration.switches.set",
+  "agent.settings.get",
+  "agent.settings.set",
   "workspace.list",
   "fs.browse",
   "workspace.open",
@@ -387,6 +389,8 @@ export function remoteDotsPeerLabel(metadata: unknown): string | undefined {
 export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation"> = {
   "integration.switches.get": "read",
   "integration.switches.set": "mutation",
+  "agent.settings.get": "read",
+  "agent.settings.set": "mutation",
   "provider.auth.list": "read",
   "provider.auth.key": "mutation",
   "provider.auth.begin": "mutation",
@@ -1095,6 +1099,7 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
     operation === "usage.providers" || operation === "usage.summary" || operation === "usage.report" || operation === "usage.dashboard" ||
     operation === "incident.report" || operation === "incident.recent" ||
     operation === "machine.update.get" || operation === "integration.switches.get" || operation === "integration.switches.set" ||
+    operation === "agent.settings.get" || operation === "agent.settings.set" ||
     operation === "machine.keepAwake.get" || operation === "machine.keepAwake.set" ||
     operation === "machine.autonomyDefaults.get" || operation === "machine.autonomyDefaults.set" ||
     operation === "machine.telemetry.consent.get" || operation === "machine.telemetry.consent.set" ||
@@ -1204,6 +1209,11 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     (input.limit === undefined || typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= RemoteLimits.maxLatencyPage) &&
     (input.before === undefined || typeof input.before === "string" && input.before.length > 0 && input.before.length <= 256)
   if (operation === "machine.update.get") return input === undefined
+  if (operation === "agent.settings.get") return input === undefined
+  if (operation === "agent.settings.set") return isRecord(input) && Object.keys(input).length > 0 &&
+    Object.entries(input).every(([key, value]) => key === "defaultAgent"
+      ? typeof value === "string" && value.trim().length > 0 && value.length <= 128
+      : (key === "skills" || key === "memory") && typeof value === "boolean")
   if (operation === "integration.switches.get") return input === undefined
   if (operation === "integration.switches.set") return isRecord(input) && Object.keys(input).length > 0 &&
     Object.entries(input).every(([key, value]) => (key === "plugins" || key === "mcpServers") && typeof value === "boolean")
@@ -2038,13 +2048,14 @@ export type PushKeys = { readonly p256dh: string; readonly auth: string }
 export const coordinationPushCategories = ["question", "permission", "review", "failure", "completion"] as const
 export type CoordinationPushCategory = (typeof coordinationPushCategories)[number]
 export type CoordinationPushFilter = { readonly scope: "all" | "coordinators" | "selected"; readonly sessionIDs?: readonly string[]; readonly categories?: readonly CoordinationPushCategory[] }
-export type PushRegistration = { readonly endpoint: string; readonly keys: PushKeys; readonly categories: PushCategories; readonly coordinationFilter?: CoordinationPushFilter }
+export type PushProjectFilter = { readonly sessionIDs: readonly string[]; readonly allowedSessionIDs: readonly string[]; readonly categories?: readonly CoordinationPushCategory[] }
+export type PushRegistration = { readonly endpoint: string; readonly keys: PushKeys; readonly categories: PushCategories; readonly coordinationFilter?: CoordinationPushFilter; readonly projectFilters?: readonly PushProjectFilter[] }
 export type PushRenewal = { readonly endpoint: string; readonly keys: PushKeys; readonly replaces: string }
 export type PushSubscriptionInput = PushRegistration | PushRenewal
 
 export type PushEndpointInput = { readonly endpoint: string }
 
-export type PushKeyResponse = { readonly publicKey: string }
+export type PushKeyResponse = { readonly publicKey: string; readonly projectFilters?: true }
 
 export type PushTestOutcome = "accepted" | "rejected" | "expired" | "unreachable"
 export type PushTestResponse = { readonly outcome: PushTestOutcome; readonly status?: number }
@@ -2100,6 +2111,8 @@ export type RemoteUsageReportValue = { readonly data: { readonly group: RemoteUs
     readonly model?: { readonly providerID: string; readonly id: string; readonly variant?: string; readonly profile?: string };
     readonly dimensions?: RemoteUsageDimensions;
     readonly concurrency?: number;
+    readonly duration?: { readonly milliseconds: number; readonly running: boolean; readonly resumed: boolean };
+    readonly owner?: { readonly sessionID: string; readonly title?: string };
     readonly speed?: RemoteUsageSpeed })[];
   readonly total: RemoteUsageMetrics; readonly rowCount: number; readonly nextOffset?: number; readonly speed?: RemoteUsageSpeed;
   readonly scope?: RemoteUsageScope } }
@@ -2213,9 +2226,27 @@ export function coordinationPushCategory(event: CoordinationPushEvent): Coordina
   return undefined
 }
 
-export function coordinationPushAllows(filter: CoordinationPushFilter | undefined, event: CoordinationPushEvent): boolean {
-  if (filter === undefined) return true
+export function parsePushProjectFilters(value: unknown): readonly PushProjectFilter[] | undefined {
+  if (!Array.isArray(value) || value.length > 32) return undefined
+  const sessions = (list: unknown): list is string[] => Array.isArray(list) && list.length <= 128 && list.every(isSessionID) && new Set(list).size === list.length
+  const parsed = value.map((entry) => {
+    if (!isRecord(entry) || !withOnlyKeys(entry, ["sessionIDs", "allowedSessionIDs", "categories"], entry).ok || !sessions(entry.sessionIDs) || !sessions(entry.allowedSessionIDs)) return undefined
+    const categories = entry.categories === undefined ? undefined : parseCoordinationPushFilter({ scope: "all", categories: entry.categories })?.categories
+    if (entry.categories !== undefined && categories === undefined) return undefined
+    return { sessionIDs: [...entry.sessionIDs], allowedSessionIDs: [...entry.allowedSessionIDs], ...(categories === undefined ? {} : { categories }) }
+  })
+  return parsed.every((entry) => entry !== undefined) ? parsed : undefined
+}
+
+export function coordinationPushAllows(filter: CoordinationPushFilter | undefined, event: CoordinationPushEvent, projects?: readonly PushProjectFilter[]): boolean {
   if (event.sessionID === undefined) return true
+  const project = projects?.find((entry) => entry.sessionIDs.includes(event.sessionID!))
+  if (project) {
+    const category = project.categories === undefined ? undefined : coordinationPushCategory(event)
+    if (project.categories !== undefined && (category === undefined || !project.categories.includes(category))) return false
+    return project.allowedSessionIDs.includes(event.sessionID)
+  }
+  if (filter === undefined) return true
   if (filter.categories !== undefined) {
     const category = coordinationPushCategory(event)
     if (category === undefined || !filter.categories.includes(category)) return false
@@ -2229,7 +2260,7 @@ export function coordinationPushAllows(filter: CoordinationPushFilter | undefine
 export function parsePushSubscription(value: unknown): ParseResult<PushSubscriptionInput> {
   if (!isRecord(value) || !isRecord(value.keys)) return invalidBody()
   const renewal = "replaces" in value
-  if (!withOnlyKeys(value, renewal ? ["endpoint", "keys", "replaces"] : ["endpoint", "keys", "categories", "coordinationFilter"], value).ok ||
+  if (!withOnlyKeys(value, renewal ? ["endpoint", "keys", "replaces"] : ["endpoint", "keys", "categories", "coordinationFilter", "projectFilters"], value).ok ||
     !withOnlyKeys(value.keys, ["p256dh", "auth"], value.keys).ok) return invalidBody()
   if (!isPushEndpoint(value.endpoint) || !isPushKey(value.keys.p256dh, 65, 87, 4) || !isPushKey(value.keys.auth, 16, 22)) return invalidBody()
   const keys = { p256dh: value.keys.p256dh, auth: value.keys.auth }
@@ -2239,12 +2270,14 @@ export function parsePushSubscription(value: unknown): ParseResult<PushSubscript
     !pushCategories.every((category) => typeof categories[category] === "boolean")) return invalidBody()
   const coordinationFilter = value.coordinationFilter === undefined ? undefined : parseCoordinationPushFilter(value.coordinationFilter)
   if (value.coordinationFilter !== undefined && coordinationFilter === undefined) return invalidBody()
+  const projectFilters = value.projectFilters === undefined ? undefined : parsePushProjectFilters(value.projectFilters)
+  if (value.projectFilters !== undefined && projectFilters === undefined) return invalidBody()
   return { ok: true, value: { endpoint: value.endpoint, keys, categories: {
     "agent-completed": categories["agent-completed"] === true,
     "approval-requested": categories["approval-requested"] === true,
     "machine-offline": categories["machine-offline"] === true,
     "quota-pace": categories["quota-pace"] === true,
-  }, ...(coordinationFilter === undefined ? {} : { coordinationFilter }) } }
+  }, ...(coordinationFilter === undefined ? {} : { coordinationFilter }), ...(projectFilters === undefined ? {} : { projectFilters }) } }
 }
 
 export function parsePushEndpoint(value: unknown): ParseResult<PushEndpointInput> {

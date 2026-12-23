@@ -1,6 +1,9 @@
 import type { JSX } from "solid-js"
 
 export type IconName =
+  | "map"
+  | "eraser"
+  | "layers"
   | "laptop"
   | "play"
   | "audio-lines"
@@ -46,6 +49,7 @@ export type IconName =
   | "minus"
   | "maximize"
   | "crosshair"
+  | "pointer"
   | "arrow-left"
   | "arrow-right"
   | "office"
@@ -137,6 +141,7 @@ const paths: Record<IconName, readonly string[]> = {
   minus: ["M5 12h14"],
   maximize: ["M4 9V4h5", "M20 9V4h-5", "M4 15v5h5", "M20 15v5h-5"],
   crosshair: ["M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M12 3v4", "M12 17v4", "M3 12h4", "M17 12h4"],
+  pointer: ["M4 4.5l16 6.5-6.5 1.8L11.6 19.5z"],
   "arrow-left": ["M19 12H5", "M11 6l-6 6 6 6"],
   "arrow-right": ["M5 12h14", "M13 6l6 6-6 6"],
   office: ["M5 20.5V5.5l7-2 7 2v15", "M3 20.5h18", "M9 8.5h2", "M13 8.5h2", "M9 12.5h2", "M13 12.5h2", "M10 20.5v-4h4v4"],
@@ -160,6 +165,9 @@ const paths: Record<IconName, readonly string[]> = {
   server: ["M4 4h16v7H4z", "M4 13h16v7H4z", "M8 7.5h.01", "M8 16.5h.01"],
   diff: ["M6 7h12M12 1v12M6 19h12"],
   "git-fork": ["M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4z", "M18 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4z", "M12 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4z", "M6 7v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7", "M12 12v5"],
+  "eraser": ["M7 21l-4-4 10-10 8 8-6 6z", "M10 10l8 8", "M7 21h14"],
+  "layers": ["M12 3l9 5-9 5-9-5z", "M3 13l9 5 9-5", "M3 17l9 5 9-5"],
+  "map": ["M9 4L3 6v14l6-2 6 2 6-2V4l-6 2z", "M9 4v14", "M15 6v14"],
   "git-branch": ["M6 3v12", "M6 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6z", "M18 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6z", "M18 9a9 9 0 0 1-9 9"],
   undo: ["M9 14L4 9l5-5", "M4 9h10.5a5.5 5.5 0 0 1 0 11H11"],
   redo: ["M15 14l5-5-5-5", "M20 9H9.5a5.5 5.5 0 0 0 0 11H13"],

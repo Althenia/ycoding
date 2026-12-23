@@ -1941,9 +1941,7 @@ fn timeline_context_keeps_accounting_and_controls_in_place_through_lag() {
         "atelier-bell",
         "top-bar-cost",
         "companion-context-values",
-        "companion-cache",
-        "companion-child-costs",
-        "companion-policy",
+        "companion-context-footer",
         "companion-usage",
         "refresh-context",
     ] {
@@ -2100,7 +2098,11 @@ fn management_pages_show_the_wordmark_and_page_name_without_view_tabs() {
             "atelier-view-Focus",
             "atelier-view-Timeline",
         ] {
-            assert!(!capture.has(tab), "{scene} has no {tab}");
+            assert_eq!(
+                capture.has(tab),
+                scene == "atelier-projects",
+                "{scene} shows {tab} only on Projects"
+            );
         }
     }
 }
@@ -2761,6 +2763,26 @@ fn stopped_meeting_sync_and_frame_default_to_centered_recap_without_inspector() 
 }
 
 #[test]
+fn a_narrow_meeting_header_keeps_leave_and_refresh_inside_the_window() {
+    for size in [(950, 816), (480, 360)] {
+        let scene = capture("meeting-live", size);
+        for id in [
+            "meeting-back-chat",
+            "meeting-live-control",
+            "meeting-voice-audio",
+            "meeting-leave",
+            "meeting-refresh",
+        ] {
+            let rect = scene.rect(id);
+            assert!(
+                left(rect) >= 0. && right(rect) <= size.0 as f32 + 0.5,
+                "{id} leaves a {size:?} window: {rect:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn meeting_controls_preserve_the_private_session_through_leave() {
     let left = capture("meeting-journey", (1000, 600));
     assert!(
@@ -3144,4 +3166,45 @@ fn inspector(scene: &str, viewport: (u32, u32)) -> BTreeMap<String, Rect> {
             (name.clone(), [value(0), value(1), value(2), value(3)])
         })
         .collect()
+}
+
+#[test]
+fn access_page_rails_draw_icon_rows() {
+    for (scene, row) in [
+        ("screen-65", "access-nav-65"),
+        ("screen-68", "access-nav-68"),
+    ] {
+        let page = capture(scene, (1363, 936));
+        let item = page.rect(row);
+        assert_inside(page.rect(&format!("nav-icon-{row}")), item, row);
+        assert!(item[3] <= 36.5, "{row} is a framed button: {item:?}");
+    }
+}
+
+#[test]
+fn the_attention_bell_is_never_clipped_by_the_header() {
+    for size in [(1363, 936), (950, 816)] {
+        let scene = capture("screen-05", size);
+        let bell = scene.rect("atelier-bell");
+        let side = scene.rect("main-header-right");
+        assert!(
+            left(bell) >= left(side) - 0.5,
+            "{size:?}: {bell:?} starts before {side:?}"
+        );
+    }
+}
+
+#[test]
+fn office_desks_leave_the_selected_agent_inside_the_window() {
+    let office = capture("screen-87", (1363, 936));
+    let agent = office.rect("office-actor-inspector");
+    assert!(bottom(office.rect("office-floor-desks")) <= top(agent) + 1.);
+    assert!(bottom(agent) <= 936.5, "{agent:?}");
+}
+
+#[test]
+fn an_open_artifact_is_drawn_once() {
+    let scene = capture("screen-20", (1363, 936));
+    assert!(scene.has("inline-artifact-viewer"));
+    assert!(!scene.has("artifact-drawer-close"));
 }

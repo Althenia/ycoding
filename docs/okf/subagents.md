@@ -55,7 +55,7 @@ Every Session in the Master's family is a Project coordinator, and the permissio
 
 With Defer on, an ordinary review does not prevent independent child or member notices, already admitted Project input or due Master work from waking an eligible recipient. Live waits still gate due work. A supervising or completed owner needs a pending notice, an eligible wake and no staged revert. Recovery holds block resumption even with Defer on.[^runtime-doc]
 
-The Master can detach an inactive failed member while its family retains undelivered restart-loss notices. This changes membership, not delivery or completion: no loss is consumed and no Session wakes. Unfinished assignments or child tasks, outstanding jobs, queued work, other undelivered notices, live requests and open family reviews still block removal.[^runtime-doc]
+The Master can remove a member unless work is running now in its family: an executing Session or a running job. The refusal names each, and Stop and remove interrupts and cancels them first. Removal settles the member's unfinished Board tasks as cancelled, consumes no notice or queued input and wakes no Session.[^runtime-doc]
 
 ## Project Tasks
 

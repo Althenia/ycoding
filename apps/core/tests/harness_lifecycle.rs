@@ -3,7 +3,8 @@
 mod flow;
 
 use flow::{
-    MALFORMED, Reply, Root, TEXT, admit, file_store, local, registry, server, server_replies,
+    REJECTED, Reply, Root, TEXT, admit, file_store, local, registry, server, server_replies,
+    server_status,
 };
 use std::{
     sync::{
@@ -14,8 +15,7 @@ use std::{
 };
 use ycoding_core::{
     harness::{
-        Ceiling, Completion, Controller, Error, Pending, Prepared, Reflection, Task, Version,
-        VersionId, rules,
+        Engine, Event as Saved, Events, Ledger, Pending, Reflector, Trigger, engine::Reflection,
     },
     session::{
         run_coordinator::{Coordinator, Error as RunError, InterruptReason},
@@ -37,52 +37,37 @@ const INPUT: &str = "Private fixture input, for the model only";
 
 #[derive(Default)]
 struct Harness {
-    prepares: AtomicUsize,
     reflections: AtomicUsize,
 }
 
-impl Controller for Harness {
-    fn prepare(&self, _: Task, _: Ceiling) -> Pending<'_, Prepared> {
-        let attempt = self.prepares.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move {
-            if attempt == 1 {
-                return Err(Error::Unavailable(
-                    "Private fixture preparation error".into(),
-                ));
-            }
-            Ok(Prepared {
-                version: rules::genesis(),
-                adopted: Vec::new(),
-                baseline: None,
-                probes: Vec::new(),
-                lessons: Vec::new(),
-            })
-        })
-    }
-
-    fn reflect(&self, _: Task, _: Completion) -> Pending<'_, Reflection> {
+impl Reflector for Harness {
+    fn request(&self, _: &str, _: &Trigger) -> String {
         self.reflections.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {
-            Ok(Reflection {
-                experiences: Vec::new(),
-            })
-        })
+        String::new()
     }
 
-    fn current(&self) -> Pending<'_, Version> {
-        Box::pin(async { panic!("unexpected current lookup") })
-    }
-
-    fn rollback(&self, _: VersionId) -> Pending<'_, Version> {
-        Box::pin(async { panic!("unexpected rollback") })
+    fn reflect<'a>(
+        &'a self,
+        _: &'a session::Id,
+        _: &'a str,
+        _: String,
+    ) -> Pending<'a, Option<Reflection>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
-fn enabled(runner: Local, harness: Arc<Harness>) -> Local {
-    assert!(runner.install_harness(Hooks {
-        controller: harness,
-        ceiling: Ceiling::default(),
-    }));
+impl Events for Harness {
+    fn emit(&self, _: Saved) {
+        panic!("a run without a contrast saves no lesson")
+    }
+}
+
+fn enabled(runner: Local, harness: Arc<Harness>, root: &Root) -> Local {
+    assert!(runner.install_harness(Hooks::new(Engine::new(
+        Arc::new(Ledger::new(root.0.join("harness"))),
+        harness.clone(),
+        harness,
+    ))));
     runner
 }
 
@@ -157,13 +142,13 @@ fn assert_pair(events: &[&Event], outcome: &str) -> String {
 }
 
 #[compio::test]
-async fn harness_pairs_each_run_even_when_preparation_fails() {
+async fn harness_pairs_each_run_and_asks_nothing_without_a_contrast() {
     let root = Root::new();
     let store = file_store(&root);
     let service = Service::new(store.client());
     let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let harness = Arc::new(Harness::default());
-    let runner = enabled(local(&store, &endpoint, registry()), harness.clone());
+    let runner = enabled(local(&store, &endpoint, registry()), harness.clone(), &root);
     let coordinator = Coordinator::new(Arc::new(runner));
     let id = session::Id::new(SESSION).unwrap();
     for name in ["first", "second"] {
@@ -181,7 +166,7 @@ async fn harness_pairs_each_run_even_when_preparation_fails() {
         "expected a pair for each completed runner invocation"
     );
     let first = assert_pair(&lifecycle[..2], "succeeded");
-    let second = assert_pair(&lifecycle[2..], "preparation-failed");
+    let second = assert_pair(&lifecycle[2..], "succeeded");
     assert_ne!(first, second);
     for pair in lifecycle.as_chunks::<2>().0 {
         let steps = journal
@@ -199,8 +184,7 @@ async fn harness_pairs_each_run_even_when_preparation_fails() {
                 .any(|event| event.type_.as_str() == Some("session.step.ended.1"))
         );
     }
-    assert_eq!(harness.prepares.load(Ordering::SeqCst), 2);
-    assert_eq!(harness.reflections.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.reflections.load(Ordering::SeqCst), 0);
     server.await.unwrap();
     assert_eq!(std::iter::from_fn(|| requests.try_recv().ok()).count(), 2);
 }
@@ -216,6 +200,7 @@ async fn interrupted_harness_run_keeps_its_after_event() {
     let runner = enabled(
         local(&store, &endpoint, registry()),
         Arc::new(Harness::default()),
+        &root,
     );
     let coordinator = Coordinator::new(Arc::new(runner));
     let id = session::Id::new(SESSION).unwrap();
@@ -275,10 +260,11 @@ async fn failed_harness_run_records_a_bounded_failure() {
     let store = file_store(&root);
     let service = Service::new(store.client());
     admit(&service, SESSION, "failed", INPUT, "steer").await;
-    let (endpoint, requests, server) = server(vec![MALFORMED]).await;
+    let (endpoint, requests, server) = server_status(vec![(400, REJECTED)]).await;
     let runner = enabled(
         local(&store, &endpoint, registry()),
         Arc::new(Harness::default()),
+        &root,
     );
     let coordinator = Coordinator::new(Arc::new(runner));
     let id = session::Id::new(SESSION).unwrap();

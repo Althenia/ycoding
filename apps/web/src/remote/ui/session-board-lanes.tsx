@@ -1,3 +1,4 @@
+import { navigateWorkspace } from "./composer-shortcuts"
 import { For, Show, createMemo, type JSX } from "solid-js"
 import { commandPreview } from "@ycoding-ai/remote/atelier"
 import { Icon } from "../../ui/icon"
@@ -145,11 +146,11 @@ export function SessionBoardLanes(props: {
           <button
             type="button"
             class="button button--ghost button--small"
-            data-action="board-workflow"
-            onClick={props.onJumpWorkflow}
+            data-action="board-sessions"
+            onClick={() => navigateWorkspace(4)}
           >
             <Icon name="columns" size={14} />
-            Workflow
+            Sessions
           </button>
         </div>
       </header>
@@ -399,6 +400,7 @@ export function SessionBoardLanes(props: {
           </Show>
         </section>
       </div>
+      <button type="button" class="button button--ghost button--small session-board__workflow" data-action="board-workflow" onClick={props.onJumpWorkflow}>Workflow</button>
     </section>
   )
 }

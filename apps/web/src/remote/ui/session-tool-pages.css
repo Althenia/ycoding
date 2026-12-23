@@ -1,0 +1,67 @@
+.session-tool-page {
+  display: grid;
+  gap: var(--yc-space-4);
+}
+
+.session-tool-page__rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.session-tool-page__card {
+  display: grid;
+  gap: var(--yc-space-3);
+  padding: var(--yc-space-6);
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-sheet);
+  background: var(--yc-plane-sheet);
+}
+
+.session-tool-page__card p {
+  margin: 0;
+  color: var(--yc-ink-secondary);
+}
+
+.session-tool-page__card label {
+  display: grid;
+  gap: var(--yc-space-2);
+}
+
+.session-tool-page__card input {
+  min-block-size: var(--yc-hit-min);
+  padding-inline: var(--yc-space-3);
+  border: var(--yc-border-width) solid var(--yc-line-field);
+  border-radius: var(--yc-radius-control);
+  background: var(--yc-plane-chrome);
+  color: var(--yc-ink);
+  font: inherit;
+}
+
+.session-tool-page__reply {
+  display: grid;
+  gap: var(--yc-space-3);
+}
+
+.session-tool-page__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--yc-space-2);
+}
+
+.session-tool-page__empty {
+  color: var(--yc-ink-tertiary);
+}
+
+.sessions-page__more > summary {
+  color: var(--yc-ink-tertiary);
+  font: var(--yc-weight-regular) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans);
+}
+
+.command-palette-page .command-palette__catalog-head {
+  display: none;
+}
+
+.companion[data-active="context"] > :is(.rl-pane-tabs-row, .session-status--metadata) {
+  display: none;
+}

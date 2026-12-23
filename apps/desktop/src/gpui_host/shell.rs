@@ -46,7 +46,7 @@ pub(super) fn local_hour() -> u32 {
     local.tm_hour as u32
 }
 
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     #[cfg(feature = "visual-fixture")]
     if let Some((_, now)) = FIXED_CLOCK.get() {
         return now;
@@ -590,15 +590,21 @@ pub(super) fn ops_nav_active(
     team_ops_route: Option<screen_index::TeamOpsRoute>,
     companion_open: bool,
     companion_tab: crate::companion::Tab,
+    usage_open: bool,
 ) -> Option<OpsNavTarget> {
     match page {
         Page::Projects => Some(OpsNavTarget::Projects),
         Page::Team => match team_ops_route {
-            Some(screen_index::TeamOpsRoute::Subagents) => Some(OpsNavTarget::Subagents),
-            Some(screen_index::TeamOpsRoute::Shells) => Some(OpsNavTarget::Shells),
+            Some(
+                screen_index::TeamOpsRoute::Subagents | screen_index::TeamOpsRoute::AgentDetail,
+            ) => Some(OpsNavTarget::Subagents),
+            Some(screen_index::TeamOpsRoute::Shells | screen_index::TeamOpsRoute::ShellOutput) => {
+                Some(OpsNavTarget::Shells)
+            }
             _ => Some(OpsNavTarget::Team),
         },
         Page::Usage => Some(OpsNavTarget::Usage),
+        Page::Chat if companion_open && usage_open => Some(OpsNavTarget::Usage),
         Page::Chat if companion_open && companion_tab == crate::companion::Tab::Context => {
             Some(OpsNavTarget::Context)
         }
@@ -1090,6 +1096,9 @@ impl Desktop {
             (None, Some(row)) => Some(view::safe_text(&row.title)),
             _ if chat => Some("Sessions".to_owned()),
             _ if state.page == Page::Workspaces => Some("Project coordination".to_owned()),
+            _ if state.page == Page::Settings && self.access_card.is_some() => {
+                self.access_card.map(|card| card.group().to_owned())
+            }
             _ => Some(state.page.label().to_owned()),
         };
         let workspace = session
@@ -1103,7 +1112,9 @@ impl Desktop {
         let narrow = width < 900.;
         let tight = width < 520.;
         let tabs_fit = width >= 400.;
-        let show_tabs = shows_view_tabs(tabs_fit, chat, state.dot_thread.is_some());
+        let views_page =
+            chat || (self.shows_ops_nav() && matches!(state.page, Page::Team | Page::Projects));
+        let show_tabs = shows_view_tabs(tabs_fit, views_page, state.dot_thread.is_some());
         let layout = header_layout(width, show_tabs);
         let tabs_centered = layout.tabs_centered;
         let nav_size = nav_metrics(width).size();
@@ -1287,7 +1298,23 @@ impl Desktop {
         } else {
             (palette.warning_tonal, palette.warning_graphic)
         });
-        let compact_bell = tight || (!wide_shortcuts && connected);
+        let full_right =
+            96. + if session.is_some() && width >= 1200. {
+                140.
+            } else {
+                0.
+            } + if show_header_shortcuts(width, session.is_some()) {
+                5. * (shortcut_slot + shortcut_gap)
+            } else {
+                0.
+            } + if session.is_some() && self.atelier_workspace() {
+                104.
+            } else {
+                0.
+            };
+        let compact_bell = tight
+            || connected
+                && (!wide_shortcuts || layout.right_max.is_some_and(|max| max < full_right));
         let bell = gpui_view::action_button_with_body(
             "atelier-bell".into(),
             div()
@@ -1442,6 +1469,7 @@ impl Desktop {
             })
             .child(
                 side()
+                    .scene_probe("main-header-right")
                     .when_some(layout.right_max, |side, max| side.max_w(px(max)))
                     .overflow_hidden()
                     .when(narrow, |side| side.flex_none())
@@ -2298,6 +2326,7 @@ impl Desktop {
             self.team_ops_route,
             self.companion.state.open,
             self.companion.state.tab,
+            self.companion.usage_dock.is_some(),
         );
         let narrow = width <= 640.;
         let hide_icons = width <= 779.;
@@ -2840,11 +2869,23 @@ mod brand_tests {
     #[test]
     fn ops_nav_active_tracks_pages_team_subroutes_and_context_tab() {
         assert_eq!(
-            ops_nav_active(Page::Projects, None, false, crate::companion::Tab::Context),
+            ops_nav_active(
+                Page::Projects,
+                None,
+                false,
+                crate::companion::Tab::Context,
+                false
+            ),
             Some(OpsNavTarget::Projects)
         );
         assert_eq!(
-            ops_nav_active(Page::Team, None, false, crate::companion::Tab::Context),
+            ops_nav_active(
+                Page::Team,
+                None,
+                false,
+                crate::companion::Tab::Context,
+                false
+            ),
             Some(OpsNavTarget::Team)
         );
         assert_eq!(
@@ -2852,7 +2893,8 @@ mod brand_tests {
                 Page::Team,
                 Some(screen_index::TeamOpsRoute::Subagents),
                 false,
-                crate::companion::Tab::Context
+                crate::companion::Tab::Context,
+                false
             ),
             Some(OpsNavTarget::Subagents)
         );
@@ -2861,24 +2903,63 @@ mod brand_tests {
                 Page::Team,
                 Some(screen_index::TeamOpsRoute::Shells),
                 false,
-                crate::companion::Tab::Context
+                crate::companion::Tab::Context,
+                false
             ),
             Some(OpsNavTarget::Shells)
         );
         assert_eq!(
-            ops_nav_active(Page::Usage, None, false, crate::companion::Tab::Context),
+            ops_nav_active(
+                Page::Team,
+                Some(screen_index::TeamOpsRoute::AgentDetail),
+                false,
+                crate::companion::Tab::Context,
+                false
+            ),
+            Some(OpsNavTarget::Subagents)
+        );
+        assert_eq!(
+            ops_nav_active(Page::Chat, None, true, crate::companion::Tab::Context, true),
             Some(OpsNavTarget::Usage)
         );
         assert_eq!(
-            ops_nav_active(Page::Chat, None, true, crate::companion::Tab::Context),
+            ops_nav_active(
+                Page::Usage,
+                None,
+                false,
+                crate::companion::Tab::Context,
+                false
+            ),
+            Some(OpsNavTarget::Usage)
+        );
+        assert_eq!(
+            ops_nav_active(
+                Page::Chat,
+                None,
+                true,
+                crate::companion::Tab::Context,
+                false
+            ),
             Some(OpsNavTarget::Context)
         );
         assert_eq!(
-            ops_nav_active(Page::Chat, None, false, crate::companion::Tab::Context),
+            ops_nav_active(
+                Page::Chat,
+                None,
+                false,
+                crate::companion::Tab::Context,
+                false
+            ),
             None
         );
         assert_eq!(
-            ops_nav_active(Page::Chat, None, true, crate::companion::Tab::Activity),
+            ops_nav_active(
+                Page::Chat,
+                None,
+                true,
+                crate::companion::Tab::Activity,
+                false
+            ),
             None
         );
     }

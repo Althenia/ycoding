@@ -179,7 +179,6 @@ pub(super) fn record_provider_context(
     finish: &llm::Finish,
     subscription: bool,
     recalled: bool,
-    guidance: bool,
     cost: Option<f64>,
 ) {
     use ycoding_store::analytics::operations::{Metric, Outcome, ProviderRoute, record_workload};
@@ -209,7 +208,7 @@ pub(super) fn record_provider_context(
         }
         _ => return,
     };
-    let cohort = route.cohort(recalled, guidance);
+    let cohort = route.cohort(recalled, false);
     let observe = |metric, value: Option<f64>| {
         if let Some(value) = value.filter(|n| n.is_finite() && *n >= 0.0) {
             record_workload(metric, value.round() as u64, Outcome::Ok, cohort, 0);

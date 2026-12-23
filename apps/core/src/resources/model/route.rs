@@ -378,8 +378,8 @@ pub fn from_catalog_model(
         .transpose()?
         .unwrap_or_default();
     let mut defaults = Defaults {
-        output_limit: Some(info.limit.output.get() as f64),
-        context_limit: Some(info.limit.context.get() as f64),
+        output_limit: (info.limit.output.get() > 0).then(|| info.limit.output.get() as f64),
+        context_limit: (info.limit.context.get() > 0).then(|| info.limit.context.get() as f64),
         provider_options: options,
         ..Defaults::default()
     };

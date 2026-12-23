@@ -5,7 +5,7 @@ export function SwitchControl(props: {
   readonly checked: boolean
   readonly disabled?: boolean
   readonly describedBy?: string
-  readonly onToggle: () => void
+  readonly onToggle: (source: HTMLElement) => void
 }) {
   return (
     <button
@@ -16,7 +16,7 @@ export function SwitchControl(props: {
       aria-checked={props.checked}
       disabled={props.disabled}
       aria-describedby={props.describedBy}
-      onClick={props.onToggle}
+      onClick={(event) => props.onToggle(event.currentTarget)}
     >
       <span class="preferences__switch-track" aria-hidden="true" />
     </button>

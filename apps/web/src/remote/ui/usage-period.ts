@@ -32,3 +32,38 @@ export function carryDockPeriod(range: UsageDockRange, bounds: { readonly from: 
   writeUsagePeriod(range === "7d" ? { range: "last7" } : { range: "custom", from: bounds.from, to: bounds.to })
   if (typeof window !== "undefined") window.dispatchEvent?.(new CustomEvent(usagePeriodEvent))
 }
+
+export type DockReturn = {
+  readonly screen: 16 | 17
+  readonly path: string
+  readonly range: UsageDockRange
+  readonly metric: "tokens" | "cost"
+  readonly quotasOpen: boolean
+}
+
+export function readDockReturn(state: unknown): DockReturn | undefined {
+  const value = typeof state === "object" && state !== null ? Reflect.get(state, "usageDock") : undefined
+  if (typeof value !== "object" || value === null) return undefined
+  const screen = Reflect.get(value, "screen")
+  const path = Reflect.get(value, "path")
+  const range = Reflect.get(value, "range")
+  const metric = Reflect.get(value, "metric")
+  const quotasOpen = Reflect.get(value, "quotasOpen")
+  if ((screen !== 16 && screen !== 17) || typeof path !== "string" || typeof quotasOpen !== "boolean") return undefined
+  if ((range !== "7d" && range !== "4w") || (metric !== "tokens" && metric !== "cost")) return undefined
+  return { screen, path, range, metric, quotasOpen }
+}
+
+export function takeDockReturn(screen: DockReturn["screen"] | undefined): DockReturn | undefined {
+  if (typeof history === "undefined") return
+  const saved = readDockReturn(history.state)
+  if (!saved || saved.screen !== screen) return
+  const { usageDock: _, ...rest } = history.state
+  history.replaceState(rest, "")
+  return saved
+}
+
+export function rememberDockReturn(view: Omit<DockReturn, "path">) {
+  if (typeof history === "undefined" || typeof location === "undefined") return
+  history.replaceState({ ...history.state, usageDock: { ...view, path: location.pathname } }, "")
+}

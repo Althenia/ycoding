@@ -171,13 +171,7 @@ pub(super) fn render(
                         Event::ClearToolTurnFilter,
                     ))
                 }),
-        )
-        .child(buttons.action_id(
-            "tool-details-open-terminals".into(),
-            "Open terminals",
-            true,
-            Event::Tab(Tab::Terminals),
-        ));
+        );
     body = body.child(toolbar);
 
     if all_tools.is_empty() {
@@ -232,13 +226,11 @@ pub(super) fn render(
         ));
     }
 
-    body = body.child(
-        card(palette)
-            .child(panels::caps("Tool calls", palette))
-            .child(list),
-    );
+    let calls = card(palette)
+        .child(panels::caps("Tool calls", palette))
+        .child(list);
     let Some(selected) = selected else {
-        return body.child(card(palette)
+        return body.child(calls).child(card(palette)
             .id("tool-details-stale")
             .debug_selector(|| "tool-details-stale".into())
             .child("The selected call is no longer in the loaded history. Choose another call.")).into_any_element();
@@ -289,42 +281,54 @@ pub(super) fn render(
                 ),
         )
         .child(
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(match selected.item.duration.as_deref() {
+                    Some(duration) => format!("{} · {duration}", selected.item.status),
+                    None => format!("{} · duration not reported", selected.item.status),
+                }),
+        )
+        .child(
             shell::mono()
                 .text_size(px(11.5))
                 .text_color(rgb(palette.tertiary_ink))
                 .child(format!(
-                    "source: {}{} · id: {} · message: {}",
+                    "source: {} · id: {} · message: {}",
                     selected.item.source,
-                    selected
-                        .item
-                        .duration
-                        .as_deref()
-                        .map_or_else(String::new, |dur| format!(" · duration: {dur}")),
                     view::safe_text(&selected.item.id),
                     view::safe_text(&selected.message_id),
                 )),
         );
 
-    let mut actions = div().flex().flex_wrap().gap_2().child(buttons.action_id(
-        "tool-details-copy-all".into(),
-        "Copy full details",
-        true,
-        Event::CopyText(selected.item.copy_text.clone(), "Tool details copied."),
-    ));
-    if let Some(input) = &selected.item.input {
-        actions = actions.child(buttons.action_id(
-            "tool-details-copy-input".into(),
-            "Copy input",
-            true,
-            Event::CopyText(input.clone(), "Tool input copied."),
-        ));
-    }
+    let mut actions = div().flex().flex_wrap().gap_2();
     if let Some(output) = &selected.item.output {
         actions = actions.child(buttons.action_id(
             "tool-details-copy-output".into(),
             "Copy output",
             true,
             Event::CopyText(output.clone(), "Tool output copied."),
+        ));
+    }
+    actions = actions
+        .child(buttons.action_id(
+            "tool-details-open-terminals".into(),
+            "Open shell output",
+            true,
+            Event::Tab(Tab::Terminals),
+        ))
+        .child(buttons.action_id(
+            "tool-details-copy-all".into(),
+            "Copy full details",
+            true,
+            Event::CopyText(selected.item.copy_text.clone(), "Tool details copied."),
+        ));
+    if let Some(input) = &selected.item.input {
+        actions = actions.child(buttons.action_id(
+            "tool-details-copy-input".into(),
+            "Copy input",
+            true,
+            Event::CopyText(input.clone(), "Tool input copied."),
         ));
     }
     if let Some(turn_id) = &selected.turn_message_id {
@@ -338,8 +342,6 @@ pub(super) fn render(
             },
         ));
     }
-    detail_card = detail_card.child(actions);
-
     if let Some(err) = &selected.item.error {
         let heading = match &err.kind {
             Some(kind) => format!("Failure ({kind})"),
@@ -372,15 +374,15 @@ pub(super) fn render(
         );
     }
 
-    if let Some(input) = &selected.item.input {
-        detail_card = detail_card
-            .child(panels::caps("Input", palette))
-            .child(code_well(input.clone(), palette));
-    }
-    if let Some(output) = &selected.item.output {
-        detail_card = detail_card
-            .child(panels::caps("Output", palette))
-            .child(code_well(output.clone(), palette));
+    if selected.item.input.is_some() || selected.item.output.is_some() {
+        detail_card = detail_card.child(code_well(
+            terminal_text(
+                selected.item.input.as_deref(),
+                selected.item.output.as_deref(),
+                selected.exit_code.map(|code| format!("exit {code}")),
+            ),
+            palette,
+        ));
     }
     if let Some(structured) = &selected.item.structured {
         detail_card = detail_card
@@ -400,12 +402,45 @@ pub(super) fn render(
         );
     }
 
-    body.child(detail_card).into_any_element()
+    body.child(detail_card.child(actions))
+        .child(calls)
+        .into_any_element()
+}
+
+fn terminal_text(input: Option<&str>, output: Option<&str>, exit: Option<String>) -> String {
+    let command = input.map(|input| {
+        serde_json::from_str::<serde_json::Value>(input)
+            .ok()
+            .and_then(|value| {
+                value["command"]
+                    .as_str()
+                    .map(|command| format!("$ {command}"))
+            })
+            .unwrap_or_else(|| input.to_owned())
+    });
+    [command, output.map(str::to_owned), exit]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tool_card_shows_the_command_its_output_and_exit_in_one_block() {
+        assert_eq!(
+            terminal_text(
+                Some(r#"{"command":"bun test"}"#),
+                Some("2 passed"),
+                Some("exit 0".into())
+            ),
+            "$ bun test\n\n2 passed\n\nexit 0"
+        );
+        assert_eq!(terminal_text(Some("raw"), None, None), "raw");
+    }
 
     fn sample_messages() -> Vec<ui::Message> {
         vec![

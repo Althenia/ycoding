@@ -29,6 +29,7 @@ pub(super) enum Tab {
     PromptMap,
     ToolDetails,
     Recall,
+    Goal,
     Shell,
     Editor,
     SideChat,
@@ -54,6 +55,7 @@ impl Tab {
             Self::PromptMap => "Prompt map",
             Self::ToolDetails => "Tool details",
             Self::Recall => "Cue & Recall",
+            Self::Goal => "Session goal",
             Self::Shell => "Shell",
             Self::Editor => "Editor context",
             Self::SideChat => "Side chat",
@@ -68,14 +70,34 @@ impl Tab {
     fn field(self) -> Option<&'static str> {
         match self {
             Self::Manage => Some("Session title"),
+            Self::Goal => Some("Goal"),
             Self::PromptMap => Some("Filter turns"),
             Self::Shell => Some("Shell command"),
             Self::Editor => Some("Editor context to send"),
-            Self::SideChat => Some("Side-chat message (optional)"),
+            Self::SideChat => Some("Message"),
             Self::Parent => Some("Message for parent"),
             Self::Assist => Some("Prompt intent or prediction hint"),
             Self::Draft => Some("Prompt draft"),
             Self::Pending | Self::ToolDetails | Self::Recall | Self::Terminals | Self::Undo => None,
+        }
+    }
+
+    pub(super) fn screen(self) -> Option<(usize, &'static str)> {
+        match self {
+            Self::Manage => Some((73, "Manage session")),
+            Self::SideChat => Some((74, "Side chats")),
+            Self::Pending => Some((75, "Pending messages")),
+            Self::Goal => Some((76, "Session goal")),
+            Self::PromptMap => Some((78, "Prompt map")),
+            Self::ToolDetails => Some((79, "Tool details")),
+            Self::Recall => Some((80, "Cue & Recall")),
+            Self::Shell
+            | Self::Editor
+            | Self::Parent
+            | Self::Assist
+            | Self::Terminals
+            | Self::Draft
+            | Self::Undo => None,
         }
     }
 
@@ -90,6 +112,9 @@ impl Tab {
 #[derive(Clone)]
 pub(super) enum Event {
     Close,
+    AddDraft,
+    ReplyTarget(String),
+    Reply(String),
     Tab(Tab),
     Changed,
     Submit,
@@ -174,6 +199,7 @@ pub(super) struct Editor {
     tool_turn_filter: Option<String>,
     selected_tool_call: Option<(String, String)>,
     expanded_recalls: Vec<String>,
+    reply_to: Option<String>,
     withheld_recalls: Vec<String>,
 }
 
@@ -373,6 +399,7 @@ impl Desktop {
             tool_turn_filter: None,
             selected_tool_call: None,
             expanded_recalls: Vec::new(),
+            reply_to: None,
             withheld_recalls: Vec::new(),
         };
         if tab == Tab::Parent && editor.parent().is_none() {
@@ -394,6 +421,7 @@ impl Desktop {
             73 => Tab::Manage,
             74 => Tab::SideChat,
             75 => Tab::Pending,
+            76 => Tab::Goal,
             78 => Tab::PromptMap,
             79 => Tab::ToolDetails,
             80 => Tab::Recall,
@@ -438,6 +466,8 @@ impl Desktop {
                 .or_else(|| listed(&self.state, &owner.id))
                 .map(|row| row.title.clone())
                 .unwrap_or_default()
+        } else if tab == Tab::Goal {
+            self.current_goal_text()
         } else {
             String::new()
         };
@@ -477,6 +507,7 @@ impl Desktop {
             tool_turn_filter: None,
             selected_tool_call: None,
             expanded_recalls: Vec::new(),
+            reply_to: None,
             withheld_recalls: Vec::new(),
         };
         self.tools = Some(editor);
@@ -662,6 +693,33 @@ impl Desktop {
             }
             Err(error) => editor.error = Some(error.into()),
         }
+    }
+
+    fn current_goal_text(&self) -> String {
+        self.current_companion_policy()
+            .and_then(|policy| policy.goal.as_ref())
+            .map(|(text, _)| text.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn tool_page_open(&self) -> bool {
+        self.tools
+            .as_ref()
+            .is_some_and(|editor| editor.tab.screen().is_some())
+    }
+
+    pub(super) fn leave_tool_page(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let unsent = self.tools.as_ref().is_some_and(|editor| {
+            editor.pending_edit.is_some()
+                || editor.tab.holds_draft() && !editor.text().trim().is_empty()
+        });
+        if unsent {
+            self.notice =
+                Some("Close or clear the open Session tool draft before leaving this page.".into());
+            return false;
+        }
+        self.close_tools(window, cx);
+        true
     }
 
     fn close_tools(&mut self, window: &mut Window, cx: &mut App) {
@@ -875,7 +933,9 @@ impl Desktop {
                 }
                 editor.text.clear();
                 editor.notice = Some(message);
-                if editor.command.as_deref() == Some(self.draft.text()) {
+                if editor.command.as_deref() == Some(self.draft.text())
+                    || matches!(&operation, Operation::QueueDraft(text) if text == self.draft.text())
+                {
                     self.draft.clear();
                     self.draft_sync = true;
                     self.caret = 0;
@@ -933,14 +993,15 @@ impl Desktop {
                 editor.terminal = Some(terminal);
                 self.start_inspector(Kind::Terminal(id));
             }
-            Ok(Output::Undo(undo)) if matches!(operation, Operation::StageUndo { .. }) => {
-                if let (Owner::Session(owner), Some(undo)) = (&editor.owner, undo) {
+            Ok(Output::Staged(undo, report)) => {
+                if let Owner::Session(owner) = &editor.owner {
                     self.draft.restore_undo(owner.id.clone(), undo);
                     self.draft_sync = true;
                     self.caret = self.draft.text().encode_utf16().count();
                     self.close_tools(window, cx);
-                    self.notice =
-                        Some("Revert staged. Review the restored draft before sending.".into());
+                    self.notice = Some(format!(
+                        "{report} Review the restored draft before sending."
+                    ));
                     window.focus(&self.composer.focus_handle(cx), cx);
                 }
             }
@@ -1213,6 +1274,19 @@ impl Desktop {
             }
             Event::SelectToolCall(message_id, call_id) => {
                 editor.selected_tool_call = Some((message_id, call_id));
+            }
+            Event::ReplyTarget(session) => editor.reply_to = Some(session),
+            Event::Reply(session) => {
+                let text = editor.text();
+                if !text.trim().is_empty() {
+                    editor.command = None;
+                    self.start_tool(Operation::Reply { session, text });
+                }
+            }
+            Event::AddDraft => {
+                if let Some(text) = queueable(&self.draft) {
+                    self.start_tool(Operation::QueueDraft(text));
+                }
             }
             Event::ToggleRecall(id) => {
                 if let Some(pos) = editor.expanded_recalls.iter().position(|item| item == &id) {
@@ -1625,9 +1699,10 @@ impl Desktop {
         let can_submit_work =
             can_write && view::visible(&self.state.chat.revert, editor.revision) == Some(&None);
         let mut content = column()
-            .when(editor.tab != Tab::Draft, |body| {
-                body.child(panels::caps(editor.tab.label(), palette))
-            })
+            .when(
+                editor.tab != Tab::Draft && editor.tab.screen().is_none(),
+                |body| body.child(panels::caps(editor.tab.label(), palette)),
+            )
             .when_some(editor.error.as_deref(), |body, error| {
                 body.child(
                     div()
@@ -1669,21 +1744,27 @@ impl Desktop {
                 editor.parent().filter(|_| editor.tab == Tab::Parent),
                 |body, parent| body.child(format!("Target parent Session: {parent}")),
             )
-            .when_some(editor.input.as_ref(), |body, input| {
-                body.child(panels::caps(editor.field().unwrap_or_default(), palette))
-                    .child(
-                        panels::field_frame(input.view().into_any_element(), palette)
-                            .max_w_full()
-                            .when(
-                                matches!(editor.tab, Tab::Manage | Tab::PromptMap),
-                                |frame| frame.h(px(38.)),
-                            )
-                            .when(
-                                !matches!(editor.tab, Tab::Manage | Tab::PromptMap),
-                                |frame| frame.h(px(130.)).py_2(),
-                            ),
-                    )
-            });
+            .when_some(
+                editor
+                    .input
+                    .as_ref()
+                    .filter(|_| editor.tab != Tab::SideChat),
+                |body, input| {
+                    body.child(panels::caps(editor.field().unwrap_or_default(), palette))
+                        .child(
+                            panels::field_frame(input.view().into_any_element(), palette)
+                                .max_w_full()
+                                .when(
+                                    matches!(editor.tab, Tab::Manage | Tab::PromptMap),
+                                    |frame| frame.h(px(38.)),
+                                )
+                                .when(
+                                    !matches!(editor.tab, Tab::Manage | Tab::PromptMap),
+                                    |frame| frame.h(px(130.)).py_2(),
+                                ),
+                        )
+                },
+            );
         let nonempty = editor.input.is_some() && !editor.text().trim().is_empty();
         match editor.tab {
             Tab::Manage => {
@@ -1713,8 +1794,14 @@ impl Desktop {
                             Event::SavePending,
                         )).child(buttons.action_id("pending-cancel-edit".into(), "Cancel", !busy, Event::CancelPending)));
                 } else {
-                    content =
-                        content.child(pending::render(&self.state, self.draft.locked(), &buttons));
+                    content = content
+                        .child(pending::render(&self.state, self.draft.locked(), &buttons))
+                        .child(div().flex().gap_2().child(buttons.action_id(
+                            "pending-add-draft".into(),
+                            "Add draft",
+                            !busy && can_submit_work && queueable(&self.draft).is_some(),
+                            Event::AddDraft,
+                        )));
                 }
             }
             Tab::PromptMap => {
@@ -1742,6 +1829,9 @@ impl Desktop {
                     &editor.withheld_recalls,
                     &buttons,
                 ));
+            }
+            Tab::Goal => {
+                content = content.child(self.goal_body(editor, &buttons));
             }
             Tab::Shell => {
                 let idle = self
@@ -1823,6 +1913,11 @@ impl Desktop {
                 ))
             }
             Tab::SideChat => {
+                let mut message = editor.input.as_ref().map(|input| {
+                    panels::field_frame(input.view().into_any_element(), palette)
+                        .max_w_full()
+                        .h(px(38.))
+                });
                 if let Owner::Session(owner) = &editor.owner {
                     if let Some(parent_id) = owner.parent_id.as_deref().filter(|_| owner.btw) {
                         content = content.child(
@@ -1850,6 +1945,22 @@ impl Desktop {
                                 ),
                         );
                     }
+                    if !owner.btw {
+                        let title = self.state.chat.session.as_ref().map_or_else(
+                            || "Session".to_owned(),
+                            |row| view::safe_text(&row.title),
+                        );
+                        content = content.child(
+                            card(palette)
+                                .child(panels::caps("Parent conversation", palette))
+                                .child(buttons.action_id(
+                                    "side-chat-parent".into(),
+                                    &title,
+                                    true,
+                                    Event::Close,
+                                )),
+                        );
+                    }
                     let existing = view::visible(&self.state.sessions, editor.revision)
                         .map(|page| {
                             page.items
@@ -1858,39 +1969,52 @@ impl Desktop {
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
-                    if !existing.is_empty() {
-                        let mut list =
-                            card(palette).child(panels::caps("Existing side chats", palette));
-                        for child in existing {
-                            let label = if child.title.trim().is_empty() {
-                                &child.id
-                            } else {
-                                &child.title
-                            };
-                            list = list.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .text_color(rgb(palette.ink))
-                                            .child(view::safe_text(label)),
-                                    )
-                                    .child(buttons.action_id(
-                                        format!("side-chat-open-{}", child.id),
-                                        "Open",
-                                        editor.revision.is_some(),
-                                        Event::OpenSession(child.id.clone()),
-                                    )),
-                            );
+                    let ids = existing
+                        .iter()
+                        .map(|row| row.id.as_str())
+                        .collect::<Vec<_>>();
+                    let chosen = reply_target(&ids, editor.reply_to.as_deref());
+                    for child in existing {
+                        let label = if child.title.trim().is_empty() {
+                            &child.id
+                        } else {
+                            &child.title
+                        };
+                        let selected = chosen.as_deref() == Some(child.id.as_str());
+                        let mut thread = card(palette).child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(format!("{} · Side chat", view::safe_text(label))),
+                        );
+                        if selected {
+                            thread = thread.children(message.take());
                         }
-                        content = content.child(list);
+                        let actions = div().flex().flex_wrap().gap_2();
+                        let actions = if selected {
+                            actions.child(buttons.primary_action_id(
+                                "side-chat-send".into(),
+                                "Send",
+                                can_submit_work && nonempty,
+                                Event::Reply(child.id.clone()),
+                            ))
+                        } else {
+                            actions.child(buttons.action_id(
+                                format!("side-chat-reply-{}", child.id),
+                                "Reply here",
+                                !busy,
+                                Event::ReplyTarget(child.id.clone()),
+                            ))
+                        };
+                        content = content.child(thread.child(actions.child(buttons.action_id(
+                            format!("side-chat-open-{}", child.id),
+                            "Open",
+                            editor.revision.is_some(),
+                            Event::OpenSession(child.id.clone()),
+                        ))));
                     }
                 }
+                content = content.children(message.take());
                 content = content.child(self.side_models(editor, &buttons)).child(
                     buttons.action(
                         "Open side chat",
@@ -2068,16 +2192,252 @@ impl Desktop {
                 }
             }
         }
+        let content = motion::enter(content, format!("tool-in-{}", editor.tab.label()));
+        if let Some((screen, title)) = editor.tab.screen() {
+            let narrow = f32::from(window.viewport_size().width) < 760.;
+            return self.tool_page(editor, screen, title, content, buttons, narrow);
+        }
         tool_panel(
             &editor.focus,
             tabs(editor),
             editor.tab,
             !busy,
             has_session,
-            motion::enter(content, format!("tool-in-{}", editor.tab.label())),
+            content,
             buttons,
         )
         .into_any_element()
+    }
+
+    fn goal_body(&self, editor: &Editor, buttons: &ToolControls) -> Div {
+        let palette = buttons.palette;
+        let policy = self.current_companion_policy();
+        let goal = policy.and_then(|policy| policy.goal.clone());
+        let owner = crate::companion::Owner::current(&self.state);
+        let allowed = |change: ui::SessionManage| {
+            !editor.busy()
+                && owner.as_ref().is_some_and(|owner| {
+                    crate::companion::policy_intent(&self.state, owner, change).is_some()
+                })
+        };
+        let update = policy.map(|policy| ui::SessionManage::SetGoal {
+            text: editor.text().trim().to_owned(),
+            previous: policy.goal.clone(),
+            policy_revision: policy.revision,
+        });
+        let clear = goal
+            .clone()
+            .map(|(text, status)| ui::SessionManage::StopGoal { text, status });
+        let (eyebrow, headline) = match &goal {
+            Some((text, status)) => (
+                match status.as_str() {
+                    "active" => "IN PROGRESS",
+                    "completed" => "COMPLETE",
+                    _ => "GOAL",
+                },
+                view::safe_text(text),
+            ),
+            None if policy.is_some() => ("NO GOAL", "Set a goal for this Session".to_owned()),
+            None => ("GOAL", "Goal not read yet".to_owned()),
+        };
+        let can_update = update.clone().is_some_and(&allowed);
+        let can_clear = clear.clone().is_some_and(&allowed);
+        column()
+            .gap(px(14.))
+            .child(atelier::empty::scenery_banner(
+                &atelier::empty::EmptySummary {
+                    eyebrow,
+                    headline,
+                    detail: String::new(),
+                    tone: shell::Tone::Idle,
+                },
+                palette,
+                920.,
+                false,
+            ))
+            .when(policy.is_none(), |body| {
+                body.child(
+                    div()
+                        .id("session-goal-status")
+                        .role(Role::Status)
+                        .text_color(rgb(palette.secondary_ink))
+                        .child("Reading Session policy…"),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(buttons.primary_action_id(
+                        "session-goal-update".into(),
+                        if goal.is_some() {
+                            "Update goal"
+                        } else {
+                            "Set goal"
+                        },
+                        can_update,
+                        update.map_or(Event::Refresh, Event::Manage),
+                    ))
+                    .child(buttons.action_id(
+                        "session-goal-clear".into(),
+                        "Clear",
+                        can_clear,
+                        clear.map_or(Event::Refresh, Event::Manage),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child("The agent marks a goal complete after it verifies the result."),
+            )
+    }
+
+    fn tool_page(
+        &self,
+        editor: &Editor,
+        screen: usize,
+        title: &'static str,
+        content: AnyElement,
+        buttons: ToolControls,
+        narrow: bool,
+    ) -> AnyElement {
+        let palette = buttons.palette;
+        let busy = editor.busy();
+        let mut others = div()
+            .id("session-tool-tabs")
+            .role(Role::Group)
+            .aria_label("Session action")
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .pt_4()
+            .border_t_1()
+            .border_color(rgb(palette.divider));
+        for &tab in tabs(editor) {
+            others = others.child(buttons.choice(
+                tab.label(),
+                editor.tab == tab,
+                !busy,
+                Event::Tab(tab),
+            ));
+        }
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_end()
+            .justify_between()
+            .gap_3()
+            .child(
+                column()
+                    .gap(px(8.))
+                    .child(panels::caps("Session tools", palette))
+                    .child(
+                        div()
+                            .id("session-tool-title")
+                            .role(Role::Heading)
+                            .aria_label(title)
+                            .text_size(px(28.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child(title),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(matches!(editor.owner, Owner::Session(_)), |actions| {
+                        actions.child(buttons.action(
+                            "Refresh Session state",
+                            !busy,
+                            Event::Refresh,
+                        ))
+                    })
+                    .child(self.button("session-tool-palette", "\u{2318}", None, Action::Palette))
+                    .child(buttons.action("Close", true, Event::Close)),
+            );
+        let escape = buttons.emit.clone();
+        let body = div()
+            .id("session-tools")
+            .scene_probe("session-tools")
+            .debug_selector(|| "session-tools".into())
+            .role(Role::Dialog)
+            .aria_label("Session actions")
+            .track_focus(&editor.focus)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .on_key_down(
+                move |event, window, cx| match event.keystroke.key.as_str() {
+                    "escape" => {
+                        escape(Event::Close);
+                        cx.stop_propagation();
+                    }
+                    "tab" => {
+                        if event.keystroke.modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                },
+            )
+            .child(
+                div()
+                    .id("session-tool-content")
+                    .debug_selector(|| "session-tool-body".into())
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .p(px(if narrow { 16. } else { 48. }))
+                    .child(
+                        column()
+                            .w_full()
+                            .max_w(px(920.))
+                            .mx_auto()
+                            .gap(px(24.))
+                            .child(header)
+                            .child(content)
+                            .when(screen == 80, |page| {
+                                page.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(self.button(
+                                            "recall-memory-settings",
+                                            "Memory settings",
+                                            None,
+                                            Action::OpenScreen(55),
+                                        ))
+                                        .child(self.button(
+                                            "recall-view-context",
+                                            "View context",
+                                            None,
+                                            Action::OpenScreen(14),
+                                        )),
+                                )
+                            })
+                            .child(others),
+                    ),
+            );
+        div()
+            .flex()
+            .size_full()
+            .min_h_0()
+            .when(!narrow, |page| {
+                page.child(self.access_nav(screen, false, palette))
+            })
+            .child(body)
+            .into_any_element()
     }
 
     fn inspector_panel(&self, editor: &Editor, buttons: &ToolControls) -> AnyElement {
@@ -2377,6 +2737,24 @@ fn tabs(editor: &Editor) -> &[Tab] {
             Tab::Terminals,
         ]
     }
+}
+
+fn reply_target(ids: &[&str], chosen: Option<&str>) -> Option<String> {
+    ids.iter()
+        .find(|id| Some(**id) == chosen)
+        .or_else(|| ids.first())
+        .map(|id| (*id).to_owned())
+}
+
+fn queueable(draft: &DraftEditor) -> Option<String> {
+    let text = draft.text();
+    (!draft.locked()
+        && draft.images().is_empty()
+        && draft.pastes().is_empty()
+        && draft.picks().is_empty()
+        && !text.trim().is_empty()
+        && !text.starts_with('/'))
+    .then(|| text.to_owned())
 }
 
 fn side_catalog<'a>(state: &'a State, editor: &Editor) -> Option<&'a ui::ModelCatalog> {
@@ -2732,6 +3110,19 @@ fn tool_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_keeps_its_chosen_side_chat_and_only_a_plain_draft_queues() {
+        assert_eq!(reply_target(&["a", "b"], Some("b")), Some("b".into()));
+        assert_eq!(reply_target(&["a", "b"], Some("gone")), Some("a".into()));
+        assert_eq!(reply_target(&[], None), None);
+        let mut draft = DraftEditor::default();
+        assert_eq!(queueable(&draft), None);
+        draft.edit("Run the voice tests".into());
+        assert_eq!(queueable(&draft), Some("Run the voice tests".into()));
+        draft.edit("/pending".into());
+        assert_eq!(queueable(&draft), None);
+    }
 
     #[gpui::test]
     fn terminal_screen_keys_require_user_control(cx: &mut gpui::TestAppContext) {

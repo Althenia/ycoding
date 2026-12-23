@@ -12,9 +12,12 @@ pub trait EventCapacity {
     fn reserve(&self, limit: u64, bytes: u64) -> bool;
     fn release(&self, bytes: u64);
 }
+pub const PONG_TIMEOUT_MS: u64 = 5_000;
+pub const RELAY_PONG_TIMEOUT_MS: u64 = 1_500;
+
 pub use state::{
-    Close, Config, Connection, Decision, Direction, EventMetadata, Incoming, Outcome, Prepared,
-    ProtocolError, RelayInterestDelta, Stats, mutation_lane,
+    Close, Config, Connection, Decision, Direction, EventMetadata, Incoming, Outcome,
+    PingTimeoutBacklog, Prepared, ProtocolError, RelayInterestDelta, Stats, mutation_lane,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

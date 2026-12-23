@@ -207,6 +207,24 @@ async fn repository_references_obey_current_authority_and_never_modify_the_stabl
         assert_eq!(request.messages, prefix.messages);
     }
     assert!(p.events.lock().unwrap().is_empty());
+    rules("deny");
+    let denied = recall
+        .append(
+            &session,
+            &"test".into(),
+            std::slice::from_ref(&user),
+            &mut prefix.clone(),
+            ycoding_core::session::recall::Window {
+                input_limit: 4096,
+                automatic_budget: 768,
+            },
+            &[],
+        )
+        .await;
+    assert_eq!(
+        denied.abstention,
+        Some(ycoding_schema::recall::Abstention::Denied)
+    );
     rules("allow");
     service
         .configure(Limits {

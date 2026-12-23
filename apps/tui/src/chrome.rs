@@ -787,9 +787,9 @@ mod tests {
         app.rail.toggle_section(crate::rail::Section::Mcp);
         let tall = view::session_frame(&app, (140, 40), "local", None, 0);
         assert!(frame.lines[2].text.contains("CHANGES"));
-        assert!(frame.lines[3].text.trim_end().ends_with('▀'));
-        assert!(!tall.lines[2].text.trim_end().ends_with('▀'));
-        assert!(tall.lines[5].text.trim_end().ends_with('▀'));
+        assert!(frame.lines[4].text.trim_end().ends_with('▀'));
+        assert!(!tall.lines[3].text.trim_end().ends_with('▀'));
+        assert!(tall.lines[6].text.trim_end().ends_with('▀'));
         let full = view::session_frame(&app, (140, 60), "local", None, 0);
         assert!(
             !full

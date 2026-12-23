@@ -754,7 +754,7 @@ pub async fn shell_control(
         Some("restart") => {
             let core = invocation.core()?;
             let (_, location) = core.locations.session_async(&member.id).await?;
-            let (_, services) = core.session_services(&location)?;
+            let (_, services) = core.session_services(&location).await?;
             if services.runner.location() != &member.location {
                 return Err(target::error(12, "Shell owner moved"));
             }

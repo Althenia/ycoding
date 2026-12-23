@@ -355,6 +355,16 @@ impl Desktop {
             ServiceChange::Mcp { .. } => "Change the selected MCP server connection?",
             ServiceChange::McpAdd { .. } => "Add this MCP server configuration?",
         };
+        let removal = match &change {
+            ServiceChange::Credential {
+                id,
+                action: CredentialAction::Remove,
+                ..
+            } => view::visible(&self.state.system, Some(revision))
+                .map(|system| credential_removal_message(system, id)),
+            _ => None,
+        };
+        let message = removal.as_deref().unwrap_or(message);
         let retained_focus = match &change {
             ServiceChange::Key { .. } => Some("service-profile"),
             ServiceChange::WellKnown(_) => Some("service-well-known"),
@@ -1284,10 +1294,76 @@ fn provider_row(
     )
 }
 
+pub(super) fn confirms(answer: Option<usize>) -> bool {
+    answer == Some(1)
+}
+
+fn credential_removal_message(system: &ui::SystemView, credential: &str) -> String {
+    let (provider, profile) = rows(system.sections.get("Providers"))
+        .iter()
+        .find_map(|provider| {
+            let connection = rows(property(provider, "connections"))
+                .iter()
+                .find(|connection| text(connection, "id") == Some(credential))?;
+            let provider = management::provider_display_name(
+                text(provider, "id").unwrap_or_default(),
+                Some(system),
+            );
+            let profile = text(connection, "label")
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or(credential);
+            Some((provider.to_owned(), profile.to_owned()))
+        })
+        .unwrap_or_else(|| ("its provider".into(), credential.to_owned()));
+    format!(
+        "Disconnect {} from {}? Its stored sign-in is removed from this machine. You have to sign in again to reconnect.",
+        view::safe_text(&profile),
+        view::safe_text(&provider)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn removing_a_stored_sign_in_names_it_and_cancel_does_not_confirm() {
+        let fields = |pairs: Vec<(&str, DisplayValue)>| {
+            DisplayValue::Fields(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+        };
+        let value = |value: &str| DisplayValue::Text(value.to_owned());
+        let system = ui::SystemView {
+            source: ui::ModelSource::Directory(None),
+            sections: BTreeMap::from([(
+                "Providers".to_owned(),
+                DisplayValue::List(vec![fields(vec![
+                    ("id", value("synthetic")),
+                    (
+                        "connections",
+                        DisplayValue::List(vec![fields(vec![
+                            ("id", value("cred-1")),
+                            ("label", value("Work")),
+                        ])]),
+                    ),
+                ])]),
+            )]),
+            notices: Vec::new(),
+            pairing: None,
+            dots_attachment: None,
+            dots_consent_binding: None,
+        };
+        let provider = management::provider_display_name("synthetic", Some(&system)).to_owned();
+        assert_eq!(
+            credential_removal_message(&system, "cred-1"),
+            format!(
+                "Disconnect Work from {provider}? Its stored sign-in is removed from this machine. You have to sign in again to reconnect."
+            )
+        );
+        assert!(!confirms(Some(0)));
+        assert!(!confirms(None));
+        assert!(confirms(Some(1)));
+    }
 
     struct ProviderFixture {
         system: ui::SystemView,

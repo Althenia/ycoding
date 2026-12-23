@@ -1,13 +1,32 @@
+use std::rc::Rc;
+
 use gpui::{AnyElement, Context, Div, Role, Window, div, prelude::*, px, rgb};
 
-use super::{Action as HostAction, Desktop, Root, column, scroll_panel};
-use crate::{gpui_view, presentation::ShellPalette};
+use super::{
+    Action as HostAction, Desktop, Root, column, screen_index, scroll_panel, settings_pages,
+};
+use crate::{
+    gpui_view,
+    presentation::ShellPalette,
+    ui::{Intent, Page},
+};
 
-pub(super) const SCREENS: std::ops::RangeInclusive<usize> = 130..=132;
+pub(super) const SCREENS: std::ops::RangeInclusive<usize> = 130..=135;
 
 const VIEWS: [&str; 3] = ["Board", "Focus", "Timeline"];
 const DENSITIES: [&str; 3] = ["Auto", "Comfortable", "Compact"];
 const VOLUME_STEP: u8 = 10;
+const WAVEFORM: [f32; 45] = [
+    2., 6., 6., 5., 2., 6., 3., 9., 14., 13., 5., 5., 2., 6., 5., 5., 9., 9., 7., 7., 2., 5., 10.,
+    15., 19., 15., 7., 9., 9., 8., 3., 3., 7., 5., 2., 3., 3., 6., 6., 5., 6., 5., 2., 8., 11.,
+];
+const COMPOSER_STATES: [(&str, &str); 5] = [
+    ("Empty", "Message YCoding\u{2026}"),
+    ("Attached", "One file attached. Add a message and send."),
+    ("Steer", "A Step is running. This message steers it."),
+    ("Failed", "The last send failed. Your text is kept."),
+    ("Sent", "Sent. The composer is empty again."),
+];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Data {
@@ -67,10 +86,14 @@ pub(super) enum Action {
     Density,
     Autosave,
     View(usize),
-    Quieter,
-    Louder,
+    Volume(u8),
     Show(Data),
     Retry,
+    Composer(usize),
+    Sheet,
+    Menu,
+    Notice,
+    Level(bool),
 }
 
 #[derive(Debug)]
@@ -83,6 +106,10 @@ pub(super) struct Gallery {
     view: usize,
     volume: u8,
     data: Data,
+    composer: usize,
+    sheet_open: bool,
+    menu_open: bool,
+    high_level: bool,
 }
 
 impl Default for Gallery {
@@ -96,6 +123,10 @@ impl Default for Gallery {
             view: 0,
             volume: 50,
             data: Data::Loading,
+            composer: 0,
+            sheet_open: false,
+            menu_open: false,
+            high_level: false,
         }
     }
 }
@@ -118,10 +149,14 @@ impl Gallery {
             Action::Density => self.density = (self.density + 1) % DENSITIES.len(),
             Action::Autosave => self.autosave = !self.autosave,
             Action::View(view) => self.view = view.min(VIEWS.len() - 1),
-            Action::Quieter => self.volume = self.volume.saturating_sub(VOLUME_STEP),
-            Action::Louder => self.volume = (self.volume + VOLUME_STEP).min(100),
+            Action::Volume(volume) => self.volume = volume.min(100),
             Action::Show(data) => self.data = data,
             Action::Retry => self.data = Data::Ready,
+            Action::Composer(state) => self.composer = state.min(COMPOSER_STATES.len() - 1),
+            Action::Sheet => self.sheet_open = !self.sheet_open,
+            Action::Menu => self.menu_open = !self.menu_open,
+            Action::Notice => self.feedback = "Example notice. Nothing was sent.",
+            Action::Level(high) => self.high_level = high,
         }
     }
 }
@@ -178,22 +213,32 @@ impl Desktop {
                 "Inputs & selectors",
                 self.gallery_inputs(palette, window, cx),
             ),
+            133 => ("Overlays & sheets", self.gallery_overlays(palette)),
+            134 => ("Composer states", self.gallery_composer(palette)),
+            135 => ("Motion & typography", self.gallery_motion(palette)),
             _ => ("Loading & recovery", self.gallery_recovery(palette)),
         };
-        scroll_panel(
+        let rail = self.pages_rail(screen, window, cx, palette);
+        let page = scroll_panel(
             "component-states",
             column()
                 .w_full()
-                .max_w(px(924.))
+                .max_w(px(760.))
                 .mx_auto()
-                .gap_4()
-                .px_6()
-                .pt(px(40.))
-                .pb(px(40.))
-                .child(gpui_view::page_title("Component states", heading, palette))
+                .gap(px(20.))
+                .px(px(40.))
+                .py(px(36.))
+                .child(screen_index::v3_head("Component states", heading, palette))
                 .child(body),
-        )
-        .into_any_element()
+        );
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .children(rail)
+            .child(page)
+            .into_any_element()
     }
 
     fn gallery_button(
@@ -204,6 +249,25 @@ impl Desktop {
         action: Action,
     ) -> gpui::Stateful<Div> {
         self.button(id, text, pressed, HostAction::Gallery(action))
+    }
+
+    fn filled_button(
+        &self,
+        id: &str,
+        text: &str,
+        action: Action,
+        fill: u32,
+        ink: u32,
+        palette: ShellPalette,
+    ) -> gpui::Stateful<Div> {
+        self.gallery_button(id, text, None, action)
+            .px(px(14.))
+            .py(px(7.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .bg(rgb(fill))
+            .text_color(rgb(ink))
     }
 
     fn gallery_buttons(&self, palette: ShellPalette) -> AnyElement {
@@ -219,51 +283,67 @@ impl Desktop {
                     .child(label("Actions", palette))
                     .child(
                         row()
-                            .child(self.gallery_button(
+                            .child(self.filled_button(
                                 "gallery-continue",
                                 "Continue",
-                                None,
                                 Action::Continue,
+                                palette.accent_solid,
+                                palette.on_accent,
+                                palette,
                             ))
-                            .child(self.gallery_button(
+                            .child(self.filled_button(
                                 "gallery-cancel",
                                 "Cancel",
-                                None,
                                 Action::Cancel,
+                                palette.sheet,
+                                palette.ink,
+                                palette,
                             ))
-                            .child(
-                                self.gallery_button(
-                                    "gallery-delete",
-                                    "Delete",
-                                    None,
-                                    Action::Delete,
-                                )
-                                .text_color(rgb(palette.danger_ink)),
-                            )
+                            .child(self.filled_button(
+                                "gallery-delete",
+                                "Delete",
+                                Action::Delete,
+                                palette.danger_graphic,
+                                palette.chrome,
+                                palette,
+                            ))
                             .child(
                                 div()
                                     .id("gallery-disabled")
                                     .role(Role::Button)
                                     .aria_label("Disabled, unavailable")
-                                    .px_3()
-                                    .py_1()
+                                    .px(px(14.))
+                                    .py(px(7.))
+                                    .rounded(px(9.))
+                                    .border_1()
+                                    .border_color(rgb(palette.divider))
                                     .text_color(rgb(palette.tertiary_ink))
                                     .child("Disabled"),
                             ),
                     )
                     .child(
                         row()
-                            .child(self.gallery_button(
+                            .child(self.filled_button(
                                 "gallery-dialog",
                                 "Open dialog",
-                                None,
                                 Action::Dialog,
+                                palette.sheet,
+                                palette.ink,
+                                palette,
                             ))
-                            .child(self.gallery_button(
+                            .child(self.filled_button(
                                 "gallery-work",
                                 work,
-                                Some(self.gallery.working),
                                 Action::Work,
+                                palette.sheet,
+                                palette.ink,
+                                palette,
+                            ))
+                            .child(self.button(
+                                "gallery-cue",
+                                "Play cue",
+                                None,
+                                HostAction::Voice(super::voice::Action::PlayCue),
                             )),
                     ),
             )
@@ -338,49 +418,322 @@ impl Desktop {
                         "Managed by this workspace",
                     )),
             )
-            .child(row().justify_between().child(label("View", palette)).child(
-                self.gallery_button(
-                    "gallery-density",
-                    DENSITIES[self.gallery.density],
-                    None,
-                    Action::Density,
-                ),
-            ))
+            .child(
+                row()
+                    .justify_between()
+                    .child(label("View", palette))
+                    .child(self.filled_button(
+                        "gallery-density",
+                        &format!("{} \u{25be}", DENSITIES[self.gallery.density]),
+                        Action::Density,
+                        palette.sheet,
+                        palette.ink,
+                        palette,
+                    )),
+            )
             .child(
                 row()
                     .justify_between()
                     .child(label("Save changes automatically", palette))
-                    .child(
+                    .child(settings_pages::pref_toggle_button(
+                        "gallery-autosave".into(),
+                        "Save changes automatically".into(),
+                        autosave,
+                        true,
+                        palette,
+                        {
+                            let sender = self.sender.clone();
+                            Rc::new(move || {
+                                let _ = sender.try_send(HostAction::Gallery(Action::Autosave));
+                            })
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .self_start()
+                    .p(px(3.))
+                    .gap(px(2.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .children(VIEWS.iter().enumerate().map(|(index, view)| {
                         self.gallery_button(
-                            "gallery-autosave",
-                            if autosave { "On" } else { "Off" },
-                            Some(autosave),
-                            Action::Autosave,
+                            &format!("gallery-view-{index}"),
+                            view,
+                            Some(self.gallery.view == index),
+                            Action::View(index),
                         )
-                        .role(Role::Switch)
-                        .aria_label("Save changes automatically"),
+                        .px(px(22.))
+                        .py(px(5.))
+                        .rounded(px(7.))
+                        .when(self.gallery.view == index, |view| {
+                            view.bg(rgb(palette.current))
+                        })
+                    })),
+            )
+            .child(gpui_view::spoken(
+                Role::Status,
+                format!("Volume, {} percent", self.gallery.volume),
+                format!("Volume · {}%", self.gallery.volume),
+            ))
+            .child(div().flex().w_full().children((1..=10_u8).map(|step| {
+                let level = step * VOLUME_STEP;
+                self.gallery_button(
+                    &format!("gallery-volume-{level}"),
+                    "",
+                    None,
+                    Action::Volume(level),
+                )
+                .aria_label(format!("Set volume to {level} percent"))
+                .flex_1()
+                .h(px(8.))
+                .px_0()
+                .py_0()
+                .rounded_none()
+                .relative()
+                .bg(rgb(if level <= self.gallery.volume {
+                    palette.accent_solid
+                } else {
+                    palette.divider
+                }))
+                .when(
+                    level == self.gallery.volume.div_ceil(VOLUME_STEP) * VOLUME_STEP,
+                    |track| {
+                        track.child(
+                            div()
+                                .debug_selector(|| "gallery-volume-handle".into())
+                                .absolute()
+                                .right_0()
+                                .top(px(-4.))
+                                .size(px(16.))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(rgb(palette.accent_solid))
+                                .bg(rgb(palette.sheet)),
+                        )
+                    },
+                )
+            })))
+            .into_any_element()
+    }
+
+    fn plain_button(
+        &self,
+        id: &str,
+        text: &str,
+        action: Action,
+        palette: ShellPalette,
+    ) -> gpui::Stateful<Div> {
+        self.filled_button(id, text, action, palette.sheet, palette.ink, palette)
+    }
+
+    fn gallery_overlays(&self, palette: ShellPalette) -> AnyElement {
+        column()
+            .gap_4()
+            .child(
+                sheet(palette)
+                    .child(label("Overlay controls", palette))
+                    .child(
+                        row()
+                            .child(self.plain_button(
+                                "gallery-dialog",
+                                "Open dialog",
+                                Action::Dialog,
+                                palette,
+                            ))
+                            .child(self.plain_button(
+                                "gallery-sheet",
+                                "Bottom sheet",
+                                Action::Sheet,
+                                palette,
+                            ))
+                            .child(self.plain_button(
+                                "gallery-menu",
+                                "\u{22ef} Menu",
+                                Action::Menu,
+                                palette,
+                            ))
+                            .child(self.plain_button(
+                                "gallery-notice",
+                                "Show notice",
+                                Action::Notice,
+                                palette,
+                            )),
+                    )
+                    .when(self.gallery.menu_open, |panel| {
+                        panel.child(row().child(self.plain_button(
+                            "gallery-menu-close",
+                            "Close menu",
+                            Action::Menu,
+                            palette,
+                        )))
+                    }),
+            )
+            .when(self.gallery.sheet_open, |page| {
+                page.child(
+                    sheet(palette)
+                        .debug_selector(|| "gallery-bottom-sheet".into())
+                        .child(label("Bottom sheet", palette))
+                        .child(row().child(self.plain_button(
+                            "gallery-sheet-close",
+                            "Close",
+                            Action::Sheet,
+                            palette,
+                        ))),
+                )
+            })
+            .child(gpui_view::spoken(
+                Role::Status,
+                self.gallery.feedback,
+                self.gallery.feedback,
+            ))
+            .into_any_element()
+    }
+
+    fn gallery_composer(&self, palette: ShellPalette) -> AnyElement {
+        let current = self.gallery.composer;
+        column()
+            .gap_4()
+            .child(
+                row().children(
+                    COMPOSER_STATES
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (name, _))| {
+                            self.gallery_button(
+                                &format!("gallery-composer-{name}"),
+                                name,
+                                Some(current == index),
+                                Action::Composer(index),
+                            )
+                        }),
+                ),
+            )
+            .child(
+                sheet(palette)
+                    .child(
+                        div()
+                            .text_color(rgb(palette.secondary_ink))
+                            .child(COMPOSER_STATES[current].1),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(self.icon_button(
+                                "gallery-composer-attach",
+                                "Show attached state",
+                                super::icons::Icon::Plus,
+                                palette,
+                                HostAction::Gallery(Action::Composer(1)),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.icon_button(
+                                        "gallery-composer-voice",
+                                        "Play voice cue",
+                                        super::icons::Icon::Microphone,
+                                        palette,
+                                        HostAction::Voice(super::voice::Action::PlayCue),
+                                    ))
+                                    .child(self.filled_button(
+                                        "gallery-composer-send",
+                                        "Send",
+                                        Action::Composer(COMPOSER_STATES.len() - 1),
+                                        palette.accent_solid,
+                                        palette.on_accent,
+                                        palette,
+                                    )),
+                            ),
                     ),
             )
+            .child(self.button(
+                "gallery-open-workspace",
+                "Open workspace",
+                None,
+                HostAction::Intent(Intent::Show(Page::Chat)),
+            ))
+            .into_any_element()
+    }
+
+    fn gallery_motion(&self, palette: ShellPalette) -> AnyElement {
+        let level: u8 = if self.gallery.high_level { 85 } else { 31 };
+        let swatches = [
+            ("mint", palette.accent_solid),
+            ("cyan", palette.info_graphic),
+            ("lilac", palette.note_graphic),
+            ("rose", palette.danger_graphic),
+        ];
+        column()
+            .gap_4()
+            .child(row().children(swatches.map(|(name, color)| {
+                sheet(palette)
+                    .flex_1()
+                    .min_w(px(140.))
+                    .child(div().h(px(50.)).w_full().rounded(px(10.)).bg(rgb(color)))
+                    .child(label(name, palette))
+            })))
             .child(
-                row().children(VIEWS.iter().enumerate().map(|(index, view)| {
-                    self.gallery_button(
-                        &format!("gallery-view-{index}"),
-                        view,
-                        Some(self.gallery.view == index),
-                        Action::View(index),
+                sheet(palette)
+                    .child(label("JETBRAINS MONO \u{b7} 12", palette))
+                    .child(div().text_size(px(34.)).child("Geist \u{b7} Heading"))
+                    .child(label("Text stays clear as the workspace updates.", palette))
+                    .child(
+                        div()
+                            .id("gallery-waveform")
+                            .debug_selector(|| "gallery-waveform".into())
+                            .role(Role::Image)
+                            .aria_label("Waveform sample")
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .h(px(20.))
+                            .w_full()
+                            .children(WAVEFORM.map(|height| {
+                                div()
+                                    .flex_1()
+                                    .h(px(height))
+                                    .rounded(px(1.))
+                                    .bg(rgb(palette.accent_solid))
+                            })),
                     )
-                })),
+                    .child(
+                        div()
+                            .h(px(8.))
+                            .w_full()
+                            .rounded(px(4.))
+                            .bg(rgb(palette.divider))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(f32::from(level) / 100.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(palette.accent_solid)),
+                            ),
+                    )
+                    .child(
+                        row().children([(false, "31%"), (true, "85%")].map(|(high, text)| {
+                            self.gallery_button(
+                                &format!("gallery-level-{text}"),
+                                text,
+                                Some(self.gallery.high_level == high),
+                                Action::Level(high),
+                            )
+                        })),
+                    ),
             )
-            .child(
-                row()
-                    .child(gpui_view::spoken(
-                        Role::Status,
-                        format!("Volume, {} percent", self.gallery.volume),
-                        format!("Volume · {}%", self.gallery.volume),
-                    ))
-                    .child(self.gallery_button("gallery-quieter", "Quieter", None, Action::Quieter))
-                    .child(self.gallery_button("gallery-louder", "Louder", None, Action::Louder)),
-            )
+            .child(self.button(
+                "gallery-motion-preferences",
+                "Motion preferences",
+                None,
+                HostAction::SettingsPage(49),
+            ))
             .into_any_element()
     }
 
@@ -453,14 +806,19 @@ mod tests {
         assert!(!gallery.working);
         assert_eq!(gallery.feedback, "Work stopped.");
 
-        for _ in 0..8 {
-            gallery.apply(Action::Louder);
-        }
+        gallery.apply(Action::Volume(120));
         assert_eq!(gallery.volume, 100);
-        for _ in 0..12 {
-            gallery.apply(Action::Quieter);
-        }
+        gallery.apply(Action::Volume(0));
         assert_eq!(gallery.volume, 0);
+
+        gallery.apply(Action::Composer(99));
+        assert_eq!(gallery.composer, 4);
+        gallery.apply(Action::Sheet);
+        assert!(gallery.sheet_open);
+        gallery.apply(Action::Sheet);
+        assert!(!gallery.sheet_open);
+        gallery.apply(Action::Level(true));
+        assert!(gallery.high_level);
 
         assert!(contact_invalid("person@"));
         assert!(!contact_invalid("person@example.com"));

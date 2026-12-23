@@ -196,6 +196,7 @@ pub(crate) struct State {
     notice: Option<(String, bool)>,
     pending: Option<(u64, Pending)>,
     pub(crate) save_dir: PathBuf,
+    interactive: bool,
 }
 
 fn downloads() -> PathBuf {
@@ -251,6 +252,7 @@ pub(crate) fn open(app: &mut App) {
         notice: None,
         pending: None,
         save_dir: downloads(),
+        interactive: false,
     }));
 }
 
@@ -895,7 +897,7 @@ impl State {
                                 } else {
                                     Entry {
                                         name: name.clone(),
-                                        meta: String::new(),
+                                        meta: file_type(&name).to_owned(),
                                         target: Target::File(FileRef {
                                             session: session_id(app),
                                             path,
@@ -928,7 +930,11 @@ impl State {
                                 )
                             } else {
                                 Entry {
-                                    meta: size_label(item["size"].as_u64()),
+                                    meta: format!(
+                                        "{} · {}",
+                                        file_type(&name),
+                                        size_label(item["size"].as_u64())
+                                    ),
                                     target: Target::File(FileRef {
                                         session: session.clone(),
                                         path: child,
@@ -1284,6 +1290,15 @@ impl State {
                 None
             }
             Key::Enter | Key::Right if self.viewer.is_none() => self.activate(app),
+            Key::Tab
+                if self
+                    .viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.meta.kind == "app result") =>
+            {
+                self.interactive = !self.interactive;
+                None
+            }
             Key::Char('o') => self.open_original(app),
             Key::Char('f') => self.open_folder(app),
             Key::Char('s') => self.copy(app),
@@ -1302,8 +1317,10 @@ impl State {
                     return (self.back(), None);
                 }
                 let level = self.stack.last().expect("the root level stays");
-                let index = first_row(level.selected, list_rows(size.1)) + row.saturating_sub(2);
-                if self.viewer.is_none() && row >= 2 && index < level.entries.len() {
+                let top = list_top(&level.place);
+                let index = first_row(level.selected, visible_rows(&level.place, size.1))
+                    + row.saturating_sub(top);
+                if self.viewer.is_none() && row >= top && index < level.entries.len() {
                     self.level().selected = index;
                     self.activate(app)
                 } else {
@@ -1434,6 +1451,36 @@ fn list_rows(height: usize) -> usize {
     height.saturating_sub(4)
 }
 
+fn list_top(place: &Place) -> usize {
+    if matches!(place, Place::Workspace(_) | Place::Folder { .. }) {
+        5
+    } else {
+        2
+    }
+}
+
+fn visible_rows(place: &Place, height: usize) -> usize {
+    list_rows(height).saturating_sub(list_top(place) - 2)
+}
+
+fn file_type(name: &str) -> &'static str {
+    match name.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("ts" | "tsx") => "TypeScript",
+        Some("js" | "jsx" | "mjs") => "JavaScript",
+        Some("rs") => "Rust",
+        Some("py") => "Python",
+        Some("css") => "CSS",
+        Some("html") => "HTML",
+        Some("md" | "mdx") => "Markdown",
+        Some("json") => "JSON",
+        Some("toml") => "TOML",
+        Some("yml" | "yaml") => "YAML",
+        Some("sh") => "Shell",
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") => "Image",
+        _ => "File",
+    }
+}
+
 fn first_row(selected: usize, rows: usize) -> usize {
     selected.saturating_sub(rows.saturating_sub(1))
 }
@@ -1528,13 +1575,36 @@ pub(crate) fn frame(app: &App, state: &State, (width, height): (usize, usize)) -
         lines[2] = row(&shown, chrome::TEXT, background, width);
         "Enter open · Esc cancel"
     } else if let Some(viewer) = &state.viewer {
-        view(app, viewer, &mut lines, width, height);
+        view(app, viewer, state.interactive, &mut lines, width, height);
+        let shelf = matches!(
+            state.stack.last().map(|level| &level.place),
+            Some(Place::Artifacts | Place::Task(_))
+        );
         if viewer.meta.kind == "app result" {
-            "↑↓ scroll · Esc back"
+            lines[2] = tabs(
+                &["Interactive", "Text"],
+                usize::from(!state.interactive),
+                width,
+            );
+            "Tab interactive/text · ↑↓ scroll · Esc back"
+        } else if shelf {
+            let selected = match viewer.meta.mime.as_str() {
+                mime if mime.starts_with("image/") => 1,
+                mime if mime.starts_with("audio/") => 2,
+                mime if mime.contains("html") => 3,
+                _ => 0,
+            };
+            lines[2] = tabs(&["Notes", "Image", "Audio", "Web"], selected, width);
+            "s download · o open · f folder · Esc artifact shelf"
+        } else if matches!(viewer.body, Body::Text(_)) {
+            "y copy code · v view changes · o open · f folder · s save copy · Esc back"
         } else {
             "↑↓ scroll · o open · f folder · s save copy · Esc back"
         }
     } else {
+        if let Some(level) = state.stack.last() {
+            path_box(&app.location.directory, &level.place, &mut lines, width);
+        }
         list(state, &mut lines, width, height);
         "Enter open · o original · f folder · s save copy · r reload · Esc back"
     };
@@ -1551,7 +1621,8 @@ fn list(state: &State, lines: &mut [Line], width: usize, height: usize) {
         return;
     };
     let background = chrome::BACKGROUND;
-    let rows = list_rows(height);
+    let top = list_top(&level.place);
+    let rows = visible_rows(&level.place, height);
     let first = first_row(level.selected, rows);
     for (offset, (index, entry)) in level
         .entries
@@ -1576,7 +1647,7 @@ fn list(state: &State, lines: &mut [Line], width: usize, height: usize) {
         );
         let gap =
             width.saturating_sub(terminal::cell_width(&name) + terminal::cell_width(&meta) + 6);
-        lines[2 + offset] = chrome::line(
+        lines[top + offset] = chrome::line(
             vec![
                 (
                     style(chrome::ACTIVE, fill, false),
@@ -1602,7 +1673,7 @@ fn list(state: &State, lines: &mut [Line], width: usize, height: usize) {
         None
     };
     if let Some((text, ink)) = status {
-        let at = (2 + level.entries.len()).min(height - 3);
+        let at = (top + level.entries.len()).min(height - 3);
         lines[at] = row(&text, ink, background, width);
     }
 }
@@ -1614,16 +1685,103 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
     )
 }
 
-fn view(app: &App, viewer: &Viewer, lines: &mut [Line], width: usize, height: usize) {
+pub(crate) fn shown_text(app: &App) -> Option<String> {
+    let Modal::Files(state) = &app.modal else {
+        return None;
+    };
+    let viewer = state
+        .viewer
+        .as_ref()
+        .filter(|viewer| state.prompt.is_none() && viewer.meta.kind != "app result")?;
+    match &viewer.body {
+        Body::Text(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn path_box(root: &str, place: &Place, lines: &mut [Line], width: usize) {
+    let path = match place {
+        Place::Workspace(path) if path.is_empty() => root.to_owned(),
+        Place::Workspace(path) => format!("{root} / {path}"),
+        Place::Folder { path, .. } => path.clone(),
+        _ => return,
+    };
+    if lines.len() < 6 {
+        return;
+    }
+    let inner = width.saturating_sub(8);
+    let shown = terminal::trim_cells(&terminal::safe(&path), inner);
+    let pad = " ".repeat(inner.saturating_sub(terminal::cell_width(&shown)));
+    let rule = "─".repeat(width.saturating_sub(6));
+    let edge = |text: String| row(&text, chrome::BORDER, chrome::BACKGROUND, width);
+    lines[1] = edge(format!("  ┌{rule}┐"));
+    lines[2] = chrome::line(
+        vec![
+            (
+                style(chrome::BORDER, chrome::BACKGROUND, false),
+                "  │ ".to_owned(),
+            ),
+            (
+                style(chrome::TEXT, chrome::BACKGROUND, false),
+                format!("{shown}{pad}"),
+            ),
+            (
+                style(chrome::BORDER, chrome::BACKGROUND, false),
+                " │".to_owned(),
+            ),
+        ],
+        width,
+        chrome::BACKGROUND,
+    );
+    lines[3] = edge(format!("  └{rule}┘"));
+}
+
+fn tabs(names: &[&str], selected: usize, width: usize) -> Line {
+    let mut spans = vec![(
+        style(chrome::SUBDUED, chrome::BACKGROUND, false),
+        "  ".to_owned(),
+    )];
+    for (index, name) in names.iter().enumerate() {
+        let ink = if index == selected {
+            style(chrome::ACTIVE, chrome::RAISED, true)
+        } else {
+            style(chrome::SUBDUED, chrome::BACKGROUND, false)
+        };
+        spans.push((ink, format!(" {name} ")));
+        spans.push((
+            style(chrome::SUBDUED, chrome::BACKGROUND, false),
+            " ".to_owned(),
+        ));
+    }
+    chrome::line(spans, width, chrome::BACKGROUND)
+}
+
+fn view(
+    app: &App,
+    viewer: &Viewer,
+    interactive: bool,
+    lines: &mut [Line],
+    width: usize,
+    height: usize,
+) {
     let background = chrome::BACKGROUND;
     let meta = &viewer.meta;
     let summary = if meta.kind == "app result" {
-        "Completed tool result".to_owned()
+        "MCP app · Completed tool result".to_owned()
     } else {
         format!("{} · {} · {}", meta.kind, meta.mime, size_label(meta.size))
     };
     lines[1] = row(&summary, chrome::SUBDUED, background, width);
     let rows = height.saturating_sub(5);
+    if interactive && meta.kind == "app result" {
+        lines[3] = row(
+            "The interactive view does not run in the terminal. Tab shows the text result.",
+            chrome::SUBDUED,
+            background,
+            width,
+        );
+        return;
+    }
     match &viewer.body {
         Body::Loading => lines[3] = row("Reading the content…", chrome::SUBDUED, background, width),
         Body::Failed(message) => {
@@ -1872,6 +2030,13 @@ mod tests {
         press(&mut app, Key::Escape);
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.draft.text(), "keep this draft");
+    }
+
+    #[test]
+    fn workspace_files_show_the_path_and_each_file_type() {
+        let mut app = app(json!([]));
+        workspace(&mut app);
+        both(&app, &["/work/app", "┌", "readme.md", "Markdown"]);
     }
 
     #[test]

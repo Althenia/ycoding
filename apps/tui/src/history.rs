@@ -142,8 +142,8 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
             Next::None
         }
         Command::Timeline => {
-            let (_, targets) = timeline(app, crate::fork::local_offset);
-            let message = targets.into_iter().next().flatten().map(|(id, _)| id);
+            let (_, targets) = timeline(app);
+            let message = targets.into_iter().rev().flatten().next().map(|(id, _)| id);
             app.history.dialog = Some(Dialog::Timeline(Select::default(), message));
             Next::None
         }
@@ -395,34 +395,50 @@ fn daybreak(app: &mut App, argument: Option<&str>) -> Next {
     }
 }
 
-fn timeline(
-    app: &App,
-    offset: impl Fn(i64) -> i64,
-) -> (Vec<SelectOption>, Vec<Option<(String, String)>>) {
+fn timeline(app: &App) -> (Vec<SelectOption>, Vec<Option<(String, String)>>) {
     let mut options = Vec::new();
     let mut targets = Vec::new();
-    for message in app.transcript.messages.iter().rev() {
-        if wire::field(message, "type") != Some("user") {
-            continue;
-        }
-        let (Some(id), Some(text)) = (wire::field(message, "id"), message["text"].as_str()) else {
-            continue;
-        };
-        let footer = message["time"]["created"]
-            .as_i64()
-            .map(|created| crate::fork::clock(created, offset(created)))
-            .unwrap_or_default();
-        options.push(option(text.replace('\n', " "), None, footer, false));
-        targets.push(Some((id.to_owned(), text.to_owned())));
-    }
-    if app.transcript.before.is_some() {
+    let partial = app.transcript.before.is_some();
+    if partial {
         options.push(option(
-            "Load older history".into(),
-            Some("Timeline lists loaded prompts"),
+            "Earlier prompts aren't loaded".into(),
+            Some("Enter loads them"),
             String::new(),
             false,
         ));
         targets.push(None);
+    }
+    let prompts = app
+        .transcript
+        .messages
+        .iter()
+        .filter(|message| wire::field(message, "type") == Some("user"))
+        .filter_map(|message| {
+            Some((
+                message,
+                wire::field(message, "id")?,
+                message["text"].as_str()?,
+            ))
+        });
+    for (at, (message, id, text)) in prompts.enumerate() {
+        let footer = message["time"]["created"]
+            .as_i64()
+            .map(|created| {
+                let offset = app
+                    .transcript
+                    .zone
+                    .unwrap_or_else(|| crate::fork::local_offset(created));
+                crate::fork::clock(created, offset)
+            })
+            .unwrap_or_default();
+        let line = text.replace('\n', " ");
+        let title = if partial {
+            line
+        } else {
+            format!("Turn {} · {line}", at + 1)
+        };
+        options.push(option(title, None, footer, false));
+        targets.push(Some((id.to_owned(), text.to_owned())));
     }
     (options, targets)
 }
@@ -527,7 +543,7 @@ fn result_options(path: &str) -> Vec<SelectOption> {
         .collect()
 }
 
-fn close_diff(app: &mut App) {
+pub(crate) fn close_diff(app: &mut App) {
     if let Some(diff) = app.history.diff.take() {
         app.history
             .diff_marks
@@ -535,7 +551,7 @@ fn close_diff(app: &mut App) {
     }
 }
 
-fn diff_notice(app: &mut App, message: &str) -> Next {
+pub(crate) fn diff_notice(app: &mut App, message: &str) -> Next {
     toast(app, Variant::Info, None, message, 3000);
     Next::None
 }
@@ -612,12 +628,26 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     };
     match dialog {
         Dialog::Timeline(mut select, message) => {
-            let (options, targets) = timeline(app, crate::fork::local_offset);
+            let (options, targets) = timeline(app);
             let view = View::new(&options, &select.filter.text());
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             follow(&mut select, &view, viewport, |at| {
                 targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
             });
+            if matches!(key, Key::Ctrl('o' | 't'))
+                && let Some((id, text)) = view
+                    .order
+                    .get(select.selected)
+                    .and_then(|at| targets[*at].clone())
+            {
+                if key == Key::Ctrl('o') {
+                    app.actions.fork = Some(crate::fork::Picker::Forking);
+                    return Next::Act(actions::Next::Act(actions::Op::Fork(Some(id), Some(text))));
+                }
+                app.sheets.unit = Some(id);
+                app.switch_view(crate::sheet::View::Timeline);
+                return Next::None;
+            }
             match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => {}
                 Outcome::Submit(index) => match targets[index].clone() {
@@ -625,7 +655,8 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                         app.history.dialog = Some(Dialog::Message(Select::default(), id, text));
                     }
                     None => {
-                        app.history.dialog = Some(Dialog::Timeline(select, None));
+                        let oldest = targets.iter().flatten().next().map(|(id, _)| id.clone());
+                        app.history.dialog = Some(Dialog::Timeline(select, oldest));
                         return Next::Act(actions::Next::Older);
                     }
                 },
@@ -1028,18 +1059,19 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
     };
     let panel = match dialog {
         Dialog::Timeline(select, message) => {
-            let (options, targets) = timeline(app, crate::fork::local_offset);
+            let (options, targets) = timeline(app);
             let select = followed(select, &options, size, |at| {
                 targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
             });
             panel(
-                "Session timeline · loaded history",
+                "Prompt map · loaded prompts",
                 &select,
                 &options,
                 size,
                 &[],
-                &[],
+                &[("Fork conversation", "ctrl+o"), ("Timeline", "ctrl+t")],
             )
+            .paged(size)
         }
         Dialog::Message(select, ..) => panel(
             "Message actions",
@@ -1100,27 +1132,8 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
     dialog::overlay(frame, panel);
 }
 
-#[cfg(test)]
-pub(crate) fn timeline_panel(
-    app: &App,
-    size: (usize, usize),
-    offset: impl Fn(i64) -> i64,
-) -> Option<Panel> {
-    let Some(Dialog::Timeline(select, message)) = &app.history.dialog else {
-        return None;
-    };
-    let (options, targets) = timeline(app, offset);
-    let select = followed(select, &options, size, |at| {
-        targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
-    });
-    Some(panel(
-        "Session timeline · loaded history",
-        &select,
-        &options,
-        size,
-        &[],
-        &[],
-    ))
+pub(crate) fn timeline_open(app: &App) -> bool {
+    matches!(app.history.dialog, Some(Dialog::Timeline(..)))
 }
 
 pub(crate) fn panel(
@@ -1464,10 +1477,7 @@ mod tests {
 
     fn render(app: &App, size: (usize, usize)) -> String {
         let mut frame = view::session_frame(app, size, "local", None, 0);
-        match timeline_panel(app, size, |_| 0) {
-            Some(panel) => dialog::overlay(&mut frame, panel),
-            None => overlay(app, &mut frame, size),
-        }
+        overlay(app, &mut frame, size);
         actions::overlay(app, &mut frame, size);
         crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
         crate::theme::apply(&mut frame, theme(app));
@@ -1513,7 +1523,7 @@ mod tests {
                 let mut app = plain();
                 slash(&mut app, name, size);
                 let label = match name {
-                    "timeline" => "Session timeline",
+                    "timeline" => "Prompt map",
                     "export" => "Export session",
                     _ => "Select theme",
                 };
@@ -1565,7 +1575,7 @@ mod tests {
             } else {
                 let label = match command {
                     "timeline" if name == "timeline-message" => "Message actions",
-                    "timeline" => "Session timeline",
+                    "timeline" => "Prompt map",
                     "variants" => "No variants available",
                     _ => "/daybreak",
                 };
@@ -1597,8 +1607,8 @@ mod tests {
             Some("msg_user_2")
         );
         let text = render(&timeline, wide);
-        assert!(text.contains("|         Session timeline · loaded history"));
-        assert!(text.contains("|         ▌  ship"), "{text}");
+        assert!(text.contains("Prompt map · loaded prompts"));
+        assert!(text.contains("|     ▌  ship"), "{text}");
         let mut themed = plain();
         slash(&mut themed, "themes", wide);
         themed.press(Key::Down, wide);
@@ -1975,7 +1985,7 @@ mod tests {
             let Some(Dialog::Timeline(select, message)) = &app.history.dialog else {
                 panic!("Timeline is open");
             };
-            let (options, targets) = timeline(app, |_| 0);
+            let (options, targets) = timeline(app);
             let select = followed(select, &options, size, |at| {
                 targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
             });
@@ -1984,13 +1994,16 @@ mod tests {
         app.press(Key::Ctrl('x'), size);
         app.press(Key::Char('g'), size);
         assert_eq!(selected(&app).as_deref(), Some("msg_user_2"));
-        app.press(Key::Down, size);
+        app.press(Key::Up, size);
         assert_eq!(selected(&app).as_deref(), Some("msg_user_1"));
         input(&mut app, "session.input.admitted", 1, "msg_user_3");
         input(&mut app, "session.input.promoted", 2, "msg_user_3");
-        let (_, targets) = timeline(&app, |_| 0);
+        let (_, targets) = timeline(&app);
         assert_eq!(
-            targets[0].as_ref().map(|(id, _)| id.as_str()),
+            targets
+                .last()
+                .and_then(Option::as_ref)
+                .map(|(id, _)| id.as_str()),
             Some("msg_user_3")
         );
         assert_eq!(selected(&app).as_deref(), Some("msg_user_1"));
@@ -2008,8 +2021,8 @@ mod tests {
         app.press(Key::Escape, size);
         app.press(Key::Ctrl('x'), size);
         app.press(Key::Char('g'), size);
-        app.press(Key::Down, size);
-        app.press(Key::Down, size);
+        app.press(Key::Up, size);
+        app.press(Key::Up, size);
         assert_eq!(selected(&app).as_deref(), Some("msg_user_1"));
         input(&mut app, "session.input.deleted", 3, "msg_user_1");
         assert_eq!(selected(&app).as_deref(), Some("msg_user_2"));
@@ -2020,12 +2033,100 @@ mod tests {
     }
 
     #[test]
+    fn prompt_map_offers_fork_and_timeline_for_the_selected_turn() {
+        let mut app = plain();
+        slash(&mut app, "timeline", (110, 50));
+        let shown = render(&app, (110, 50));
+        assert!(shown.contains("Fork conversation"), "{shown}");
+        app.press(Key::Ctrl('t'), (110, 50));
+        assert!(!timeline_open(&app));
+        assert_eq!(app.sheets.view, crate::sheet::View::Timeline);
+    }
+
+    fn mapped_selection(app: &App) -> Option<String> {
+        let Some(Dialog::Timeline(select, message)) = &app.history.dialog else {
+            panic!("Prompt map is open");
+        };
+        let (options, targets) = timeline(app);
+        let select = followed(select, &options, (110, 50), |at| {
+            targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
+        });
+        targets[select.selected].clone().map(|(id, _)| id)
+    }
+
+    fn prompt(at: i64) -> Value {
+        json!({"id": format!("msg_{at}"), "type": "user", "text": format!("Prompt {at}"),
+            "time": {"created": 1_700_000_000_000_i64 + at * 60_000}})
+    }
+
+    fn mapped(from: i64, to: i64, older: bool) -> App {
+        let mut app = plain();
+        app.transcript.zone = Some(0);
+        app.transcript.messages = (from..=to).map(prompt).collect();
+        app.transcript.before = older.then(|| "cursor_older".into());
+        slash(&mut app, "timeline", (110, 50));
+        app
+    }
+
+    #[test]
+    fn a_fully_loaded_prompt_map_numbers_turns_and_opens_on_the_newest() {
+        let app = mapped(1, 60, false);
+        assert_eq!(mapped_selection(&app).as_deref(), Some("msg_60"));
+        let shown = render(&app, (110, 50));
+        assert!(shown.contains("Turn 60 · Prompt 60"), "{shown}");
+        assert!(shown.contains("11:13 PM"), "{shown}");
+        let short = render(&mapped(1, 2, false), (110, 50));
+        let first = short.find("Turn 1 · Prompt 1").unwrap();
+        assert!(first < short.find("Turn 2 · Prompt 2").unwrap(), "{short}");
+        assert!(short.contains("10:14 PM"), "{short}");
+    }
+
+    #[test]
+    fn a_partly_loaded_prompt_map_has_times_but_no_turn_numbers() {
+        let shown = render(&mapped(3, 4, true), (110, 50));
+        let notice = shown.find("Earlier prompts aren't loaded").unwrap();
+        assert!(notice < shown.find("Prompt 3").unwrap(), "{shown}");
+        assert!(shown.contains("10:16 PM"), "{shown}");
+        assert!(!shown.contains("Turn "), "{shown}");
+    }
+
+    #[test]
+    fn loading_earlier_prompts_keeps_the_selection_and_numbers_the_turns() {
+        let size = (110, 50);
+        let mut app = mapped(3, 4, true);
+        app.press(Key::Up, size);
+        assert_eq!(mapped_selection(&app).as_deref(), Some("msg_3"));
+        app.transcript.messages = (1..=4).map(prompt).collect();
+        app.transcript.before = None;
+        assert_eq!(mapped_selection(&app).as_deref(), Some("msg_3"));
+        let shown = render(&app, size);
+        assert!(shown.contains("Turn 3 · Prompt 3"), "{shown}");
+        assert!(!shown.contains("aren't loaded"), "{shown}");
+    }
+
+    #[test]
+    fn fork_takes_the_selected_prompt_after_earlier_ones_load_above_it() {
+        let size = (110, 50);
+        let mut app = mapped(3, 4, true);
+        app.press(Key::Up, size);
+        app.transcript.messages = (1..=4).map(prompt).collect();
+        app.transcript.before = None;
+        assert_eq!(
+            app.press(Key::Ctrl('o'), size),
+            Some(actions::Op::Fork(
+                Some("msg_3".into()),
+                Some("Prompt 3".into())
+            ))
+        );
+    }
+
+    #[test]
     fn timeline_fork_from_here_forks_the_selected_message() {
         let size = (110, 50);
         let mut app = plain();
         app.press(Key::Ctrl('x'), size);
         app.press(Key::Char('g'), size);
-        app.press(Key::Down, size);
+        app.press(Key::Up, size);
         app.press(Key::Enter, size);
         assert!(
             matches!(&app.history.dialog, Some(Dialog::Message(_, id, _)) if id == "msg_user_1")

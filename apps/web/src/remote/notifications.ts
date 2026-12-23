@@ -244,7 +244,7 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
           alert("machine-offline", undefined, `ycoding-${deviceID}-offline-${item.at}`)
           continue
         }
-        if (preferences()[item.notice.category].desktop && externalAllowed(item.notice.sessionID, externalKind(item.notice.category, item.detail?.need))) {
+        if (preferences()[item.detail?.need === "failed" ? "task-failed" : item.notice.category].desktop && externalAllowed(item.notice.sessionID, externalKind(item.notice.category, item.detail?.need))) {
           const tag = `ycoding-${deviceID}-${item.notice.id}`
           rememberPresentedTag(item.notice.id, tag)
           desktop.show({ ...alertCopy(item.notice.category, item.detail), tag,

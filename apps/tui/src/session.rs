@@ -28,6 +28,7 @@ use std::{
 use ycoding_client::{Client, Error, Location, Scope};
 
 mod member_execution;
+mod tool_pages;
 
 struct JoinSet<T> {
     tasks: FuturesUnordered<compio::runtime::JoinHandle<Result<T, Aborted>>>,
@@ -140,6 +141,8 @@ enum ListNotice {
     Shells,
 }
 
+pub(crate) type Meetings = Result<Vec<(String, String)>, String>;
+
 pub(crate) struct App {
     pub location: Location,
     pub id: Option<String>,
@@ -150,6 +153,7 @@ pub(crate) struct App {
     pub(crate) presentation_time: Option<u64>,
     quit_confirmation: Option<(Instant, bool)>,
     pub recall: crate::recall::Recall,
+    pub(crate) recall_places: std::cell::RefCell<std::rc::Rc<crate::recall::Places>>,
     editor_selection: Option<Value>,
     dismissed_editor_selection: Option<EditorSelectionIdentity>,
     pub editor_sent: bool,
@@ -200,6 +204,7 @@ pub(crate) struct App {
     pub skill_catalog: Vec<Value>,
     pub branch: Option<String>,
     pub cost_ease: std::cell::Cell<Option<(f64, f64, u64)>>,
+    pub(crate) page_spots: std::cell::RefCell<Vec<crate::atelier::Hotspot>>,
     pub subagents: usize,
     pub mcp: Vec<Value>,
     pub todos: Vec<Value>,
@@ -261,6 +266,7 @@ pub(crate) struct App {
     decision_order: BTreeMap<decision::Identity, u64>,
     decision_arrivals: u64,
     pub decision_draft: Option<DecisionDraft>,
+    pub(crate) decision_page: bool,
     suppress_decision_enter_repeat: bool,
     pub(crate) collapsed_decision: Option<decision::Identity>,
     review_drafts: BTreeMap<decision::Identity, DecisionDraft>,
@@ -284,6 +290,8 @@ pub(crate) struct App {
     pub settings: crate::settings::Settings,
     pub keymap: crate::keymap::Keymap,
     pub services: crate::services::State,
+    pub(crate) side_usage: Option<Box<crate::usage::Usage>>,
+    pub(crate) side_meetings: Option<(u64, Option<Meetings>)>,
     epoch: String,
     busy: Option<Mutation>,
     priority_controls: BTreeSet<Identity>,
@@ -392,6 +400,7 @@ pub(crate) enum Modal {
     Workspaces(Box<crate::workspaces::Workspaces>),
     Usage(Box<crate::usage::Usage>),
     Service(Box<crate::services::Dialog>),
+    Tool(Box<crate::tool_page::Page>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1017,6 +1026,7 @@ enum Reply {
     ),
     ProjectBrief(u64, Result<ycoding_client::project::Brief, String>),
     RailSwarm(u64, String, String, String, Result<Value, String>),
+    RecallNewest(u64, String, Vec<Value>),
     Recall(u64, String, io::Result<crate::recall::Recall>),
     Editor(String, Result<Option<Value>, String>),
     Link(u64, io::Result<crate::services::OpenLinkOutcome>),
@@ -2762,6 +2772,7 @@ impl App {
             presentation_time: None,
             quit_confirmation: None,
             recall: crate::recall::Recall::default(),
+            recall_places: std::cell::RefCell::default(),
             editor_selection: None,
             dismissed_editor_selection: None,
             editor_sent: false,
@@ -2812,6 +2823,7 @@ impl App {
             skill_catalog: Vec::new(),
             branch: None,
             cost_ease: std::cell::Cell::new(None),
+            page_spots: std::cell::RefCell::default(),
             subagents: 0,
             mcp: Vec::new(),
             todos: Vec::new(),
@@ -2873,6 +2885,7 @@ impl App {
             decision_order: BTreeMap::new(),
             decision_arrivals: 0,
             decision_draft: None,
+            decision_page: false,
             suppress_decision_enter_repeat: false,
             collapsed_decision: None,
             review_drafts: BTreeMap::new(),
@@ -2896,6 +2909,8 @@ impl App {
             settings: crate::settings::Settings::default(),
             keymap: crate::keymap::Keymap::default(),
             services: crate::services::State::default(),
+            side_usage: None,
+            side_meetings: None,
             epoch: String::new(),
             busy: None,
             priority_controls: BTreeSet::new(),
@@ -3385,7 +3400,26 @@ impl App {
     }
 
     pub(crate) fn switch(&mut self, id: String) {
-        self.open_session(id, false);
+        self.open_session(id.clone(), false);
+        if self.switcher.managing.take().as_ref() == Some(&id) {
+            self.modal = Modal::Tool(Box::new(crate::tool_page::Page::open(
+                crate::tool_page::Kind::Manage,
+            )));
+        }
+    }
+
+    fn recall_read(&mut self, result: io::Result<crate::recall::Recall>) {
+        match result {
+            Ok(mut recall) => {
+                recall.adopt(std::mem::take(&mut self.recall.entries));
+                self.recall = recall;
+            }
+            Err(error) => {
+                self.recall.finished = true;
+                self.recall.incomplete = true;
+                self.status(format!("Recall history unavailable: {error}"), true);
+            }
+        }
     }
 
     fn open_session(&mut self, id: String, created: bool) {
@@ -4133,6 +4167,7 @@ impl App {
                 self.modal = Modal::None;
                 Action::None
             }
+            crate::operations::Outcome::Projects => self.run(Command::Projects),
             crate::operations::Outcome::Open(id) => {
                 if page.transcript.as_deref() != Some(id.as_str()) {
                     self.modal = Modal::None;
@@ -4300,13 +4335,25 @@ impl App {
     }
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
+        if key == Key::Char('y')
+            && let Some(text) = crate::files::shown_text(self)
+        {
+            self.leader = None;
+            return Action::Copy(text);
+        }
+        if key == Key::Char('v') && crate::files::shown_text(self).is_some() {
+            self.leader = None;
+            self.modal = Modal::None;
+            return self.run(Command::Diff);
+        }
         if matches!(self.modal, Modal::Files(_)) && crate::files::captures(&key) {
             self.leader = None;
             return crate::files::key(self, key, dimensions).map_or(Action::None, Action::Files);
         }
         if matches!(self.modal, Modal::Undo(_)) && crate::undo::captures(&key) {
             self.leader = None;
-            return crate::undo::key(self, key).map_or(Action::None, Action::Undo);
+            let next = crate::undo::key(self, key);
+            return self.act(next);
         }
         if let Modal::Shortcuts(state) = &self.modal
             && crate::shortcuts::captures(state, &key)
@@ -4376,6 +4423,13 @@ impl App {
             && let Some(action) = self.home_key(&key, dimensions)
         {
             return action;
+        }
+        if let Key::Click { row, col } = key {
+            let link = crate::atelier::at(&self.page_spots.borrow(), row, col).cloned();
+            if let Some(intent) = link {
+                self.modal = Modal::None;
+                return self.perform_intent(intent, dimensions);
+            }
         }
         if matches!(
             key,
@@ -5200,6 +5254,19 @@ impl App {
             return match crate::meeting::key(self, key, dimensions) {
                 crate::meeting::Next::None => Action::None,
                 crate::meeting::Next::Chat(id) => Action::Switch(id),
+                crate::meeting::Next::Recaps => {
+                    let next = crate::controls::open(self, crate::controls::Start::Recaps);
+                    self.service(next)
+                }
+                crate::meeting::Next::Ask(question) => {
+                    let kept = std::mem::replace(&mut self.draft, Editor::tracked());
+                    self.draft.paste(question, false);
+                    let action = self.submit_prompt(None);
+                    let sent = self.draft.text().is_empty();
+                    self.draft = kept;
+                    crate::meeting::asked(self, sent);
+                    action
+                }
             };
         }
         if let Key::MouseMove { row, col }
@@ -5341,6 +5408,26 @@ impl App {
             if key == Key::Ctrl('c') {
                 return Action::Quit;
             }
+            if let Some(diff) = &self.history.diff
+                && let Key::Char(letter @ ('r' | 'g')) = key
+                && self.keymap.diff_key(&key).as_ref() == Some(&key)
+            {
+                let overlay = diff.overlay_open();
+                if self.keymap.user_bound(&key) {
+                    return self.run_bound_from_diff(letter, dimensions);
+                }
+                if overlay {
+                    let _ = crate::history::key(self, Key::Escape, dimensions);
+                    return Action::None;
+                }
+                let command = if letter == 'r' {
+                    Command::Undo
+                } else {
+                    Command::Reviews
+                };
+                crate::history::close_diff(self);
+                return self.run(command);
+            }
             let next = crate::history::key(self, key, dimensions);
             return self.history(next);
         }
@@ -5389,6 +5476,21 @@ impl App {
                 }
                 if outside || view::legacy_dialog_close_hit(self, dimensions, row, col) {
                     Key::Escape
+                } else if matches!(self.modal, Modal::Decision)
+                    && let Some(link) =
+                        crate::review_dialog::layout(self, dimensions).link_at(row, col)
+                {
+                    match link {
+                        crate::review_dialog::page::Link::Requests => {
+                            self.modal = Modal::Decisions(0);
+                            return Action::None;
+                        }
+                        crate::review_dialog::page::Link::History => {
+                            self.decision_history.begin_load();
+                            self.modal = Modal::DecisionHistory(0);
+                            return Action::DecisionHistory;
+                        }
+                    }
                 } else if matches!(self.modal, Modal::Decision)
                     && self
                         .decision_draft
@@ -5505,10 +5607,13 @@ impl App {
                             .1
                             .saturating_sub(crate::atelier::bar_rows(dimensions.1));
                     let rail = crate::rail::placement(self, dimensions.0).filter(|placement| {
-                        col >= dimensions
-                            .0
-                            .saturating_sub(crate::rail::columns(*placement, dimensions.0))
-                            && body.contains(&row)
+                        let cols = crate::rail::columns(*placement, dimensions.0);
+                        let over = if crate::rail::docked_left(self, dimensions.0) {
+                            col < cols
+                        } else {
+                            col >= dimensions.0.saturating_sub(cols)
+                        };
+                        over && body.contains(&row)
                     });
                     let chat = rail
                         .is_none()
@@ -5592,7 +5697,14 @@ impl App {
                     None => return Action::None,
                 }
             }
-            Key::Click { .. } if matches!(self.modal, Modal::Swarm(_) | Modal::Update(_)) => key,
+            Key::Click { .. }
+                if matches!(
+                    self.modal,
+                    Modal::Swarm(_) | Modal::Update(_) | Modal::Answer(_)
+                ) =>
+            {
+                key
+            }
             Key::Click { .. } if crate::connect::clickable(self) => key,
             Key::Click { .. } if crate::services::clickable(self) => key,
             Key::Click { row, col } => {
@@ -5623,6 +5735,12 @@ impl App {
                             crate::rail::Target::TaskPage { older } => {
                                 crate::composer::rail_task_page(self, older)
                                     .map_or(Action::None, Action::Composer)
+                            }
+                            crate::rail::Target::Run(command) => self.run(command),
+                            crate::rail::Target::Tab(tab) => {
+                                self.rail.tab = tab;
+                                self.rail.scroll = 0;
+                                self.side_reads()
                             }
                         };
                     }
@@ -6057,6 +6175,8 @@ impl App {
                 Key::Char('U') => {
                     let (mut usage, requests) = crate::usage::Usage::open();
                     usage.enable(&self.settings);
+                    usage.quota_interval =
+                        Some(crate::services::quota_refresh_footer(&self.services));
                     self.modal = Modal::Usage(Box::new(usage));
                     Action::Usage(requests)
                 }
@@ -6205,6 +6325,15 @@ impl App {
             return match crate::switcher::key(self, key, dimensions) {
                 crate::switcher::Next::None => Action::None,
                 crate::switcher::Next::Op(op) => Action::Manage(op),
+                crate::switcher::Next::New => self.run(Command::New),
+                crate::switcher::Next::Manage(id) => {
+                    if self.id.as_ref() == Some(&id) {
+                        self.open_tool_page(crate::tool_page::Kind::Manage)
+                    } else {
+                        self.switcher.managing = Some(id.clone());
+                        Action::Switch(id)
+                    }
+                }
                 crate::switcher::Next::Submit(index) => {
                     let Modal::Sessions(select) = &self.modal else {
                         return Action::None;
@@ -6294,6 +6423,9 @@ impl App {
         if matches!(self.modal, Modal::Swarm(_)) {
             return self.swarm_key(&key, dimensions);
         }
+        if matches!(self.modal, Modal::Tool(_)) {
+            return self.tool_key(key, dimensions);
+        }
         if matches!(self.modal, Modal::Operations(_)) {
             return self.operations_key(&key);
         }
@@ -6316,6 +6448,7 @@ impl App {
             | Modal::Meeting
             | Modal::Swarm(_)
             | Modal::Operations(_)
+            | Modal::Tool(_)
             | Modal::Workspaces(_) => {
                 unreachable!()
             }
@@ -6838,6 +6971,10 @@ impl App {
                 return Action::None;
             }
             Modal::Usage(usage) => {
+                if key == Key::Char('i') && usage.on_quota() {
+                    self.modal = Modal::None;
+                    return self.run(Command::Settings);
+                }
                 let handled = usage.key(key, &self.keymap);
                 let zone = usage.take_zone();
                 let action = match handled {
@@ -6872,6 +7009,7 @@ impl App {
                         let index = *selected;
                         self.dismiss_alert(index);
                     }
+                    Key::Char('s') => return self.run(Command::Settings),
                     Key::Char('h') => {
                         self.decision_history.begin_load();
                         self.modal = Modal::DecisionHistory(0);
@@ -6928,6 +7066,9 @@ impl App {
                             .get(*selected)
                             .and_then(|item| wire::field(item, "id"))
                             .map(str::to_owned);
+                    }
+                    Key::Char('a') if !self.draft.text().is_empty() => {
+                        return self.submit_prompt(Some(Delivery::Queue));
                     }
                     Key::Char('e') => {
                         if let Some(id) = self.pending_target.clone() {
@@ -7056,6 +7197,50 @@ impl App {
         *key != Key::Ctrl('d') && self.keymap.commands(false, key).contains(&"app_exit")
     }
 
+    /// Runs what the user bound to a Diff shortcut letter, closing Diff only when it ran.
+    fn run_bound_from_diff(&mut self, letter: char, dimensions: (usize, usize)) -> Action {
+        let key = Key::Char(letter);
+        let commands = self.keymap.commands(false, &key);
+        let diff = self.history.diff.take();
+        let ran = self.bound(&commands, false, dimensions).or_else(|| {
+            let drafting = !self.draft.text().is_empty()
+                && commands
+                    .iter()
+                    .any(|name| name.starts_with("input_") || *name == "prompt_submit");
+            if !drafting {
+                return None;
+            }
+            let before = self.draft.text();
+            let action = self.edit(Key::Char(letter), dimensions);
+            if typed(&before, &self.draft.text(), letter) {
+                self.draft.edit(Key::Backspace);
+                return None;
+            }
+            Some(action)
+        });
+        if self.history.diff.is_none() {
+            self.history.diff = diff;
+            if ran.is_some() {
+                crate::history::close_diff(self);
+            }
+        }
+        ran.unwrap_or_else(|| {
+            let name = commands.first().copied().unwrap_or_default();
+            let why = if self.id.is_none() {
+                "no Session is open"
+            } else if name.starts_with("input_") && self.draft.text().is_empty() {
+                "the draft is empty"
+            } else {
+                "it is not available here"
+            };
+            crate::history::diff_notice(
+                self,
+                &format!("`{letter}` runs {name}, which cannot run now: {why}"),
+            );
+            Action::None
+        })
+    }
+
     fn bound(
         &mut self,
         commands: &[&'static str],
@@ -7081,6 +7266,19 @@ impl App {
                 "session_compact" if session && idle => self.run(Command::Compact),
                 "messages_undo" if session && idle => self.run(Command::Undo),
                 "sidebar_toggle" if session && idle => self.run(Command::Sidebar),
+                "board_classic" if session && commands.len() == 1 => {
+                    self.sheets.classic = !self.sheets.classic;
+                    Action::None
+                }
+                "board_column" if session && commands.len() == 1 => {
+                    self.sheets.column = (self.sheets.column + 1) % 3;
+                    Action::None
+                }
+                "sidebar_tab" if session => {
+                    self.rail.tab = self.rail.tab.next();
+                    self.rail.scroll = 0;
+                    self.side_reads()
+                }
                 "session_child_first" if leader && idle => self.run(Command::Subagents),
                 "session_interrupt" if leader && idle && self.transcript.running => {
                     self.interrupt_session()
@@ -7163,6 +7361,9 @@ impl App {
                 | "session_compact"
                 | "messages_undo"
                 | "sidebar_toggle"
+                | "sidebar_tab"
+                | "board_classic"
+                | "board_column"
                 | "session_child_first"
                 | "session_rename" => continue,
                 name if idle => match crate::keymap::command(name) {
@@ -7184,6 +7385,7 @@ impl App {
             Next::None => Action::None,
             Next::Answer(target) => self.open_child_answer(&target),
             Next::Switch(id) => Action::Switch(id),
+            Next::SideChats => self.open_tool_page(crate::tool_page::Kind::SideChats),
             Next::Op(op) => Action::Composer(op),
             Next::Draft(op) => Action::Drafting(op),
             Next::ProjectWrite(write) => Action::InlineProjectWrite(*write),
@@ -7745,6 +7947,7 @@ impl App {
             Command::Usage => {
                 let (mut usage, requests) = crate::usage::Usage::open();
                 usage.enable(&self.settings);
+                usage.quota_interval = Some(crate::services::quota_refresh_footer(&self.services));
                 self.modal = Modal::Usage(Box::new(usage));
                 Action::Usage(requests)
             }
@@ -7799,6 +8002,10 @@ impl App {
             }
             Command::UnitTimeline => {
                 self.switch_view(crate::sheet::View::Timeline);
+                Action::None
+            }
+            Command::BoardMore => {
+                self.sheets.classic = !self.sheets.classic;
                 Action::None
             }
             Command::BoardToggle => {
@@ -7906,6 +8113,14 @@ impl App {
                 Action::None
             }
             Command::Exit => Action::Quit,
+            Command::Tool(kind) => self.open_tool_page(kind),
+            Command::GoalSet if self.id.is_some() => {
+                self.open_tool_page(crate::tool_page::Kind::Goal)
+            }
+            Command::GoalSet => {
+                let next = crate::actions::run(self, command);
+                self.act(next)
+            }
             Command::Projects => {
                 let mut projects = crate::projects::Projects::new(self.id.clone(), epoch_millis());
                 projects.home_key = self.keymap.label("projects.home", false);
@@ -7944,7 +8159,6 @@ impl App {
             Command::Share
             | Command::Rename
             | Command::GoalToggle
-            | Command::GoalSet
             | Command::GoalStop
             | Command::Compact
             | Command::Undo
@@ -7979,6 +8193,7 @@ impl App {
             | Command::IsolatedBrowser
             | Command::Pair
             | Command::Debug
+            | Command::ComponentStates
             | Command::Dots
             | Command::KeepAwake
             | Command::RemoteToggle
@@ -7986,6 +8201,8 @@ impl App {
             | Command::MachinePairing
             | Command::Privacy
             | Command::StartSource
+            | Command::ComposerExample
+            | Command::MotionExample
             | Command::Docs => {
                 let next = crate::services::open(self, command);
                 self.service(next)
@@ -8176,7 +8393,10 @@ impl App {
             KeysAction::Voice => self.run(Command::Voice),
             KeysAction::Settings => self.run(Command::Settings),
             KeysAction::Dots => self.run(Command::DotThreads),
-            KeysAction::Monitor => self.run(Command::Status),
+            KeysAction::Monitor => match crate::services::open_monitor(self) {
+                crate::services::Next::Requests(requests) => Action::Service(requests),
+                _ => Action::None,
+            },
             KeysAction::Scrap => self.run(Command::Scrap),
             KeysAction::ToggleImages => {
                 self.toggle_graphics_mode();
@@ -8364,6 +8584,7 @@ impl App {
                 .cloned();
             if let Some(request) = request {
                 self.open_decision(request);
+                self.decision_page = true;
             }
             return Action::None;
         }
@@ -8770,6 +8991,19 @@ impl App {
         }
     }
 
+    fn side_reads(&mut self) -> Action {
+        if self.rail.tab == crate::rail::side::Tab::Sessions {
+            return Action::Service(vec![crate::controls::side_meetings(self)]);
+        }
+        if self.rail.tab != crate::rail::side::Tab::Usage {
+            return Action::None;
+        }
+        let (mut usage, requests) = crate::usage::Usage::for_side_panel();
+        usage.enable(&self.settings);
+        self.side_usage = Some(Box::new(usage));
+        Action::Usage(requests)
+    }
+
     fn follow_newest(&mut self) {
         self.sheets.pinned = false;
         self.sheets.focus = None;
@@ -8999,6 +9233,21 @@ impl App {
             }
             Intent::Gate(id, label) => self.gate_decide(&id, &label, size),
             Intent::Run(command) => self.run(command),
+            Intent::Classic => {
+                self.sheets.classic = !self.sheets.classic;
+                Action::None
+            }
+            Intent::Column(column) => {
+                self.sheets.column = column;
+                Action::None
+            }
+            Intent::Tasks(kind) => {
+                let next = self.run(Command::Running);
+                if let Modal::Operations(page) = &mut self.modal {
+                    page.filtered(kind);
+                }
+                next
+            }
             Intent::Keys(keys) => {
                 for key in keys {
                     let action = self.edit(key, size);
@@ -9144,6 +9393,11 @@ impl App {
             return Some(Action::None);
         }
         let board = crate::sheet_view::model(self);
+        if !self.sheets.classic
+            && let Some(next) = self.page_key(&board, &commands, size)
+        {
+            return Some(next);
+        }
         let focus = crate::sheet_view::focus(self, &board);
         let geometry = crate::sheet_view::geometry(
             &board,
@@ -9262,6 +9516,73 @@ impl App {
         }
     }
 
+    fn page_key(
+        &mut self,
+        board: &crate::sheet::Board,
+        commands: &[&str],
+        size: (usize, usize),
+    ) -> Option<Action> {
+        use crate::sheet::View;
+        let has = |name: &str| commands.contains(&name);
+        if let Some(gate) = board.gates.first()
+            && let Some((_, label)) = crate::sheet::gate_keys(&gate.input.actions)
+                .into_iter()
+                .find(|(binding, _)| has(binding))
+        {
+            let shown = (
+                size.0 - crate::rail::inset(self, size.0),
+                view::board_rows(self, size).len(),
+            );
+            if label != "Deny" && !crate::sheet_view::pages::readable(&gate.input, shown) {
+                return Some(Action::None);
+            }
+            return Some(self.gate_decide(&gate.input.id, &label, size));
+        }
+        let timeline = self.sheets.view == View::Timeline;
+        if !timeline && (has("board_left") || has("board_right")) {
+            let step = if has("board_right") { 1 } else { 2 };
+            self.sheets.column = (self.sheets.column + step) % 3;
+            return Some(Action::None);
+        }
+        let last = board.units.len().checked_sub(1)?;
+        let current = if timeline {
+            self.sheets.event.as_ref().map(|event| event.0.clone())
+        } else {
+            self.sheets.unit.clone()
+        }
+        .and_then(|id| board.unit_index(&id))
+        .unwrap_or(last);
+        if !timeline
+            && current == 0
+            && has("board_up")
+            && crate::composer::worker(self)
+            && let Some(parent) = wire::field(self.session_info(), "parentID")
+        {
+            return Some(Action::Switch(parent.to_owned()));
+        }
+        let next = if has("board_up") || has("board_previous") {
+            Some(current.saturating_sub(1))
+        } else if has("board_down") || has("board_next") {
+            Some((current + 1).min(last))
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            let id = board.units[next].id.clone();
+            if timeline {
+                self.sheets.event = Some((id, 0));
+            } else {
+                self.sheets.unit = Some(id);
+            }
+            return Some(Action::None);
+        }
+        if has("board_open") {
+            let key = crate::sheet::Key::Prompt(board.units[current].id.clone());
+            return Some(self.open_sheet(Some(key), board));
+        }
+        None
+    }
+
     pub(crate) fn gate_ready(&self, request: &decision::Pending) -> bool {
         self.online
             && self.busy.is_none()
@@ -9363,6 +9684,7 @@ impl App {
     }
 
     fn open_decision(&mut self, request: decision::Pending) {
+        self.decision_page = false;
         if !self
             .decision_draft
             .as_ref()
@@ -9530,7 +9852,11 @@ impl App {
                 if crate::composer::visible(self).is_none() {
                     self.collapsed_decision = Some(identity);
                 }
-                self.modal = Modal::None;
+                self.modal = if self.decision_page {
+                    Modal::Decisions(0)
+                } else {
+                    Modal::None
+                };
             }
             Key::Ctrl('o') => {
                 let current = self.decisions.iter().any(|current| draft.matches(current));
@@ -11892,8 +12218,27 @@ impl AccountingRead {
     }
 }
 
+/// Stops its reads when dropped, so a lost connection leaves none running.
+#[derive(Default)]
+struct HistoryReads(Vec<AbortHandle>);
+
+impl HistoryReads {
+    fn stop(&mut self) {
+        for read in self.0.drain(..) {
+            read.abort();
+        }
+    }
+}
+
+impl Drop for HistoryReads {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 struct LiveState {
     session_gen: u64,
+    history_reads: HistoryReads,
     location_gen: u64,
     bound_location: Location,
     frontend_specs: VecDeque<String>,
@@ -12215,6 +12560,32 @@ fn on_location_changed(
     );
 }
 
+/// Stops the reads of the Session being left, then starts the current one's.
+fn start_history_reads(
+    app: &mut App,
+    state: &mut LiveState,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+) {
+    state.history_reads.stop();
+    let Some(id) = app.id.clone() else {
+        return;
+    };
+    app.recall.finished = false;
+    app.recall.incomplete = false;
+    let session_gen = state.session_gen;
+    let (ahead, session) = (client.clone(), id.clone());
+    let client = client.clone();
+    state.history_reads.0.push(jobs.spawn(async move {
+        let rows = crate::recall::newest_rows(&ahead, &session).await;
+        Reply::RecallNewest(session_gen, session, rows)
+    }));
+    state.history_reads.0.push(jobs.spawn(async move {
+        let recall = crate::recall::load(&client, &id).await;
+        Reply::Recall(session_gen, id, recall)
+    }));
+}
+
 fn on_session_switched(
     app: &mut App,
     state: &mut LiveState,
@@ -12253,14 +12624,7 @@ fn on_session_switched(
         state.project_reads = state.project_reads.wrapping_add(1);
         state.project_read_due = true;
     }
-    if let Some(id) = app.id.clone() {
-        let client = client.clone();
-        let session_gen = state.session_gen;
-        jobs.spawn(async move {
-            let recall = crate::recall::load(&client, &id).await;
-            Reply::Recall(session_gen, id, recall)
-        });
-    }
+    start_history_reads(app, state, jobs, client);
 }
 
 async fn apply_transition(
@@ -12432,6 +12796,7 @@ impl LiveState {
     fn initial(app: &App) -> Self {
         Self {
             session_gen: 0,
+            history_reads: HistoryReads::default(),
             location_gen: 0,
             bound_location: app.location.clone(),
             frontend_specs: VecDeque::from(app.settings.frontend_manifest_specs()),
@@ -12464,6 +12829,15 @@ impl LiveState {
             project_snapshot: None,
         }
     }
+}
+
+fn typed(before: &str, after: &str, letter: char) -> bool {
+    after.len() == before.len() + letter.len_utf8()
+        && after.char_indices().any(|(at, found)| {
+            found == letter
+                && before.get(..at) == after.get(..at)
+                && before.get(at..) == after.get(at + letter.len_utf8()..)
+        })
 }
 
 fn awaiting_initial_session_snapshot(app: &App) -> bool {
@@ -12529,14 +12903,7 @@ async fn connected(
             Reply::System(crate::system::perform(&client, crate::system::startup()).await)
         });
     }
-    if let Some(id) = app.id.clone() {
-        let client = client.clone();
-        let session_gen = state.session_gen;
-        jobs.spawn(async move {
-            let recall = crate::recall::load(&client, &id).await;
-            Reply::Recall(session_gen, id, recall)
-        });
-    }
+    start_history_reads(app, &mut state, &mut jobs, client);
     if matches!(app.modal, Modal::Sessions(_)) {
         refresh_switcher(&mut state, &mut jobs, client, app, true);
     }
@@ -12957,6 +13324,7 @@ async fn connected(
         }
         if let Some(request) = crate::services::monitor_due(app) {
             service_jobs(&mut jobs, client, &app.location, vec![request]);
+            refresh_switcher(&mut state, &mut jobs, client, app, false);
         }
         if let Some(request) = crate::connect::due(app) {
             service_jobs(&mut jobs, client, &app.location, vec![request]);
@@ -14005,7 +14373,7 @@ async fn connected(
                 let visible = match &result {
                     Reply::RenderTelemetry | Reply::AttentionInitial | Reply::EditorSocketClosed => false,
                     Reply::Service(response) => !app.services.remote.unchanged(response),
-                    Reply::Usage(_) => matches!(app.modal, Modal::Usage(_)),
+                    Reply::Usage(_) => matches!(app.modal, Modal::Usage(_)) || app.side_usage.is_some(),
                     _ => true,
                 };
                 if visible { terminal.coalesce(); }
@@ -14114,14 +14482,17 @@ async fn connected(
                         if let Some(branch) = data.branch { app.branch = branch; }
                         app.catalog.settle(data.agents.is_some() && data.catalog.is_ok() && data.default.is_some(), data.default);
                         if let Some(agents) = data.agents { app.agents = agents; }
-                        match data.catalog { Ok(catalog) => { app.providers = catalog.providers; app.models = catalog.models; }, Err(error) => app.status(format!("Model catalog unavailable: {error}"), true) }
+                        match data.catalog { Ok(catalog) => { app.providers = catalog.providers; app.models = catalog.models; }, Err(error) => app.status(format!("Model catalog unavailable (draft kept · retry: Refresh models and providers): {error}"), true) }
                     }
                     Reply::Completion(location, serial, (result, references))=>app.completion_settled(location,serial,result,references),
                     Reply::ProjectBrief(read,result)=>if let Modal::Projects(projects)=&mut app.modal {
                         projects.home.settle(read,result);
                     },
+                    Reply::RecallNewest(session_gen,id,rows)=>if session_gen==state.session_gen && app.id.as_deref()==Some(id.as_str()) {
+                        for row in &rows {app.recall.event(row);}
+                    },
                     Reply::Recall(session_gen,id,result)=>if session_gen==state.session_gen && app.id.as_deref()==Some(id.as_str()) {
-                        match result {Ok(mut recall)=>{for mut event in std::mem::take(&mut app.recall.entries) {event["type"]=json!("session.recall.recorded");recall.event(&event);} app.recall=recall;},Err(error)=>app.status(format!("Recall history unavailable: {error}"),true)}
+                        app.recall_read(result);
                     },
                     Reply::Link(serial,result)=>app.link_settled(serial,result),
                     Reply::Editor(directory,result)=>{
@@ -14251,6 +14622,8 @@ async fn connected(
                             }
                             None=>{}
                         }
+                    } else if let Some(usage)=&mut app.side_usage {
+                        usage_jobs(&mut jobs,client,&app.location,usage.apply(response));
                     },
                     Reply::WorkspaceWrite(write,project,directory,result)=>crate::workspaces::settle(app,write,(&project,&directory),result),
                     Reply::Autonomy(session_gen,owner,result)=>{
@@ -15134,6 +15507,8 @@ fn home_autonomy_changes(home: &Value) -> VecDeque<Value> {
     }
     changes
 }
+
+pub(crate) mod examples;
 
 #[cfg(test)]
 mod oracle;
@@ -18127,7 +18502,7 @@ mod tests {
             uneditable_frame
                 .lines
                 .iter()
-                .any(|line| line.text.contains("s steer") && line.text.contains("d withdraw"))
+                .any(|line| line.text.contains("s send now") && line.text.contains("d withdraw"))
         );
     }
 
@@ -18667,12 +19042,12 @@ mod tests {
             let page = lines.join("\n");
             let top = if size.0 >= 110 { 7 } else { 5 };
             assert!(
-                lines[1].starts_with(" YCoding   ") && lines[1].contains("Team"),
+                lines[1].starts_with(" YCoding / Team"),
                 "the page bar names the page: {page}"
             );
             assert!(
-                !lines[1].contains("FOCUS"),
-                "a page shows no view tabs: {page}"
+                lines[2].contains("Projects") && lines[2].contains("Shells"),
+                "a page links to the pages beside the conversation: {page}"
             );
             assert!(
                 page.contains("8 sessions") && page.contains("1 waiting"),
@@ -18883,6 +19258,68 @@ mod tests {
         let settled = swarm_lines(&app, size).join("\n");
         assert!(settled.contains("No team yet"), "{settled}");
         assert!(!settled.contains("Loading team…"), "{settled}");
+    }
+
+    async fn cancelled_reads(jobs: &mut JoinSet<Reply>, count: usize) {
+        for _ in 0..count {
+            let ended = compio::time::timeout(Duration::from_secs(5), jobs.join_next()).await;
+            assert!(
+                matches!(ended, Ok(Some(Err(compio::runtime::JoinError::Cancelled)))),
+                "a history read was still running"
+            );
+        }
+    }
+
+    fn reading_session() -> App {
+        App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_left".into()),
+        )
+    }
+
+    #[compio::test]
+    async fn switching_sessions_stops_the_history_reads_of_the_one_left() {
+        let mut server = crate::feed::tests::Fixture::bind().await;
+        let (client, _runtime) = server.connect().await;
+        let mut app = reading_session();
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        on_session_switched(&mut app, &mut state, &mut jobs, &client);
+        app.id = None;
+        on_session_switched(&mut app, &mut state, &mut jobs, &client);
+        cancelled_reads(&mut jobs, 2).await;
+        assert!(jobs.is_empty());
+    }
+
+    #[compio::test]
+    async fn a_reconnect_stops_the_old_history_reads_before_new_ones_start() {
+        let mut server = crate::feed::tests::Fixture::bind().await;
+        let (client, _runtime) = server.connect().await;
+        let mut app = reading_session();
+        let mut old = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        start_history_reads(&mut app, &mut old, &mut jobs, &client);
+        drop(old);
+        cancelled_reads(&mut jobs, 2).await;
+        assert!(jobs.is_empty());
+    }
+
+    #[compio::test]
+    async fn recalls_read_earlier_are_loading_again_after_a_reconnect_or_another_session() {
+        let mut server = crate::feed::tests::Fixture::bind().await;
+        let (client, _runtime) = server.connect().await;
+        let mut app = reading_session();
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        app.recall_read(Ok(crate::recall::Recall::with_gaps(false, true)));
+        start_history_reads(&mut app, &mut state, &mut jobs, &client);
+        assert!(!app.recall.finished && !app.recall.incomplete);
+        app.recall_read(Ok(crate::recall::Recall::with_gaps(false, false)));
+        app.open_session("ses_other".into(), false);
+        assert!(!app.recall.finished);
     }
 
     #[test]
@@ -19471,7 +19908,7 @@ mod tests {
                 .map(|line| line.text)
                 .collect::<Vec<_>>()
                 .join("\n");
-            for expected in ["Meeting capture", "Start meeting capture", "Refresh"] {
+            for expected in ["New meeting", "Start meeting capture", "Refresh"] {
                 assert!(text.contains(expected), "{expected}: {text}");
             }
             assert!(matches!(app.edit(Key::Escape, size), Action::None));
@@ -25035,10 +25472,18 @@ mod tests {
             shown.contains("turn 1/2 · Add one") && shown.contains("one.txt"),
             "{shown}"
         );
-        assert!(matches!(
-            app.edit(Key::Char('y'), size),
-            Action::Clip(clip) if clip.text == "@@ -0,0 +1 @@\n+one\n"
-        ));
+        let Action::Clip(clip) = app.edit(Key::Char('y'), size) else {
+            panic!("y copies the shown patch");
+        };
+        assert_eq!(clip.text, "@@ -0,0 +1 @@\n+one\n");
+        crate::history::copied(&mut app, &clip, Ok(()));
+        let confirmed = view::frame(&app, size)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(confirmed.contains("Patch copied"), "{confirmed}");
         app.transcript.anchor = None;
         app.edit(Key::Char('c'), size);
         assert!(app.history.diff.is_none());

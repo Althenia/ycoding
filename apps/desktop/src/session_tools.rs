@@ -84,6 +84,11 @@ pub enum Action {
         model: Option<ModelChoice>,
     },
     MessageParent(String),
+    Reply {
+        session: String,
+        text: String,
+    },
+    QueueDraft(String),
     Predict {
         hint: String,
         memory: Vec<Memory>,
@@ -153,6 +158,7 @@ pub enum Output {
     Terminals(Vec<Terminal>),
     Terminal(Terminal),
     Undo(Option<UndoDraft>),
+    Staged(UndoDraft, String),
     RevertCommitted,
 }
 
@@ -263,6 +269,8 @@ impl Workspace {
                     | Action::EditorContext(_)
                     | Action::SideChat { .. }
                     | Action::MessageParent(_)
+                    | Action::Reply { .. }
+                    | Action::QueueDraft(_)
             )
         {
             return Err(WorkspaceError::NotSent(
@@ -341,6 +349,32 @@ impl Workspace {
                     "Parent message admitted for {delivery}."
                 )))
             }
+            Action::Reply { session, text } => {
+                check_input(text, 200_000, "Enter a valid reply for the side chat.")?;
+                validate_session(session)?;
+                let child = self.session_at(&lease, session).await.map_err(not_sent)?;
+                if child.item.parent_id.as_deref() != Some(id)
+                    || child.item.agent.as_deref() != Some("btw")
+                {
+                    return Err(WorkspaceError::NotSent(
+                        "Choose a side chat of this Session.",
+                    ));
+                }
+                if child.item.revert.is_some() {
+                    return Err(WorkspaceError::NotSent(
+                        "Resolve the side chat’s staged revert before sending.",
+                    ));
+                }
+                check_cancel(cancellation)?;
+                self.tool_prompt(&lease, session, text, None).await?;
+                Ok(Output::Notice("Reply sent.".into()))
+            }
+            Action::QueueDraft(text) => {
+                check_input(text, 200_000, "Write a draft in the composer first.")?;
+                check_cancel(cancellation)?;
+                self.tool_prompt(&lease, id, text, Some("queue")).await?;
+                Ok(Output::Notice("Draft queued.".into()))
+            }
             Action::Predict { hint, memory } => {
                 let mut payload =
                     json!({"memory": memory.iter().map(|scope| scope.value()).collect::<Vec<_>>()});
@@ -402,14 +436,16 @@ impl Workspace {
                     ))?;
                 check_cancel(cancellation)?;
                 let result = self.mutate(&lease, "session.revert.stage", session_scope(id), json!({"params":{"sessionID":id},"payload":{"messageID":message_id,"files":true}})).await?;
-                if text(field(&result, "data").map_err(not_confirmed)?, "messageID").ok()
-                    != Some(message_id)
-                {
+                let data = field(&result, "data").map_err(not_confirmed)?;
+                if text(data, "messageID").ok() != Some(message_id) {
                     return Err(WorkspaceError::NotConfirmed(
                         "The backend returned a different revert.",
                     ));
                 }
-                Ok(Output::Undo(Some(draft)))
+                Ok(Output::Staged(
+                    draft,
+                    ycoding_client::wording::revert_report(true, data),
+                ))
             }
             Action::CommitRevert(expected) => {
                 if record.item.revert.as_ref() != Some(expected)

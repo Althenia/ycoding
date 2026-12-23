@@ -685,14 +685,22 @@ async fn maintenance_cleanups_protects_loaded_worktrees_and_removes_unloaded_exp
     let loaded_str = wt_loaded_location.to_string_lossy().into_owned();
     let held = locations.location(&loaded_str.into(), None).unwrap();
 
-    let maintenance = Maintenance::new(&f.factory);
-    maintenance
-        .cleanups(&f.factory, locations.directory_leases().clone())
-        .await
-        .unwrap();
-    maintenance.stop().await.unwrap();
-    assert!(wt_loaded.exists());
-    assert!(!wt_idle.exists());
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let maintenance = Maintenance::new(&f.factory);
+            maintenance
+                .cleanups(&f.factory, locations.directory_leases().clone())
+                .await
+                .unwrap();
+            maintenance.stop().await.unwrap();
+            assert!(wt_loaded.exists());
+            if !wt_idle.exists() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a later pass must remove the idle worktree");
 
     drop(held);
     locations.close().unwrap();

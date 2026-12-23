@@ -27,6 +27,8 @@ pub(super) enum Action {
     Lab(super::voice_lab::Action),
     Prefer(crate::voice_audio::Persona, crate::voice_audio::Cue),
     Sample,
+    StopSample,
+    PlayCue,
     Output(Option<crate::voice_audio::OutputChoice>),
     Mute(u64, bool),
     Interrupt(u64),
@@ -62,6 +64,7 @@ pub(super) struct Voice {
     pub(super) prefs: Prefs,
     pub(super) lab: Option<super::voice_lab::LabHost>,
     pub(super) tryout: Option<super::voice_lab::Tryout>,
+    pub(super) card_allowed: Vec<(u64, crate::voice_audio::VoiceRoute)>,
     pub(super) saved: Option<(String, gpui::Task<()>)>,
     pub(super) gate: Option<(Scope, Disclosure)>,
     confirmed: Option<(u64, Destination)>,
@@ -90,6 +93,7 @@ impl Voice {
             prefs,
             lab: None,
             tryout: None,
+            card_allowed: Vec::new(),
             saved: None,
             gate: None,
             confirmed: None,
@@ -587,16 +591,9 @@ impl Desktop {
                 }
                 cx.notify();
             }
-            Action::Sample => {
-                self.voice_lab_action(super::voice_lab::Action::Open, window, cx);
-                if let Some(sample) = self.voice.prefs.voice().map(str::to_owned) {
-                    self.voice_lab_action(
-                        super::voice_lab::Action::PreviewVoice(sample),
-                        window,
-                        cx,
-                    );
-                }
-            }
+            Action::Sample => self.play_voice_card(window, cx),
+            Action::StopSample => self.stop_voice_card(cx),
+            Action::PlayCue => self.cue(crate::voice_audio::CueKind::Listen),
             Action::Prefer(persona, cue) => {
                 self.voice.prefs = preferred(&self.voice.prefs, persona, cue);
                 if self

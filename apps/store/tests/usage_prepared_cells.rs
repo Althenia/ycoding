@@ -1309,7 +1309,7 @@ fn retired_usage_cursor_rebuilds_deleted_and_new_sources_without_false_readiness
         > 0
     {}
     assert!(matches!(
-        facts::retire_batch(&client, 0, |_| Ok(u64::MAX)).unwrap(),
+        facts::retire_batch(&client, 0, None, |_| Ok(u64::MAX)).unwrap(),
         facts::Retirement::Retired(_)
     ));
     client

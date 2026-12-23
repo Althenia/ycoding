@@ -45,6 +45,7 @@ pub(crate) fn fold(
                             start: None,
                             end: None,
                             files: None,
+                            unavailable: None,
                         })
                         .start = Some(start);
                 }
@@ -79,6 +80,7 @@ pub(crate) fn fold(
                             start: Some(start),
                             end: None,
                             files: None,
+                            unavailable: None,
                         }),
                     finish: None,
                     cost: None,
@@ -463,9 +465,10 @@ fn update_assistant(
             assistant.diagnostics = (diagnostics.context_limit.is_some() || diagnostics.context_used.is_some() || diagnostics.context_breakdown.is_some() || diagnostics.provider_cache.is_some()).then_some(diagnostics);
             let end = object.optional("snapshot").map_err(record_error)?;
             let files = object.optional("files").map_err(record_error)?;
-            if end.is_some() || files.is_some() {
-                let snapshot = assistant.snapshot.get_or_insert(session_message::SnapshotRange { start: None, end: None, files: None });
-                snapshot.end = end; snapshot.files = files;
+            let unavailable: Option<ycoding_schema::LosslessString> = object.optional("snapshotUnavailable").map_err(record_error)?;
+            if end.is_some() || files.is_some() || unavailable.is_some() {
+                let snapshot = assistant.snapshot.get_or_insert(session_message::SnapshotRange { start: None, end: None, files: None, unavailable: None });
+                snapshot.end = end; snapshot.files = files; snapshot.unavailable = unavailable;
             }
         }
         Some("session.text.started") => assistant.content.push(AssistantContent::Text(session_message::AssistantText { text: "".into(), phase: object.optional("phase").map_err(record_error)?, breaks: None, time: None })),

@@ -128,7 +128,7 @@ test("management overview (#101) and skills/plugins (#105/#106) preserve vertica
 
     const overview = await page.evaluate(`(async () => {
       const root = document.querySelector('[data-management-page="101"]')
-      const art = root.querySelector('.mg-band__landscape')
+      const art = root.querySelector('.mg-band .focus-scenery__mountains')
       const artRect = art ? art.getBoundingClientRect() : null
       const bg = art ? getComputedStyle(art).backgroundImage : ''
       const urlMatch = bg.match(/url\\(["']?([^"')]+)["']?\\)/)

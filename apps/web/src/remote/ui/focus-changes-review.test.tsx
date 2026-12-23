@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { renderToString } from "solid-js/web"
 import * as context from "../context"
+import { createChangesViews } from "./focus-changes-view"
 
 const priorWindow = (globalThis as { window?: unknown }).window
 beforeAll(() => {
@@ -93,7 +94,7 @@ afterAll(async () => {
 test("FocusChanges renders changed totals, Copy diff, Open conversation, and per-file Copy action", async () => {
   const { FocusChanges } = await import("./focus-changes")
   const html = renderToString(() => FocusChanges({
-    room: { events: () => [], tab: () => "Changes", setTab: () => undefined } as never,
+    room: { events: () => [], tab: () => "Changes", setTab: () => undefined, changesView: createChangesViews() } as never,
   }))
   expect(html).toContain("2 files changed")
   expect(html).toContain("+2")
@@ -140,7 +141,7 @@ test("FocusChanges diff helpers exclude unavailable patches, compare selected fi
   ])).toBe("--- a.ts\n@@ -1 +1 @@\n-old\n+new")
 
   const html = renderToString(() => mod.FocusChanges({
-    room: { events: () => [], tab: () => "Changes", setTab: () => undefined } as never,
+    room: { events: () => [], tab: () => "Changes", setTab: () => undefined, changesView: createChangesViews() } as never,
   }))
   expect(html).toContain('data-action="inspect-file"')
   expect(html).toContain("Captured revision")

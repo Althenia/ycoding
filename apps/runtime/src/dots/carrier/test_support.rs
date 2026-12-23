@@ -137,6 +137,7 @@ impl native::Backend for Backend {
         Box::pin(async move {
             admission
                 .validate(&self.sessions, Some(&root))
+                .await
                 .map_err(|_| access::Error::Unavailable)?;
             let members =
                 crate::handlers::removal_family(&self.client, &self.sessions, &root, false)

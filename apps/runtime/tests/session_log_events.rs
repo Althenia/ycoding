@@ -35,7 +35,7 @@ use ycoding_core::{
     tools::registry::Registry,
     ycoding_schema::{
         DomainDecode, DomainEncode, JsonObject, JsonValue, LosslessString, ObjectEncoder,
-        parse_json, session, session_event, session_message,
+        parse_json, session, session_event, session_message, session_revert, stringify_json,
     },
     ycoding_store::{
         Client as Store, KeyPart,
@@ -1234,6 +1234,62 @@ fn context_occupancy_round_trips_through_existing_wire_metadata() {
     let [entry] = assistant.metadata.unwrap().entries.try_into().unwrap();
     assert_eq!(units(&entry.key), "ycoding.contextUsed");
     assert_eq!(entry.value, convert::json_to_value(&JsonValue::Number(0.0)));
+}
+
+#[test]
+fn an_undo_report_and_a_failed_capture_reason_reach_the_wire() {
+    let reason = "snapshots are turned off";
+    let id = session::Id::new("ses_undo").unwrap();
+    let record = |kind: &str, data: &str| {
+        let record = log::record(
+            &dots_entry(1, "ses_undo", kind, data),
+            &id,
+            &"source".into(),
+        );
+        decode_strict::<v5::SessionLogItem>(&record.unwrap().item.encode_to_vec())
+            .unwrap()
+            .kind
+            .unwrap()
+    };
+
+    let revert = session_revert::Revert {
+        message_id: session_message::Id::new("msg_undo").unwrap(),
+        snapshot: None,
+        files: Some(Vec::new()),
+        skipped: Some(vec![session_revert::Skipped {
+            file: "big.bin".into(),
+            reason: reason.into(),
+        }]),
+    };
+    let staged = ObjectEncoder::new()
+        .field("sessionID", &id)
+        .field("revert", &revert)
+        .finish();
+    let v5::session_log_item::Kind::Value49(item) =
+        record("session.revert.staged", &stringify_json(&staged))
+    else {
+        panic!("expected a staged revert");
+    };
+    let [kept] = item.data.revert.skipped.unwrap().items.try_into().unwrap();
+    assert_eq!(units(&kept.file), "big.bin");
+    assert_eq!(units(&kept.reason), reason);
+
+    let ended = format!(
+        r#"{{"sessionID":"ses_undo","assistantMessageID":"msg_reply","finish":"stop","cost":0,"tokens":{{"input":1,"output":1,"reasoning":0,"cache":{{"read":0,"write":0}}}},"snapshotUnavailable":"{reason}"}}"#
+    );
+    let v5::session_log_item::Kind::Value31(item) = record("session.step.ended", &ended) else {
+        panic!("expected an ended step");
+    };
+    assert_eq!(units(&item.data.snapshot_unavailable.unwrap()), reason);
+
+    let reply = session_message::Info::decode(&parse_json(&format!(r#"{{"id":"msg_reply","type":"assistant","agent":"build","model":{{"providerID":"local","id":"test"}},"time":{{"created":1}},"content":[],"snapshot":{{"unavailable":"{reason}"}}}}"#)).unwrap()).unwrap();
+    let wire = message::message(&reply).unwrap().encode_to_vec();
+    let Some(v5::session_message_info::Kind::Value8(reply)) =
+        decode_strict::<v5::SessionMessageInfo>(&wire).unwrap().kind
+    else {
+        panic!("expected assistant");
+    };
+    assert_eq!(units(&reply.snapshot.unwrap().unavailable.unwrap()), reason);
 }
 
 #[test]

@@ -318,6 +318,82 @@ impl Desktop {
         }
     }
 
+    pub(super) fn timeline_index(
+        &self,
+        line: &Timeline,
+        width: f32,
+        palette: ShellPalette,
+    ) -> AnyElement {
+        let entries = line
+            .rows
+            .iter()
+            .filter(|row| row.event == Event::Prompt)
+            .rev()
+            .map(|row| {
+                let sender = self.sender.clone();
+                let action = reading::open_event(row);
+                let title = view::safe_text(&row.title);
+                let label = format!("Open prompt: {title}");
+                crate::gpui_view::action_button_with_body(
+                    format!("atelier-timeline-index-{}", row.key),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .line_clamp(2)
+                                .text_color(rgb(palette.ink))
+                                .child(title),
+                        )
+                        .children(row.summary.as_deref().map(|summary| {
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(view::safe_text(summary))
+                        })),
+                    label,
+                    None,
+                    Rc::new(move || {
+                        let _ = sender.try_send(action.clone());
+                    }),
+                )
+                .w_full()
+                .flex_none()
+                .border_l_1()
+                .border_color(rgb(palette.accent_graphic))
+                .rounded_none()
+                .px_3()
+                .py(px(6.))
+            });
+        div()
+            .id("atelier-timeline-index")
+            .debug_selector(|| "atelier-timeline-index".into())
+            .absolute()
+            .top(px(8.))
+            .bottom(px(8.))
+            .left(px(16.))
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .overflow_y_scroll()
+            .role(Role::Group)
+            .aria_label("Timeline prompts")
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.ink))
+                    .child("Timeline"),
+            )
+            .children(entries)
+            .into_any_element()
+    }
+
     pub(super) fn atelier_chronology(
         &self,
         line: &Timeline,

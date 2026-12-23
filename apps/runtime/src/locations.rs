@@ -65,6 +65,122 @@ type Key = (LosslessString, Option<LosslessString>);
 type Reviews = Arc<Mutex<BTreeMap<session::Id, BTreeSet<guardrail::RequestId>>>>;
 const PENDING_FORMS: &str = "session/forms/clean-restart";
 
+#[derive(Default)]
+pub(crate) struct Lifecycle(RwLock<()>);
+
+struct LifecycleUse {
+    id: u64,
+    thread: String,
+    access: &'static str,
+    held: bool,
+    since: Instant,
+}
+
+static LIFECYCLE_USES: Mutex<Vec<LifecycleUse>> = Mutex::new(Vec::new());
+
+struct LifecycleEntry(u64);
+
+impl LifecycleEntry {
+    fn waiting(access: &'static str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LIFECYCLE_USES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(LifecycleUse {
+                id,
+                thread: std::thread::current()
+                    .name()
+                    .unwrap_or("unnamed")
+                    .to_owned(),
+                access,
+                held: false,
+                since: Instant::now(),
+            });
+        Self(id)
+    }
+
+    fn held(&self) {
+        if let Some(entry) = LIFECYCLE_USES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter_mut()
+            .find(|entry| entry.id == self.0)
+        {
+            entry.held = true;
+            entry.since = Instant::now();
+        }
+    }
+}
+
+impl Drop for LifecycleEntry {
+    fn drop(&mut self) {
+        LIFECYCLE_USES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|entry| entry.id != self.0);
+    }
+}
+
+pub(crate) struct LifecycleGuard<G> {
+    _guard: G,
+    _entry: LifecycleEntry,
+}
+
+impl Lifecycle {
+    pub(crate) fn read(&self) -> LifecycleGuard<std::sync::RwLockReadGuard<'_, ()>> {
+        let entry = LifecycleEntry::waiting("read");
+        let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        entry.held();
+        LifecycleGuard {
+            _guard: guard,
+            _entry: entry,
+        }
+    }
+
+    pub(crate) fn write(&self) -> LifecycleGuard<std::sync::RwLockWriteGuard<'_, ()>> {
+        let entry = LifecycleEntry::waiting("write");
+        let guard = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        entry.held();
+        LifecycleGuard {
+            _guard: guard,
+            _entry: entry,
+        }
+    }
+}
+
+pub(crate) fn lifecycle_uses() -> String {
+    const SHOWN: usize = 12;
+    let uses = match LIFECYCLE_USES.try_lock() {
+        Ok(uses) => uses,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return "unknown".into(),
+    };
+    if uses.is_empty() {
+        return "free".into();
+    }
+    let mut ordered = uses.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|entry| (!entry.held, entry.since));
+    let mut text = ordered
+        .iter()
+        .take(SHOWN)
+        .map(|entry| {
+            format!(
+                "{} {} {} {}ms",
+                entry.thread,
+                if entry.held { "holds" } else { "waits" },
+                entry.access,
+                entry.since.elapsed().as_millis()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ordered.len() > SHOWN {
+        text.push_str(&format!(", and {} more", ordered.len() - SHOWN));
+    }
+    text
+}
+
 struct Inner {
     client: Client,
     invalid_forms: RwLock<BTreeSet<session::Id>>,
@@ -80,9 +196,11 @@ struct Inner {
     standalone: Mutex<BTreeMap<session::Id, Weak<LocationServices>>>,
     initializers: Mutex<BTreeMap<Key, Weak<Mutex<()>>>>,
     async_initializers: Mutex<BTreeMap<Key, Weak<maitake_sync::Mutex<()>>>>,
-    lifecycle: RwLock<()>,
+    lifecycle: Lifecycle,
     retired: Mutex<Vec<Arc<ServiceSet>>>,
     loads: std::sync::atomic::AtomicU64,
+    rebuild_requests: std::sync::atomic::AtomicU64,
+    rebuilt: Mutex<BTreeMap<Key, u64>>,
     closed: std::sync::atomic::AtomicBool,
     usage: Mutex<BTreeMap<Key, UsageAcquisition>>,
 }
@@ -315,6 +433,27 @@ struct Project {
     directory: LosslessString,
 }
 
+pub(crate) fn directory_removed(info: &location::Info) -> bool {
+    std::fs::metadata(convert::readable(info.directory.as_lossless()))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Acquired,
+    Generation(u64),
+    Cached,
+}
+
+impl Target {
+    fn missing(self) -> Result<bool, Failure> {
+        match self {
+            Self::Acquired => Err(Failure::Unavailable("Location is not acquired".into())),
+            Self::Generation(_) | Self::Cached => Ok(false),
+        }
+    }
+}
+
 struct BuildOptions<'a> {
     directory_lease: Arc<DirectoryLease>,
     boot: bool,
@@ -366,11 +505,7 @@ impl Locations {
 
     pub(crate) fn retire_directory(&self, directory: &LosslessString) -> Result<(), Failure> {
         let directory = canonical(directory)?;
-        let _lifecycle = self
-            .0
-            .lifecycle
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self.0.lifecycle.write();
         let removed = self
             .0
             .services
@@ -476,23 +611,77 @@ impl Locations {
     ) -> Result<Project, Failure> {
         let resolved = self.resolve(directory)?;
         let snapshot = self.0.client.snapshot().map_err(unavailable)?;
-        if let Some(project) = recorded_project(&snapshot, directory, workspace)
+        let id = recorded_project(&snapshot, directory, workspace)
             .map_err(unavailable)?
-            .filter(|project| project.as_str() != Some(resolved.id.as_str()))
-        {
-            return Ok(Project {
-                directory: project_worktree(&snapshot, &project)?,
-                id: ProjectId::new(project).map_err(|_| unrepresentable())?,
-            });
-        }
-        Ok(Project {
-            directory: resolved
+            .unwrap_or_else(|| LosslessString::from(resolved.id.as_str()));
+        self.project_at(
+            &snapshot,
+            resolved,
+            ProjectId::new(id).map_err(|_| unrepresentable())?,
+        )
+    }
+
+    fn session_project(
+        &self,
+        directory: &LosslessString,
+        id: ProjectId,
+    ) -> Result<Project, Failure> {
+        let resolved = self.resolve(directory)?;
+        let snapshot = self.0.client.snapshot().map_err(unavailable)?;
+        self.project_at(&snapshot, resolved, id)
+    }
+
+    fn project_at(
+        &self,
+        snapshot: &Snapshot,
+        resolved: project_identity::Resolved,
+        id: ProjectId,
+    ) -> Result<Project, Failure> {
+        let recorded = (id.as_lossless().as_str() != Some(resolved.id.as_str()))
+            .then(|| project_worktree(snapshot, id.as_lossless()))
+            .transpose()?
+            .filter(|recorded| self.keeps_recorded(&resolved, &id, recorded));
+        let directory = match recorded {
+            Some(recorded) => recorded,
+            None => resolved
                 .directory
                 .to_str()
                 .map(LosslessString::from)
                 .ok_or_else(unrepresentable)?,
-            id: ProjectId::new(resolved.id).map_err(|_| unrepresentable())?,
-        })
+        };
+        Ok(Project { id, directory })
+    }
+
+    fn keeps_recorded(
+        &self,
+        resolved: &project_identity::Resolved,
+        id: &ProjectId,
+        recorded: &LosslessString,
+    ) -> bool {
+        let Some(vcs) = resolved.vcs.as_ref() else {
+            return true;
+        };
+        if id.as_lossless().as_str() == Some(project_identity::GLOBAL) {
+            return false;
+        }
+        let Some(recorded) = recorded
+            .as_str()
+            .and_then(|recorded| std::fs::canonicalize(recorded).ok())
+        else {
+            return false;
+        };
+        let contains = std::fs::canonicalize(&resolved.directory)
+            .is_ok_and(|checkout| checkout.starts_with(&recorded));
+        let repository = self
+            .0
+            .configuration
+            .snapshots
+            .git
+            .discover(&recorded)
+            .ok()
+            .flatten()
+            .and_then(|found| std::fs::canonicalize(found.common_directory).ok());
+        contains && repository != std::fs::canonicalize(&vcs.store).ok()
     }
 
     pub fn new(
@@ -518,9 +707,11 @@ impl Locations {
             standalone: Mutex::new(BTreeMap::new()),
             initializers: Mutex::new(BTreeMap::new()),
             async_initializers: Mutex::new(BTreeMap::new()),
-            lifecycle: RwLock::new(()),
+            lifecycle: Lifecycle::default(),
             retired: Mutex::new(Vec::new()),
             loads: std::sync::atomic::AtomicU64::new(0),
+            rebuild_requests: std::sync::atomic::AtomicU64::new(0),
+            rebuilt: Mutex::default(),
             closed: std::sync::atomic::AtomicBool::new(false),
             usage: Mutex::default(),
         }))
@@ -630,8 +821,26 @@ impl Locations {
         WeakLocations(Arc::downgrade(&self.0))
     }
 
+    #[cfg(test)]
+    pub(crate) fn rebuild_gate(&self, info: &location::Info) -> Arc<Mutex<()>> {
+        let directory = canonical(info.directory.as_lossless()).unwrap();
+        self.initializer(&(
+            directory,
+            info.workspace_id
+                .as_ref()
+                .map(|id| id.as_lossless().clone()),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebuild_requests(&self) -> u64 {
+        self.0
+            .rebuild_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn reload(&self, info: &location::Info) -> Result<(), Failure> {
-        self.replace(info, None, true).map(drop)
+        self.replace(info, Target::Acquired, true).map(drop)
     }
 
     // Replaces the generation only while `generation` is still current, so a retired
@@ -641,23 +850,21 @@ impl Locations {
         info: &location::Info,
         generation: u64,
     ) -> Result<bool, Failure> {
-        self.replace(info, Some(generation), false)
+        self.replace(info, Target::Generation(generation), false)
     }
 
-    fn replace(
-        &self,
-        info: &location::Info,
-        generation: Option<u64>,
-        force: bool,
-    ) -> Result<bool, Failure> {
+    fn replace(&self, info: &location::Info, target: Target, force: bool) -> Result<bool, Failure> {
         if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Failure::Unavailable("Location map is closed".into()));
         }
-        let _lifecycle = self
+        if !matches!(target, Target::Acquired) && directory_removed(info) {
+            return Ok(false);
+        }
+        let requested = self
             .0
-            .lifecycle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+            .rebuild_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _lifecycle = self.0.lifecycle.read();
         if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Failure::Unavailable("Location map is closed".into()));
         }
@@ -673,6 +880,21 @@ impl Locations {
         if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Failure::Unavailable("Location map is closed".into()));
         }
+        if !force
+            && self
+                .0
+                .rebuilt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .is_some_and(|started| *started > requested)
+        {
+            return Ok(false);
+        }
+        let started = self
+            .0
+            .rebuild_requests
+            .load(std::sync::atomic::Ordering::SeqCst);
         let current = self
             .0
             .services
@@ -681,19 +903,15 @@ impl Locations {
             .get(&key)
             .map(|cached| cached.services.clone());
         let Some(current) = current else {
-            return if generation.is_some() {
-                Ok(false)
-            } else {
-                Err(Failure::Unavailable("Location is not acquired".into()))
-            };
+            return target.missing();
         };
-        if generation.is_some_and(|generation| {
-            current
+        if let Target::Generation(generation) = target
+            && current
                 .production
                 .as_ref()
                 .map(|composed| composed.generation)
                 != Some(generation)
-        }) {
+        {
             return Ok(false);
         }
         let mut replacement = self.build(
@@ -722,13 +940,14 @@ impl Locations {
             drop(cache);
             drop(initializing);
             self.close_sets(vec![built])?;
-            return if generation.is_some() {
-                Ok(false)
-            } else {
-                Err(Failure::Unavailable("Location is not acquired".into()))
-            };
+            return target.missing();
         };
         let old = std::mem::replace(&mut current.services, built);
+        self.0
+            .rebuilt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), started);
         if let Some(composed) = &old.production {
             composed.stop_watch();
         }
@@ -942,11 +1161,7 @@ impl Locations {
         session: &session::Info,
         form: form::Info,
     ) -> Result<(), Failure> {
-        let _lifecycle = self
-            .0
-            .lifecycle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self.0.lifecycle.read();
         if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Failure::Unavailable("Location map is closed".into()));
         }
@@ -1036,11 +1251,7 @@ impl Locations {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        let lifecycle = self
-            .0
-            .lifecycle
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let lifecycle = self.0.lifecycle.write();
         let cache = std::mem::take(
             &mut *self
                 .0
@@ -1138,13 +1349,7 @@ impl Locations {
                 .workspace_id
                 .as_ref()
                 .map(WorkspaceId::as_lossless),
-            |_| {
-                let snapshot = self.0.client.snapshot().map_err(unavailable)?;
-                Ok(Project {
-                    directory: project_worktree(&snapshot, info.project_id.as_lossless())?,
-                    id: info.project_id.clone(),
-                })
-            },
+            |directory| self.session_project(directory, info.project_id.clone()),
         )?;
         Ok((info, services))
     }
@@ -1204,12 +1409,8 @@ impl Locations {
         let locations = self.clone();
         let project_id = info.project_id.clone();
         let services = ycoding_core::exec::spawn_blocking(move || {
-            locations.acquire(&directory, workspace.as_ref(), |_| {
-                let snapshot = locations.0.client.snapshot().map_err(unavailable)?;
-                Ok(Project {
-                    directory: project_worktree(&snapshot, project_id.as_lossless())?,
-                    id: project_id,
-                })
+            locations.acquire(&directory, workspace.as_ref(), |directory| {
+                locations.session_project(directory, project_id)
             })
         })
         .await
@@ -1295,11 +1496,7 @@ impl Locations {
         &self,
         info: &session::Info,
     ) -> Result<Arc<LocationServices>, Failure> {
-        let _lifecycle = self
-            .0
-            .lifecycle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self.0.lifecycle.read();
         if self.0.closed.load(std::sync::atomic::Ordering::Acquire)
             || info.scope != ycoding_core::ycoding_schema::session_scope::Scope::Standalone
         {
@@ -1572,11 +1769,7 @@ impl Locations {
         if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Failure::Unavailable("Location map is closed".into()));
         }
-        let _lifecycle = self
-            .0
-            .lifecycle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self.0.lifecycle.read();
         if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Failure::Unavailable("Location map is closed".into()));
         }
@@ -1986,17 +2179,12 @@ impl Locations {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .filter_map(|cached| {
-                cached
-                    .services
-                    .production
-                    .as_ref()
-                    .map(|composed| (cached.services.info.clone(), composed.generation))
-            })
+            .filter(|cached| cached.services.production.is_some())
+            .map(|cached| cached.services.info.clone())
             .collect::<Vec<_>>();
         let mut failure = None;
-        for (info, generation) in current {
-            if let Err(error) = self.reload_generation(&info, generation) {
+        for info in current {
+            if let Err(error) = self.replace(&info, Target::Cached, false) {
                 failure.get_or_insert(error);
             }
         }
@@ -2023,6 +2211,7 @@ impl Locations {
             let mut failure = None;
             for set in locations.current_sets() {
                 if set.production.is_some()
+                    && !directory_removed(&set.info)
                     && let Err(error) = locations.reload(&set.info)
                 {
                     failure.get_or_insert(error);
@@ -2510,11 +2699,7 @@ impl Locations {
         if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
-        let _lifecycle = self
-            .0
-            .lifecycle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self.0.lifecycle.read();
         let initializer = self.initializer(&key);
         let initializing = initializer.lock().unwrap_or_else(PoisonError::into_inner);
         let (removed, restored) = {

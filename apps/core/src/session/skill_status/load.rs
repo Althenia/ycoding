@@ -1,4 +1,5 @@
 use super::status::{finish, with_instructions};
+use crate::session::index::{RECOVERY_POLL, RecoveryWait, is_recovering};
 use crate::session::{
     context_manifest,
     cow_btree::CowBTreeMap,
@@ -43,11 +44,41 @@ impl Service {
         id: &session::Id,
         instruction_keys: &[instruction::Key],
     ) -> Result<Vec<Info>, Error> {
-        INDEXES.attach(&self.client).ready().await?;
-        let service = self.clone();
-        let id = id.clone();
-        let keys = instruction_keys.to_vec();
-        crate::session::read_pipeline::read_rows(move || service.skills(&id, &keys)).await
+        let mut wait = RecoveryWait::new();
+        loop {
+            let service = self.clone();
+            let id = id.clone();
+            let keys = instruction_keys.to_vec();
+            let read = match INDEXES.attach(&self.client).ready().await {
+                Ok(_) => {
+                    crate::session::read_pipeline::read_rows(move || service.skills(&id, &keys))
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            match read {
+                Err(error) if is_recovering(&error) && wait.progressing() => {
+                    crate::exec::sleep(RECOVERY_POLL).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    pub(in crate::session) fn skills_once_recovered(
+        &self,
+        id: &session::Id,
+        instruction_keys: &[instruction::Key],
+    ) -> Result<Vec<Info>, Error> {
+        let mut wait = RecoveryWait::new();
+        loop {
+            match self.skills(id, instruction_keys) {
+                Err(error) if is_recovering(&error) && wait.progressing() => {
+                    std::thread::sleep(RECOVERY_POLL);
+                }
+                result => return result,
+            }
+        }
     }
 
     pub fn skills(

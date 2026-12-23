@@ -22,7 +22,7 @@ cd ../ycoding-fix-scroll-state
 - Branch names are at most three words joined by hyphens, with no slashes or type prefixes: `session-recovery`, `fix-scroll-state`.
 - Record the base commit (`git rev-parse HEAD`) in your pull request.
 - Before integrating, rebase onto the current `origin/main` and rerun the checks your change invalidates. Remove the worktree with `git worktree remove <path>` after the branch has merged.
-- All worktrees of one repository share its repository memory and Harness² revisions, because both are keyed by the Git common directory. A running managed runtime is also shared; do not start a second one for a worktree.
+- All worktrees of one repository share its repository memory and Harness² lessons, because both are keyed by the Git common directory. A running managed runtime is also shared; do not start a second one for a worktree.
 
 ## Setup
 

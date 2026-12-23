@@ -454,7 +454,7 @@ function RemotePathPickerModal(props: {
           <button
             type="button"
             class="button button--primary button--small"
-            disabled={!activeTarget() || busy()}
+            disabled={!activeTarget() || busy() || (!selected() && listingQuery().isFetching)}
             onClick={() => void confirm()}
           >
             {confirmText()}

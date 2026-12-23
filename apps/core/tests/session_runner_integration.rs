@@ -119,6 +119,7 @@ async fn delegation_restores_parent_memory_only_with_current_child_permission() 
                     items,
                     elapsed_ms: 0,
                     budget: None,
+                    abstention: None,
                 },
                 now,
             )
@@ -166,6 +167,7 @@ async fn delegation_restores_parent_memory_only_with_current_child_permission() 
                     configuration: None,
                     input_limit: 4096,
                     automatic_budget,
+                    memory_budget: automatic_budget,
                 },
             )
             .await
@@ -363,6 +365,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
             items: vec![item, skill_item],
             elapsed_ms: 0,
             budget: None,
+            abstention: None,
         },
         1,
     )
@@ -568,6 +571,7 @@ async fn delegated_skill_replay_yields_to_a_completed_local_load() {
             items: vec![memory_item, item],
             elapsed_ms: 0,
             budget: None,
+            abstention: None,
         },
         1,
     )
@@ -900,6 +904,17 @@ fn local_sources(
     clock: Arc<dyn ycoding_core::session::runner::Clock>,
     instructions: Vec<ycoding_core::instructions::Source>,
 ) -> Local {
+    local_services(
+        store,
+        catalog_at(endpoint),
+        vec![agent::empty("build".into())],
+        registry,
+        clock,
+        instructions,
+    )
+}
+
+fn catalog_at(endpoint: &str) -> Catalog {
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
@@ -910,14 +925,111 @@ fn local_sources(
         .unwrap(),
     );
     catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
-    local_services(
-        store,
-        catalog,
-        vec![agent::empty("build".into())],
-        registry,
-        clock,
-        instructions,
-    )
+    catalog
+}
+
+struct SnapshotsWaitingForTheRuntime {
+    released: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    captures: std::sync::atomic::AtomicUsize,
+    starved: std::sync::atomic::AtomicBool,
+}
+
+impl ycoding_core::session::revert::Snapshots for SnapshotsWaitingForTheRuntime {
+    fn capture(&self) -> Option<ycoding_schema::snapshot::Id> {
+        self.captures
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .released
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_err()
+        {
+            self.starved
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        None
+    }
+
+    fn files(
+        &self,
+        _from: &ycoding_schema::snapshot::Id,
+        _to: &ycoding_schema::snapshot::Id,
+    ) -> Result<
+        Vec<ycoding_schema::schema::RelativePath>,
+        ycoding_core::session::revert::SnapshotFailure,
+    > {
+        Ok(Vec::new())
+    }
+
+    fn diff(
+        &self,
+        _from: &ycoding_schema::snapshot::Id,
+        _to: &ycoding_schema::snapshot::Id,
+        _paths: &[ycoding_schema::schema::RelativePath],
+    ) -> Result<Vec<ycoding_schema::file_diff::Info>, ycoding_core::session::revert::SnapshotFailure>
+    {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _files: &[(
+            ycoding_schema::schema::RelativePath,
+            ycoding_schema::snapshot::Id,
+        )],
+    ) -> Result<(), ycoding_core::session::revert::SnapshotFailure> {
+        Ok(())
+    }
+}
+
+#[compio::test]
+async fn a_snapshot_being_taken_leaves_the_runtime_free_to_run_other_work() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    admit(&service).await;
+    let (tools, _registration) = admitting_echo(&store, Vec::new());
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
+    let (release, released) = std::sync::mpsc::sync_channel(0);
+    let snapshots = Arc::new(SnapshotsWaitingForTheRuntime {
+        released: std::sync::Mutex::new(released),
+        captures: std::sync::atomic::AtomicUsize::new(0),
+        starved: std::sync::atomic::AtomicBool::new(false),
+    });
+    let coordinator = Coordinator::new(Arc::new(Local::new(Services {
+        snapshots: Some(snapshots.clone()),
+        ..fixture_services(
+            &store,
+            catalog_at(&endpoint),
+            vec![agent::empty("build".into())],
+            tools,
+            Arc::new(WallClock),
+            Vec::new(),
+        )
+    })));
+    let finished = std::cell::Cell::new(false);
+
+    let run = async {
+        coordinator.run(&id).await.unwrap();
+        finished.set(true);
+    };
+    let release_from_the_runtime = async {
+        while !finished.get() {
+            compio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let _ = release.try_send(());
+        }
+    };
+    futures_util::future::join(run, release_from_the_runtime).await;
+
+    assert!(snapshots.captures.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert!(
+        !snapshots.starved.load(std::sync::atomic::Ordering::SeqCst),
+        "a snapshot was taken on the runtime's own thread"
+    );
+    assert_eq!(requests.len(), 1);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
 }
 
 fn local_services(
@@ -4218,12 +4330,12 @@ async fn clean_stream_end_without_terminal_uses_text_only_recovery() {
 }
 
 #[compio::test]
-async fn quiet_handback_and_team_view_do_not_request_a_second_answer() {
+async fn a_silent_handback_and_team_view_wake_ends_with_text() {
     let store = support::store();
     let service = Service::new(store.client());
     let id = session::Id::new("ses_one").unwrap();
     admit(&service).await;
-    let (endpoint, requests, server) = server(vec![TEXT, METERED_STOP, REASONING_STOP, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, METERED_STOP, TEXT]).await;
     let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
     let coordinator = Coordinator::new(Arc::new(local_clock(
         &store,
@@ -4239,46 +4351,17 @@ async fn quiet_handback_and_team_view_do_not_request_a_second_answer() {
     assert!(
         body.contains("Answer") && body.contains("Observation A") && body.contains("Observation B")
     );
-    let history = assistants(&service);
-    assert_eq!(
-        history.len(),
-        2,
-        "a notification-only Stop needs no recovery"
-    );
-    assert!(history[1].error.is_none());
-    assert!(matches!(
-        history[1].content.as_slice(),
-        [session_message::AssistantContent::Reasoning(_)]
-    ));
-    assert!(requests.try_recv().is_err());
-    let rows = provider_requests(&store);
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1].tokens.domain().unwrap().output.get(), 2.0);
-    let steps = event_types(&store)
-        .into_iter()
-        .filter(|kind| kind.starts_with("session.step."))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        steps,
-        [
-            "session.step.started.1",
-            "session.step.ended.1",
-            "session.step.started.1",
-            "session.step.ended.1"
-        ]
-    );
-    admit_input(&service, "next", "Continue", "steer").await;
-    coordinator.run(&id).await.unwrap();
-    assert_eq!(*delays.lock().unwrap(), vec![1_000]);
-    assert_eq!(assistants(&service).len(), 4);
-    assert!(requests.try_recv().is_ok());
     let recovery = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
-    assert!(
-        !recovery.contains("hidden thought")
-            && !recovery.contains("Thinking")
-            && !recovery.contains(RECOVERY_REQUEST)
-    );
+    assert!(recovery.contains("previous response was empty"));
+    assert!(!recovery.contains("hidden thought"));
+    assert!(requests.try_recv().is_err());
+    assert_eq!(*delays.lock().unwrap(), vec![1_000]);
+    assert_eq!(assistants(&service).len(), 3);
+    assert_eq!(answers(&service), 2);
     assert!(last_assistant(&service).error.is_none());
+    let rows = provider_requests(&store);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].tokens.domain().unwrap().output.get(), 2.0);
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }
@@ -4316,7 +4399,7 @@ async fn admit_handback_pair(service: &Service) {
 }
 
 #[compio::test]
-async fn quiet_handback_cannot_hide_co_promoted_user_failure_even_with_active_work() {
+async fn an_always_silent_model_leaves_one_visible_cause_after_a_handback_with_active_work() {
     let store = support::store();
     let service = Service::new(store.client());
     let id = session::Id::new("ses_one").unwrap();
@@ -4350,13 +4433,14 @@ async fn quiet_handback_cannot_hide_co_promoted_user_failure_even_with_active_wo
     let history = assistants(&service);
     assert_eq!(history.len(), 5);
     assert_recovery_failure(&history[4], NO_ANSWER_AFTER_RECOVERY);
+    assert_eq!(count(&event_types(&store), "session.step.failed"), 1);
     assert_eq!(history[1].model, history[4].model);
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }
 
 #[compio::test]
-async fn quiet_wait_never_masks_actionable_notifications_or_permanent_errors() {
+async fn actionable_notifications_recover_and_permanent_errors_are_not_retried() {
     const FILTERED: &str = "data: {\"id\":\"blocked\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n";
     let store = support::store();
     let service = Service::new(store.client());
@@ -4390,17 +4474,12 @@ async fn quiet_wait_never_masks_actionable_notifications_or_permanent_errors() {
 }
 
 #[compio::test]
-async fn internal_tool_follow_up_waits_only_for_owned_active_work() {
+async fn a_silent_tool_follow_up_ends_with_text_while_owned_work_runs() {
     use ycoding_core::{
         job,
         tools::builtin::shell::{Job, JobShells, Jobs},
     };
-    for (state, background, expected) in [
-        ("running", 1, 2),
-        ("shell", 1, 2),
-        ("completed", 1, 2),
-        ("completed", 0, 3),
-    ] {
+    for state in ["running", "shell", "completed"] {
         let store = support::store();
         let service = Service::new(store.client());
         let id = session::Id::new("ses_one").unwrap();
@@ -4418,35 +4497,120 @@ async fn internal_tool_follow_up_waits_only_for_owned_active_work() {
             command: "echo done".into(),
         });
         if state != "shell" {
-            let mut task = child_task(state, 1);
-            task.background = background;
             store
-                .submit(move |tx| ycoding_store::session::TaskTable::insert(tx, &task))
+                .submit(move |tx| {
+                    ycoding_store::session::TaskTable::insert(tx, &child_task(state, 1))
+                })
                 .unwrap()
                 .await
                 .unwrap();
         }
         admit_completion(&service, "notice").await;
         let (tools, _registration) = admitting_echo(&store, Vec::new());
-        let (endpoint, requests, server) =
-            server([TOOL, REASONING_STOP, TEXT][..expected].to_vec()).await;
+        let (endpoint, requests, server) = server(vec![TOOL, REASONING_STOP, TEXT]).await;
         let coordinator = Coordinator::new(Arc::new(
             local(&store, &endpoint, tools).with_shell_jobs(jobs),
         ));
         coordinator.run(&id).await.unwrap();
-        assert_eq!(requests.len(), expected, "{state} background {background}");
-        assert_eq!(answers(&service), expected - 2);
-        assert_eq!(
-            event_types(&store)
-                .iter()
-                .filter(|kind| *kind == "session.tool.success.1")
-                .count(),
-            1
-        );
+        assert_eq!(requests.len(), 3, "{state}");
+        assert_eq!(answers(&service), 1);
+        assert_eq!(count(&event_types(&store), "session.tool.success"), 1);
         assert!(last_assistant(&service).error.is_none());
         server.await.unwrap();
         coordinator.shutdown().await.unwrap();
     }
+}
+
+#[compio::test]
+async fn a_run_that_meets_a_rebuilding_index_waits_and_calls_the_provider_once_per_step() {
+    use ycoding_core::{
+        job, session::index::SessionIndex, tools::builtin::shell::JobShells,
+        ycoding_store::analytics::facts,
+    };
+    let store = support::store();
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let id = session::Id::new("ses_one").unwrap();
+    let index = SessionIndex::for_client(&client);
+    while index.recover_if_needed(&client).unwrap().more {}
+    for n in 0..300 {
+        store
+            .submit(move |tx| {
+                use ycoding_store::{TableSpec, session::SessionTable};
+                let key =
+                    ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"ses_one".into())]);
+                let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                row.id = format!("ses_bulk_{n}").into();
+                SessionTable::put(tx, &row)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    while ycoding_store::workspace_view::consume(&client)
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+    while ycoding_store::usage_cells::consume(&client)
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+    while let facts::Retirement::Retired(_) =
+        facts::retire_batch(&client, 1, None, |_| Ok(u64::MAX)).unwrap()
+    {}
+    admit_completion(&service, "notice").await;
+    let jobs = job::Jobs::new();
+    let _shells = JobShells::new(jobs.clone(), Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let (tools, _registration) = admitting_echo(&store, Vec::new());
+    let (endpoint, requests, server) = server(vec![TOOL, REASONING_STOP, TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(
+        local(&store, &endpoint, tools).with_shell_jobs(jobs),
+    ));
+
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let rebuild = {
+        let index = index.clone();
+        let client = client.clone();
+        std::thread::spawn(move || {
+            let observed = index.clone();
+            let waited = std::cell::Cell::new(false);
+            let progress: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+                if observed.is_degraded() && !waited.replace(true) {
+                    held.send(()).unwrap();
+                    released
+                        .recv_timeout(std::time::Duration::from_secs(20))
+                        .unwrap();
+                }
+            });
+            index.recover_if_needed_observed(&client, progress).unwrap();
+        })
+    };
+    holding
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the rebuild never held the index");
+
+    let release_later = async {
+        compio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            requests.len(),
+            0,
+            "a provider call was sent while the index rebuilt"
+        );
+        release.send(()).unwrap();
+    };
+    let (run, ()) = futures_util::future::join(coordinator.run(&id), release_later).await;
+    run.unwrap();
+
+    rebuild.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(last_assistant(&service).error.is_none());
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
 }
 
 #[compio::test]
@@ -4552,62 +4716,7 @@ fn answers(service: &Service) -> usize {
 }
 
 #[compio::test]
-async fn user_reply_precedes_the_last_child_shell_settlement_and_internal_wait_is_quiet() {
-    use ycoding_core::{
-        job,
-        tools::builtin::shell::{Job, JobShells, Jobs},
-    };
-    let store = support::store();
-    let service = Service::new(store.client());
-    let id = session::Id::new("ses_one").unwrap();
-    let jobs = job::Jobs::new();
-    let shells = JobShells::new(jobs.clone(), Arc::new(|_, _| Box::pin(async { Ok(()) })));
-    let lease = shells.background(&Job {
-        session_id: session::Id::new("ses_two").unwrap(),
-        shell_id: "shl_child".into(),
-        call_id: "call_child".into(),
-        command: "sleep 1".into(),
-    });
-    store
-        .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("completed", 1)))
-        .unwrap()
-        .await
-        .unwrap();
-    admit(&service).await;
-    let (tools, _registration) = admitting_echo(&store, Vec::new());
-    let (endpoint, requests, server) =
-        server(vec![TOOL, REASONING_STOP, TEXT, REASONING_STOP, TEXT]).await;
-    let waiting = Coordinator::new(Arc::new(
-        local(&store, &endpoint, tools).with_shell_jobs(jobs.clone()),
-    ));
-    waiting.run(&id).await.unwrap();
-    assert_eq!(requests.len(), 3, "the user still needs a reply");
-    assert_eq!(answers(&service), 1);
-    admit_completion(&service, "intermediate").await;
-    waiting.run(&id).await.unwrap();
-    assert_eq!(
-        requests.len(),
-        4,
-        "the child's shell keeps the internal wake quiet"
-    );
-    assert_eq!(answers(&service), 1);
-    assert!(last_assistant(&service).error.is_none());
-    waiting.shutdown().await.unwrap();
-    drop(lease);
-    drop(shells);
-    admit_completion(&service, "final").await;
-    let settled = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
-    settled.run(&id).await.unwrap();
-    assert_eq!(requests.len(), 5);
-    assert_eq!(answers(&service), 2);
-    assert!(last_assistant(&service).error.is_none());
-    server.await.unwrap();
-    settled.shutdown().await.unwrap();
-}
-
-#[compio::test]
-async fn completion_only_wake_is_quiet_while_siblings_run_and_the_last_completion_gets_the_answer()
-{
+async fn a_silent_completion_wake_ends_with_text_while_siblings_run() {
     let store = support::store();
     let service = Service::new(store.client());
     let id = session::Id::new("ses_one").unwrap();
@@ -4623,20 +4732,114 @@ async fn completion_only_wake_is_quiet_while_siblings_run_and_the_last_completio
         .unwrap();
     admit_completion(&service, "first").await;
     coordinator.run(&id).await.unwrap();
-    assert_eq!(requests.len(), 2, "a sibling is still running");
-    assert_eq!(assistants(&service).len(), 2);
-    assert!(last_assistant(&service).error.is_none());
-    store
-        .submit(|tx| ycoding_store::session::TaskTable::put(tx, &child_task("completed", 2)))
-        .unwrap()
-        .await
-        .unwrap();
-    admit_completion(&service, "last").await;
-    coordinator.run(&id).await.unwrap();
     assert_eq!(requests.len(), 3);
-    assert_eq!(assistants(&service).len(), 3);
     assert_eq!(answers(&service), 2);
     assert!(last_assistant(&service).error.is_none());
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn text_before_a_provider_tool_is_not_the_answer() {
+    const SEARCH_THEN_SILENT: &str = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_note\",\"output_index\":0,\"content_index\":0,\"delta\":\"Looking that up\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_note\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Looking that up\"}]}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_one\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"fixture\"}}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_search\",\"status\":\"completed\",\"output\":[]}}\n\n",
+    );
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![SEARCH_THEN_SILENT, RESPONSES]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local(
+        &store, &endpoint, "fixture", "gpt-5.5",
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(requests.len(), 2);
+    let history = assistants(&service);
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|assistant| assistant.error.is_none()));
+    assert!(history[1].content.iter().any(|part| matches!(
+        part,
+        ycoding_schema::session_message::AssistantContent::Text(_)
+    )));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_reply_the_provider_leaves_open_is_followed_up_at_most_three_times() {
+    const OPEN: &str = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_open\",\"output_index\":0,\"content_index\":0,\"delta\":\"Checking that now\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_open\",\"status\":\"completed\",\"end_turn\":false,\"output\":[]}}\n\n",
+    );
+    for (replies, expected) in [
+        (vec![OPEN, RESPONSES], 2),
+        (vec![OPEN, OPEN, OPEN, OPEN], 4),
+    ] {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, requests, server) = server(replies).await;
+        let coordinator = Coordinator::new(Arc::new(responses_local(
+            &store, &endpoint, "fixture", "gpt-5.5",
+        )));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(requests.len(), expected);
+        let history = assistants(&service);
+        assert_eq!(history.len(), expected);
+        assert!(history.iter().all(|assistant| assistant.error.is_none()));
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn tool_calls_at_the_step_limit_are_rejected_and_end_with_one_visible_cause() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (registry, _registration) = admitting_echo(&store, Vec::new());
+    let mut build = agent::empty("build".into());
+    build.steps = Some(ycoding_schema::schema::PositiveInt::new(2).unwrap());
+    let (endpoint, requests, server) = server(vec![TOOL; 5]).await;
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(include_str!(
+                "fixtures/model-catalog/models-dev-reasoning.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_services(
+        &store,
+        catalog,
+        vec![build],
+        registry,
+        Arc::new(ImmediateClock(delays.clone())),
+        Vec::new(),
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+    let events = event_types(&store);
+    assert_eq!(count(&events, "session.tool.success"), 1);
+    assert_eq!(count(&events, "session.step.failed"), 1);
+    assert_recovery_failure(&last_assistant(&service), REJECTED_TOOL_AFTER_RECOVERY);
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }
@@ -5074,6 +5277,7 @@ async fn text_only_recovery_keeps_tool_definitions_on_responses_routes() {
     coordinator.shutdown().await.unwrap();
 }
 
+const REJECTED_TOOL_AFTER_RECOVERY: &str = "The provider tried to call a tool while recovering the answer after 4 attempts. No local tool was run. Check any tool results above before retrying; earlier actions may have completed.";
 const RECOVERY_TOOLS_DISABLED: &str = "Tools are disabled for terminal response recovery";
 const NO_ANSWER_AFTER_RECOVERY: &str = "The model returned an empty response after 4 attempts. Check any tool results above before retrying; earlier actions may have completed.";
 const UNKNOWN_FINISH_AFTER_RECOVERY: &str = "The provider did not confirm completion with a recognized finish reason after 4 attempts. Check any tool results above before retrying; earlier actions may have completed.";
@@ -9792,7 +9996,7 @@ async fn recall_tool_rounds_record_once_and_carry_the_recall_once_per_request() 
         "\"elapsedMs\":",
         "\"injectedTokens\":",
         "\"items\":[",
-        "\"budgetTokens\":2048",
+        "\"budgetTokens\":768",
     ] {
         assert!(recalls[0].contains(field), "{field}: {}", recalls[0]);
     }
@@ -9853,9 +10057,15 @@ async fn recall_replays_the_original_user_reference_in_place_after_tools_and_a_n
         assert!(!request.to_string().contains(RECALL_REVISED));
     }
     let recalls = f.recalls();
-    assert_eq!(recalls.len(), 1, "{recalls:?}");
+    assert_eq!(recalls.len(), 2, "{recalls:?}");
     assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 1);
     assert!(!recalls[0].contains(RECALL_PHRASE));
+    assert!(
+        recalls[1].contains(r#""outcome":"abstained""#)
+            && recalls[1].contains(r#""abstention":"no_match""#),
+        "{}",
+        recalls[1]
+    );
     f.finish(reopened).await;
 }
 
@@ -9875,7 +10085,7 @@ async fn historical_recall_keeps_its_position_and_counts_against_the_automatic_l
                 id,
                 &format!(
                     "---\ntype: Decision\n---\n{phrase}\n\n{}\n",
-                    filler.repeat(650)
+                    filler.repeat(260)
                 ),
                 None,
                 false,
@@ -10030,6 +10240,7 @@ async fn delegation_replay_rechecks_child_authority_and_original_parent() {
             items: vec![item],
             elapsed_ms: 0,
             budget: None,
+            abstention: None,
         },
         1,
     )
@@ -10139,6 +10350,7 @@ async fn recall_delegated_reference_and_prompt_recall_inject_the_concept_once() 
             items: vec![item],
             elapsed_ms: 0,
             budget: None,
+            abstention: None,
         },
         1,
     )
@@ -10496,7 +10708,7 @@ async fn partial_text_unfinished_recovers_without_replaying_partial_text_or_tool
 }
 
 #[compio::test]
-async fn content_filter_and_quiet_handback_never_enter_recovery_backoff() {
+async fn a_content_filtered_reply_fails_once_without_recovery_backoff() {
     const FILTERED: &str = "data: {\"id\":\"blocked\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n";
     let store = support::store();
     let service = Service::new(store.client());
@@ -10584,6 +10796,84 @@ async fn steer_input_during_recovery_backoff_interrupts_wait_immediately() {
     assert!(req2.contains("New steer direction"));
     assert!(!req2.contains("previous response was empty"));
     assert!(!req2.contains(RECOVERY_REQUEST));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_custom_model_without_a_limit_is_sent_and_asks_for_no_output_cap() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES]).await;
+    let mut catalog = Catalog::new(Vec::new());
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"llama","model":"gpt-5.5"}},"providers":{{"llama":{{"name":"Llama","package":"@ycoding-ai/ai/providers/openai-compatible/responses","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}},"models":{{"gpt-5.5":{{"name":"Unlisted Model","capabilities":{{"tools":true}}}}}}}}}}}}"#)).unwrap()]).unwrap();
+    let local = local_services(
+        &store,
+        catalog,
+        vec![agent::empty("build".into())],
+        registry(),
+        Arc::new(WallClock),
+        Vec::new(),
+    );
+    Coordinator::new(Arc::new(local))
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let body = ycoding_schema::stringify_json(
+        &requests
+            .try_recv()
+            .expect("a model without a limit reaches its provider"),
+    );
+    assert!(!body.contains("max_output_tokens"), "{body}");
+    server.await.unwrap();
+}
+
+#[compio::test]
+async fn switching_to_a_model_without_a_limit_is_allowed_and_the_next_request_is_sent() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES, RESPONSES]).await;
+    let mut catalog = Catalog::new(Vec::new());
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"llama","model":"sized"}},"providers":{{"llama":{{"name":"Llama","package":"@ycoding-ai/ai/providers/openai-compatible/responses","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}},"models":{{"sized":{{"name":"Sized","capabilities":{{"tools":true}},"limit":{{"context":100000,"output":1000}}}},"unlisted":{{"name":"Unlisted","capabilities":{{"tools":true}}}}}}}}}}}}"#)).unwrap()]).unwrap();
+    let local = Arc::new(local_services(
+        &store,
+        catalog,
+        vec![agent::empty("build".into())],
+        registry(),
+        Arc::new(WallClock),
+        Vec::new(),
+    ));
+    let coordinator = Coordinator::new(local.clone());
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    requests.recv().await.unwrap();
+    let target = ycoding_schema::model::Ref::decode(
+        &parse_json(r#"{"providerID":"llama","id":"unlisted"}"#).unwrap(),
+    )
+    .unwrap();
+    let outcome = local
+        .switch_model(&coordinator, &id, &target, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            ycoding_core::session::model_switch::Outcome::Switched
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        service.get(&id).unwrap().unwrap().model.as_ref(),
+        Some(&target)
+    );
+    admit_input(&service, "second", "Again", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let body = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(!body.contains("max_output_tokens"), "{body}");
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }

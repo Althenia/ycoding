@@ -85,6 +85,7 @@ describe("inline images", () => {
     try {
       const thumbnail = `document.querySelector('.transcript-message__bubble .transcript-image')`
       const opened = `document.querySelector('dialog.transcript-lightbox[open]')`
+      await until(page, `${thumbnail} !== null`)
       await page.evaluate(`${thumbnail}.scrollIntoView({ block: 'center' })`)
       await until(page, `${thumbnail}?.querySelector('img')?.complete === true`)
       for (const dismiss of ["close", "escape", "backdrop"] as const) {

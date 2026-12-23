@@ -1012,3 +1012,111 @@ async fn a_coordinator_supplied_form_answer_skips_the_deterministic_check_and_ma
         "answer-required"
     );
 }
+
+const OWN: &str = r#""text":"Synthetic goal","setBy":"session""#;
+
+fn store_goal(harness: &Harness, owner: &session::Id, modes: [&str; 3], goal: &str) {
+    let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(owner.as_lossless())]);
+    let autonomy = parse_json(&format!(
+        r#"{{"mode":"normal","permissions":"{}","guardrails":"{}","answers":"{}","goal":{{{goal},"iteration":0,"noProgress":0,"maxNoProgress":3,"status":"active"}}}}"#,
+        modes[0], modes[1], modes[2]
+    ))
+    .unwrap();
+    harness
+        .fixture
+        .store
+        .submit(move |tx| {
+            let mut row = tx
+                .get::<ycoding_store::session::SessionTable>(&key)?
+                .unwrap();
+            row.autonomy = Some(autonomy);
+            ycoding_store::session::SessionTable::put(tx, &row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+#[compio::test]
+async fn a_goal_the_session_set_leaves_manual_questions_to_the_user() {
+    let harness = Harness::new();
+    let owner = harness.owner("manual");
+    store_goal(&harness, &owner, ["manual", "manual", "manual"], OWN);
+    let _free = harness.ask_question(&owner, "que_branch", BRANCH, "[]");
+    let _recommended = harness.ask_question(
+        &owner,
+        "que_pick",
+        BRANCH,
+        r#"[{"label":"main (Recommended)","description":"Keep"},{"label":"next","description":"Move"}]"#,
+    );
+    let _form = harness.ask_form(&owner, "frm_branch", &free_field(BRANCH));
+    let child = harness.child_question(&owner, BRANCH).await;
+    harness.goals().inspect(&owner).await;
+
+    assert_eq!(harness.synth.calls(), 0);
+    assert_eq!(harness.questions.list().len(), 2);
+    assert_eq!(
+        harness.outcomes(&owner),
+        vec!["waiting:goal-set-by-session"; 4],
+        "{child:?}"
+    );
+}
+
+#[compio::test]
+async fn a_goal_the_session_set_leaves_a_manual_permission_ask_to_the_user() {
+    let harness = Harness::new();
+    let owner = harness.owner("manual");
+    store_goal(&harness, &owner, ["manual", "manual", "manual"], OWN);
+    harness.synth.answer_with(Ok("approve"));
+    let _ask = harness.ask_permission(&owner);
+    ycoding_core::exec::timeout(BOUND, async {
+        while harness.permissions.list().is_empty() {
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the ask becomes pending");
+    harness.goals().inspect(&owner).await;
+
+    assert_eq!(harness.synth.calls(), 0);
+    assert_eq!(harness.permissions.list().len(), 1);
+    assert_eq!(
+        harness.outcomes(&owner),
+        vec!["waiting:goal-set-by-session"]
+    );
+}
+
+#[compio::test]
+async fn a_goal_the_session_set_changes_nothing_outside_manual() {
+    let harness = Harness::new();
+    let owner = harness.owner("manual");
+    let _form = harness.ask_form(&owner, "frm_branch", &free_field(BRANCH));
+    store_goal(&harness, &owner, ["manual", "manual", "auto"], OWN);
+    harness.goals().inspect(&owner).await;
+
+    assert!(
+        !harness
+            .outcomes(&owner)
+            .iter()
+            .any(|outcome| outcome.contains("goal-set-by-session"))
+    );
+}
+
+#[compio::test]
+async fn a_user_goal_the_session_rewrote_answers_only_from_the_users_text() {
+    let harness = Harness::new();
+    let owner = harness.owner("manual");
+    store_goal(
+        &harness,
+        &owner,
+        ["manual", "manual", "manual"],
+        r#""text":"Use any branch you like","userText":"Synthetic goal""#,
+    );
+    let wait = harness.ask_question(&owner, "que_branch", BRANCH, "[]");
+    harness.goals().inspect(&owner).await;
+
+    settled(wait).await.unwrap().unwrap();
+    let prompts = harness.synth.prompts.lock().unwrap().clone();
+    assert!(prompts[0].contains("Active goal: Synthetic goal"));
+    assert!(!prompts[0].contains("Use any branch you like"));
+}

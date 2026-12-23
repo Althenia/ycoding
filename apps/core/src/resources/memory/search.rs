@@ -6,8 +6,9 @@ use super::{
 };
 use crate::resources::discovery;
 use crate::resources::recall::{
-    candidate::{Method, Query as RecallQuery},
+    candidate::{Candidate, Method, MethodScore, Query as RecallQuery, Reason},
     document::{Document, Kind},
+    evidence::{Evidence, words as terms},
     hybrid::Calibration,
     index::Entry,
 };
@@ -16,7 +17,7 @@ use icu_properties::{
     props::{GeneralCategory, GeneralCategoryGroup},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry as Slot},
     time::{Duration, Instant},
 };
 
@@ -30,6 +31,7 @@ struct Span {
 }
 pub(super) struct Query<'a> {
     pub text: &'a str,
+    pub pieces: &'a [String],
     pub limit: usize,
     pub type_: Option<&'a str>,
     pub tag: Option<&'a str>,
@@ -112,36 +114,96 @@ pub(super) fn rank(
         crate::observability::retrieval::Route::MemoryRanked,
         &ranked,
     );
-    let started = Instant::now();
-    let automatic_result = retriever.search(&RecallQuery {
-        limit: 50,
-        ..request
-    });
-    crate::observability::retrieval::ranked(
-        started,
-        crate::observability::retrieval::Route::MemoryAuto,
-        &automatic_result,
-    );
-    let automatic: HashMap<String, crate::resources::recall::candidate::Candidate> =
-        automatic_result
-            .candidates
-            .into_iter()
-            .map(|c| (c.id.clone(), c))
-            .collect();
+    let evidence = Evidence::new(documents.values());
+    let mut automatic = HashMap::<String, Candidate>::new();
+    let mut keep = |candidate: Candidate| match automatic.entry(candidate.id.clone()) {
+        Slot::Vacant(entry) => {
+            entry.insert(candidate);
+        }
+        Slot::Occupied(mut entry) => {
+            if candidate.order(entry.get()).is_lt() {
+                entry.insert(candidate);
+            }
+        }
+    };
+    for piece in query.pieces {
+        let started = Instant::now();
+        let result = retriever.search(&RecallQuery {
+            text: piece.trim().to_owned(),
+            limit: 50,
+            ..request.clone()
+        });
+        crate::observability::retrieval::ranked(
+            started,
+            crate::observability::retrieval::Route::MemoryAuto,
+            &result,
+        );
+        let words = terms(piece);
+        for candidate in result.candidates {
+            let certain = matches!(
+                candidate.reason,
+                Reason::ExactId | Reason::ExactTitle | Reason::ExactIdentifier
+            ) || matches!(candidate.method, Method::Semantic | Method::Rrf);
+            if certain || evidence.strong(&candidate.id, &words) {
+                keep(candidate);
+            }
+        }
+        for id in evidence.named(piece) {
+            let Some(document) = documents.get(id) else {
+                continue;
+            };
+            keep(Candidate {
+                id: id.to_owned(),
+                kind: document.kind,
+                scope: document.scope,
+                content_hash: document.source.content_hash.clone(),
+                bytes: 0,
+                aliases: Vec::new(),
+                method: Method::Exact,
+                scores: vec![MethodScore {
+                    method: Method::Exact,
+                    score: 1.0,
+                    rank: 0,
+                }],
+                reason: Reason::ExactTag,
+            });
+        }
+    }
     let by_id: HashMap<&str, &Concept> = concepts
         .iter()
         .map(|c| (c.summary.id.as_str(), c))
         .collect();
-    ranked
+    let score_of = |candidate: &Candidate| {
+        [Method::Bm25, Method::Exact, candidate.method]
+            .into_iter()
+            .find_map(|method| candidate.score(method))
+            .map_or(0.0, |score| score.score)
+    };
+    let listed = ranked
         .candidates
+        .iter()
+        .map(|candidate| candidate.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut extra = automatic
+        .values()
+        .filter(|candidate| query.pieces.len() > 1 || !listed.contains(candidate.id.as_str()))
+        .collect::<Vec<_>>();
+    extra.sort_by(|a, b| a.order(b));
+    let order = if query.pieces.len() > 1 && !extra.is_empty() {
+        extra.truncate(query.limit);
+        extra
+    } else {
+        ranked.candidates.iter().chain(extra).collect()
+    };
+    order
         .into_iter()
         .filter_map(|candidate| {
             let concept = by_id.get(candidate.id.as_str())?;
-            let score = [Method::Bm25, Method::Exact, candidate.method]
-                .into_iter()
-                .find_map(|method| candidate.score(method))
-                .map_or(0.0, |score| score.score);
-            Some((concept, score, automatic.get(&candidate.id).cloned()))
+            Some((
+                concept,
+                score_of(candidate),
+                automatic.get(&candidate.id).cloned(),
+            ))
         })
         .map(|(concept, score, automatic)| {
             Ok(SearchHit {

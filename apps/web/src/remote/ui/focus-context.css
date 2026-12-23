@@ -77,6 +77,10 @@
   white-space: nowrap;
 }
 
+@media (max-width: 767px), (pointer: coarse) {
+  .focus-context .focus-heading > button { min-block-size: var(--yc-hit-min); }
+}
+
 .focus-context .focus-heading > button:not(:disabled):hover {
   background: var(--yc-plane-hover);
   color: var(--yc-ink);

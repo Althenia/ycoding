@@ -705,8 +705,8 @@ data: {"type":"response.completed","response":{"id":"resp_work","status":"comple
         "With Defer on, ordinary reviews on the owner do not block independent work",
         "With Defer off, any open review on the owner blocks resumption",
         "Open restart recovery reviews always block resumption",
-        "Undelivered restart losses alone do not block removal of an inactive failed member",
-        "Other work, queued input, pending requests and open family reviews still block removal",
+        "Only work running now blocks it: an executing Session in the member's family or a running job of one",
+        "Queued input, undelivered notices, goals, open reviews, recovery holds, a failed last run and unfinished task records do not block",
     ] {
         assert!(description.contains(rule), "missing Project rule: {rule}");
     }
@@ -1634,16 +1634,21 @@ async fn recall_slot(anthropic: bool, initially_empty: bool, delegate: bool) {
         assert_prefix(&first, &second, "recall slot");
     }
     if initially_empty {
-        assert!(
-            service
-                .log(&id, None, 512)
-                .unwrap()
-                .events
-                .iter()
-                .all(|event| {
-                    event.event.0.event_type.as_str() != Some("session.recall.recorded")
-                })
-        );
+        let receipts = service
+            .log(&id, None, 512)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|event| event.event.0.event_type.as_str() == Some("session.recall.recorded"))
+            .map(|event| {
+                ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(
+                    &event.event.0.data,
+                ))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].contains(r#""outcome":"abstained""#));
+        assert!(receipts[0].contains(r#""abstention":"no_match""#));
         admit_input(
             &service,
             "after_empty",
@@ -5353,4 +5358,543 @@ fn team_view_updates_after_compaction_preserve_append_only_prefix() {
         .map(|entry| entry.message.id().as_lossless().to_utf8().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(ids, vec!["msg_tv_3", "msg_tv_4", "msg_tv_5"]);
+}
+
+#[compio::test]
+async fn a_tool_failure_adds_its_memory_once_and_later_requests_keep_the_prefix() {
+    tool_failure_recall("allow").await;
+}
+
+#[compio::test]
+async fn a_tool_failure_never_adds_a_denied_memory() {
+    tool_failure_recall("deny").await;
+}
+
+async fn tool_failure_recall(read: &str) {
+    use ycoding_core::resources::memory::{Options, Repository, Scope, Service as Memory};
+    use ycoding_core::tools::policy::{Authority, permissions::Permissions};
+    const BODY: &str = "Route the write through the single writer.";
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-prefix-failure-{read}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let memory = Arc::new(
+        Memory::new(Options {
+            home: root.clone(),
+            data: root.join("data"),
+            directory: root.clone(),
+            repository: Some(Repository {
+                directory: root.clone(),
+                common_directory: root.join(".git"),
+                worktrees: vec![root.clone()],
+            }),
+            limits: Default::default(),
+        })
+        .unwrap(),
+    );
+    memory
+        .write(
+            Scope::Repository,
+            "troubleshooting/writer-lock",
+            &format!(
+                "---\ntype: Troubleshooting\nx-ycoding-symptom: database is locked\n---\n{BODY}\n"
+            ),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    let rules = ycoding_schema::permission::Ruleset::decode(
+        &parse_json(&format!(
+            r#"[{{"action":"memory","resource":"*","effect":"allow"}},{{"action":"memory_read","resource":"*","effect":"{read}"}}]"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let recall = || ycoding_core::session::recall::Context {
+        memory: memory.clone(),
+        permissions: Permissions::new(
+            Authority {
+                store: store.client(),
+                agents: Arc::new({
+                    let rules = rules.clone();
+                    move |_| Some(("build".into(), rules.clone()))
+                }),
+            },
+            ycoding_schema::project_id::ProjectId::new("prj_one").unwrap(),
+            Arc::new(|_| Ok(())),
+        ),
+    };
+    let fixture = tool_fixture::ToolFixture::new();
+    let tools = registry();
+    let registration = tools
+        .register(
+            vec![
+                (
+                    "echo".into(),
+                    Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                        "Echo input",
+                        parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#).unwrap(),
+                        None,
+                        None,
+                        |_input, _context| {
+                            Box::pin(async {
+                                Err(ycoding_core::tools::registry::Failure::message(
+                                    "error: database is locked",
+                                ))
+                            })
+                        },
+                    )),
+                ),
+                (
+                    "memory".into(),
+                    Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                        service: memory.clone(),
+                        sessions: None,
+                        policy: fixture.policy.clone(),
+                    }),
+                ),
+            ],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let again: &'static str = Box::leak(
+        RESPONSES_TOOL
+            .replace("call_recovery", "call_again")
+            .replace("fc_recovery", "fc_again")
+            .into_boxed_str(),
+    );
+    let (endpoint, requests, server) =
+        server(vec![RESPONSES_TOOL, RESPONSES_TEXT, again, RESPONSES_TEXT]).await;
+    let id = session::Id::new("ses_one").unwrap();
+    let mut seen = Vec::new();
+    for turn in ["first", "second"] {
+        admit_input(&service, turn, "run the job", "steer").await;
+        let coordinator = Coordinator::new(Arc::new(
+            responses_local_with_registry(&store, &endpoint, tools.clone()).with_recall(recall()),
+        ));
+        coordinator.run(&id).await.unwrap();
+        coordinator.shutdown().await.unwrap();
+        seen.push(requests.recv().await.unwrap());
+        seen.push(requests.recv().await.unwrap());
+    }
+    let delivered = |request: &ycoding_schema::JsonValue| {
+        ycoding_schema::stringify_json(request)
+            .matches(BODY)
+            .count()
+    };
+    let expected = usize::from(read == "allow");
+    assert_eq!(
+        seen.iter().map(delivered).collect::<Vec<_>>(),
+        [0, expected, expected, expected]
+    );
+    for pair in seen.windows(2) {
+        assert_prefix(&pair[0], &pair[1], "tool failure recall");
+    }
+    server.await.unwrap();
+    drop(registration);
+    fixture.cleanup();
+    drop(memory);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+const NOTICE_PROMPT: &str = "renderer fixture shared backend harness";
+const NOTICE_REFERENCE: &str = "renderer fixture shares one backend harness";
+
+struct NoticeRecall {
+    root: std::path::PathBuf,
+    memory: Arc<ycoding_core::resources::memory::Service>,
+    store: ycoding_store::Store,
+    service: Service,
+    policy: tool_fixture::ToolFixture,
+}
+
+impl NoticeRecall {
+    fn new() -> Self {
+        use ycoding_core::resources::memory::{Options, Repository, Service as Memory};
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-notice-recall-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let memory = Arc::new(
+            Memory::new(Options {
+                home: root.clone(),
+                data: root.join("data"),
+                directory: root.clone(),
+                repository: Some(Repository {
+                    directory: root.clone(),
+                    common_directory: root.join(".git"),
+                    worktrees: vec![root.clone()],
+                }),
+                limits: Default::default(),
+            })
+            .unwrap(),
+        );
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        Self {
+            root,
+            memory,
+            store,
+            service,
+            policy: tool_fixture::ToolFixture::new(),
+        }
+    }
+
+    async fn write_memory(&self) {
+        self.memory
+            .write(
+                ycoding_core::resources::memory::Scope::Repository,
+                "fixture/renderer-backend",
+                "---\ntype: Decision\n---\nThe renderer fixture shares one backend harness.\n",
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    fn coordinator(&self, endpoint: &str) -> Coordinator {
+        use ycoding_core::tools::policy::{Authority, permissions::Permissions};
+        let rules = ycoding_schema::permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap();
+        let authority = Authority {
+            store: self.store.client(),
+            agents: Arc::new(move |_| Some(("build".into(), rules.clone()))),
+        };
+        let recall = ycoding_core::session::recall::Context {
+            memory: self.memory.clone(),
+            permissions: Permissions::new(
+                authority,
+                ycoding_schema::project_id::ProjectId::new("prj_one").unwrap(),
+                Arc::new(|_| Ok(())),
+            ),
+        };
+        let (tools, _echo) = responses_registry(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        std::mem::forget(
+            tools
+                .register(
+                    vec![(
+                        "memory".into(),
+                        Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                            service: self.memory.clone(),
+                            sessions: None,
+                            policy: self.policy.policy.clone(),
+                        }),
+                    )],
+                    ycoding_core::tools::registry::Options::direct(),
+                )
+                .unwrap(),
+        );
+        Coordinator::new(Arc::new(
+            responses_local_with_registry(&self.store, endpoint, tools).with_recall(recall),
+        ))
+    }
+
+    async fn notice(&self, owner: &str, name: &str, text: &str) {
+        self.service
+            .admit(ycoding_core::session::pending::Request {
+                id: session_message::Id::new(format!("msg_{name}")).unwrap(),
+                session_id: session::Id::new(owner).unwrap(),
+                input: session_pending::Message::decode(
+                    &parse_json(&format!(
+                        r#"{{"type":"synthetic","data":{{"text":{}}},"delivery":"steer"}}"#,
+                        serde_json::to_string(text).unwrap()
+                    ))
+                    .unwrap(),
+                )
+                .unwrap(),
+                event_id: ycoding_schema::event::Id::new(format!("evt_{name}")).unwrap(),
+                created: 1,
+            })
+            .await
+            .unwrap();
+    }
+
+    fn receipts(&self, owner: &str) -> Vec<String> {
+        self.service
+            .log(&session::Id::new(owner).unwrap(), None, 512)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|event| event.event.0.event_type.as_str() == Some("session.recall.recorded"))
+            .map(|event| {
+                ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(
+                    &event.event.0.data,
+                ))
+            })
+            .collect()
+    }
+
+    fn cleanup(self) {
+        self.policy.cleanup();
+        drop(self.memory);
+        std::fs::remove_dir_all(self.root).unwrap();
+    }
+}
+
+fn references(request: &ycoding_schema::JsonValue) -> usize {
+    ycoding_schema::stringify_json(request)
+        .matches(NOTICE_REFERENCE)
+        .count()
+}
+
+async fn compact_everything(service: &Service, id: &session::Id) {
+    use ycoding_core::session::{
+        compaction, compaction_execution, compaction_job, compaction_policy, runner::Clock,
+    };
+    use ycoding_schema::DomainEncode;
+    let history = service.model_history(id).unwrap();
+    let boundary = history.last().unwrap();
+    let policy = compaction_policy::Resolved {
+        keep_recent_messages: 0,
+        ..Default::default()
+    };
+    let ycoding_schema::JsonValue::Object(fields) = boundary.message.encode() else {
+        panic!("message must be an object")
+    };
+    let boundary_id = session_message::Id::decode(fields.get(&"id".into()).unwrap()).unwrap();
+    let job = service
+        .compaction_admit(
+            compaction_job::AdmitInput {
+                id: None,
+                session: id.clone(),
+                trigger: ycoding_schema::session_compaction::Trigger::Mandatory,
+                requested_through_message: boundary_id,
+                requested_through_seq: boundary.seq,
+                base_context_revision: service
+                    .continuation_authority(id)
+                    .await
+                    .unwrap()
+                    .context_revision,
+                target_max_input_tokens: 32_000,
+                config_digest: compaction_policy::admission_digest(&policy),
+                pressure: None,
+            },
+            WallClock.now(),
+        )
+        .await
+        .unwrap();
+    let builder = |job: ycoding_store::session::Job| -> compaction_execution::ManifestFuture<'_> {
+        let policy = &policy;
+        Box::pin(async move {
+            compaction::manifest(compaction::Input {
+                store: service,
+                job: &job,
+                policy,
+                helper_context_window: None,
+                context_window: 0,
+                token_ratio: 1.0,
+                overhead_tokens: 0,
+                generate: None,
+                live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
+            })
+            .await
+        })
+    };
+    let settled = compaction_execution::run(
+        service,
+        &WallClock,
+        &ycoding_schema::session_compaction::Id::decode(&job.id.encode()).unwrap(),
+        &builder,
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled.status.as_str(), Some("ended"), "{settled:?}");
+}
+
+#[compio::test]
+async fn notice_runs_search_the_latest_user_text_once_across_restart_and_compaction() {
+    let fixture = NoticeRecall::new();
+    let id = session::Id::new("ses_one").unwrap();
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT; 5]).await;
+    let coordinator = fixture.coordinator(&endpoint);
+    admit_input(&fixture.service, "input", NOTICE_PROMPT, "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let prompt = requests.recv().await.unwrap();
+    assert_eq!(references(&prompt), 0);
+    assert_eq!(fixture.receipts("ses_one").len(), 1);
+
+    fixture.write_memory().await;
+    fixture
+        .notice("ses_one", "first", "Background shell finished")
+        .await;
+    coordinator.run(&id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    assert_eq!(references(&first), 1);
+    assert_prefix(&prompt, &first, "first notice run");
+    let receipts = fixture.receipts("ses_one");
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts[1].contains(r#""outcome":"injected""#));
+    assert!(receipts[1].contains(r#""cueID""#));
+
+    fixture
+        .notice("ses_one", "second", "Child task finished")
+        .await;
+    coordinator.run(&id).await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_eq!(references(&second), 1);
+    assert_prefix(&first, &second, "second notice run");
+    assert_eq!(fixture.receipts("ses_one").len(), 2);
+
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    let coordinator = fixture.coordinator(&endpoint);
+    fixture
+        .notice("ses_one", "restarted", "Continue the goal")
+        .await;
+    coordinator.run(&id).await.unwrap();
+    let restarted = requests.recv().await.unwrap();
+    assert_eq!(references(&restarted), 1);
+    assert_prefix(&second, &restarted, "notice run after restart");
+    assert_eq!(fixture.receipts("ses_one").len(), 2);
+
+    compact_everything(&fixture.service, &id).await;
+    fixture
+        .notice("ses_one", "compacted", "Project work is ready")
+        .await;
+    coordinator.run(&id).await.unwrap();
+    let compacted = requests.recv().await.unwrap();
+    assert_eq!(references(&compacted), 1);
+    assert_eq!(fixture.receipts("ses_one").len(), 3);
+
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    fixture.cleanup();
+}
+
+#[compio::test]
+async fn a_child_notice_run_searches_with_its_task_text() {
+    let fixture = NoticeRecall::new();
+    initial_context_for(&fixture.store, "ses_two");
+    fixture
+        .store
+        .submit(|tx| {
+            let mut child = support::record("ses_two");
+            child.parent_id = Some("ses_one".into());
+            ycoding_store::session::SessionTable::put(tx, &child)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let id = session::Id::new("ses_two").unwrap();
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT; 2]).await;
+    let coordinator = fixture.coordinator(&endpoint);
+    admit_session_input(&fixture.service, "ses_two", "task", NOTICE_PROMPT, "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let task = requests.recv().await.unwrap();
+    assert_eq!(references(&task), 0);
+
+    fixture.write_memory().await;
+    fixture
+        .notice("ses_two", "shell", "Background shell finished")
+        .await;
+    coordinator.run(&id).await.unwrap();
+    let notice = requests.recv().await.unwrap();
+    assert_eq!(references(&notice), 1);
+    assert_prefix(&task, &notice, "child notice run");
+
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    fixture.cleanup();
+}
+
+#[compio::test]
+async fn a_notice_run_never_searches_with_the_notice_text() {
+    let fixture = NoticeRecall::new();
+    let id = session::Id::new("ses_one").unwrap();
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT; 2]).await;
+    let coordinator = fixture.coordinator(&endpoint);
+    fixture.write_memory().await;
+    admit_input(&fixture.service, "input", "Answer the prompt", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(references(&requests.recv().await.unwrap()), 0);
+    fixture.notice("ses_one", "named", NOTICE_PROMPT).await;
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(references(&requests.recv().await.unwrap()), 0);
+
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    fixture.cleanup();
+}
+
+#[compio::test]
+async fn persistent_effort_adds_its_instructions_and_leaving_only_appends() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(r#"{"openai":{"id":"openai","name":"OpenAI","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai","api":"https://api.openai.com/v1","models":{"gpt-6.3-astra":{"id":"gpt-6.3-astra","name":"Astra","release_date":"2026-01-01","attachment":false,"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","max"]}],"temperature":false,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#).unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-6.3-astra"}},"providers":{{"openai":{{"package":"@ai-sdk/openai","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    let local = Arc::new(local_services(
+        &store,
+        catalog,
+        vec![agent::empty("build".into())],
+        registry(),
+        Arc::new(WallClock),
+        Vec::new(),
+    ));
+    let coordinator = Coordinator::new(local.clone());
+    let id = session::Id::new("ses_one").unwrap();
+    let select = |variant: &str| {
+        ycoding_schema::model::Ref::decode(
+            &parse_json(&format!(
+                r#"{{"providerID":"openai","id":"gpt-6.3-astra","variant":"{variant}"}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    local
+        .switch_model(&coordinator, &id, &select("persistent"), None)
+        .await
+        .unwrap();
+    coordinator.run(&id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    local
+        .switch_model(&coordinator, &id, &select("max"), None)
+        .await
+        .unwrap();
+    admit_input(&service, "second", "Again", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let second = requests.recv().await.unwrap();
+    check_prefix(&first, &second, "leaving persistent effort").unwrap();
+    let first = ycoding_schema::stringify_json(&first);
+    let second = ycoding_schema::stringify_json(&second);
+    assert!(first.contains(r#""effort":"disabled""#), "{first}");
+    assert!(first.contains("persistent_mode"), "{first}");
+    assert!(first.contains("The task deadline is "), "{first}");
+    assert!(!first.contains("Persistent mode is off"), "{first}");
+    assert!(second.contains(r#""effort":"max""#), "{second}");
+    assert!(second.contains("Persistent mode is off"), "{second}");
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
 }

@@ -1,3 +1,4 @@
+import { Icon, type IconName } from "../../ui/icon"
 import { For, Show, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
 import { useRemote } from "../context"
 import { actionableDecisions } from "../decision-dock"
@@ -62,10 +63,16 @@ export function PendingDecisions(props: Family & { readonly decisions: readonly 
       <div class="companion__decisions">
         <For each={rows().map((row) => row.key)}>{(key) => {
           const row = () => rows().find((item) => item.key === key)
+          const icon = (): IconName => {
+            const kind = props.decisions.find((decision) => decision.key === key)?.kind
+            return kind === "guardrail" ? "shield" : kind === "permission" ? "folder" : kind === "form" ? "list" : "help"
+          }
           return <button type="button" class="companion__action companion__decision" data-decision-key={key} onClick={() => props.onOpen(key)}>
-            <span>{row()?.title}</span>
+            <Icon name={icon()} size={16} />
+            <span class="companion__decision-title">{row()?.title}</span>
             <Show when={row()?.scope}>{(scope) => <span class="companion__note companion__scope">{scope()}</span>}</Show>
             <span class="companion__note">{row()?.requester}<Show when={row()?.waiting}>{(waiting) => <> · {waiting().label}<Show when={waiting().stale}> <span class="request__badge request__badge--stale">Stale</span></Show></>}</Show></span>
+            <Icon name="chevron-right" size={16} />
           </button>
         }}</For>
       </div>

@@ -178,6 +178,9 @@ async fn session_tools_side_chat_seeds_history_and_cancellation_stops_later_writ
                 let data = match operation(&incoming).diagnostic_name.as_str() {
                     "session.get" => json!({"data":record(BTW,Some(ROOT))}),
                     "session.active" if explicit => json!({"data":{}}),
+                    "agent.list" if explicit => {
+                        json!({"location":{"directory":DIRECTORY,"workspaceID":"ws_selected","project":{"id":"prj_example","directory":DIRECTORY}},"data":[]})
+                    }
                     name @ ("model.list" | "model.default") if explicit => {
                         let location = json!({"directory":DIRECTORY,"workspaceID":"ws_selected","project":{"id":"prj_example","directory":DIRECTORY}});
                         let mut model = json!({"id":"code","modelID":"api-code","providerID":"fixture","name":"Code","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[{"id":"high"}],"time":{"released":1},"cost":[],"status":"active","enabled":true,"limit":{"context":4096,"output":96},"profiles":[{"name":"work","active":true,"variants":["high"]}]});
@@ -454,7 +457,10 @@ async fn session_tools_undo_stages_only_the_reviewed_boundary() {
         workspace
             .session_tool(&request(ROOT, action), &cancel)
             .await,
-        Ok(Output::Undo(Some(preview)))
+        Ok(Output::Staged(
+            preview,
+            "Conversation undone. No files changed.".into()
+        ))
     );
     assert_eq!(
         client
@@ -464,4 +470,63 @@ async fn session_tools_undo_stages_only_the_reviewed_boundary() {
             .count(),
         1
     );
+}
+
+#[compio::test]
+async fn session_tools_reply_reaches_the_chosen_side_chat_and_a_draft_is_queued() {
+    let client = Script::new(|incoming| {
+        Box::pin(async move {
+            let body = request_data(&incoming);
+            let data = match operation(&incoming).diagnostic_name.as_str() {
+                "session.get" => {
+                    let id = text_of(get(get(&body, "params"), "sessionID"));
+                    json!({"data":record(&id,(id==BTW).then_some(ROOT))})
+                }
+                "session.active" => json!({"data":{}}),
+                "session.prompt" => {
+                    let payload = get(&body, "payload");
+                    match &*text_of(get(payload, "text")) {
+                        "Reviewed reply" => assert!(
+                            matches!(&incoming.scope.target, Some(Target::Session(owner)) if owner == BTW)
+                        ),
+                        "Queued draft" => {
+                            assert!(
+                                matches!(&incoming.scope.target, Some(Target::Session(owner)) if owner == ROOT)
+                            );
+                            assert_eq!(text_of(get(payload, "delivery")), "queue");
+                        }
+                        other => panic!("unexpected {other}"),
+                    }
+                    admission(&body, "user")
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(incoming, data))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(7, client.clone()).unwrap();
+    let cancel = Cancellation::default();
+    for action in [
+        Action::Reply {
+            session: BTW.into(),
+            text: "Reviewed reply".into(),
+        },
+        Action::QueueDraft("Queued draft".into()),
+    ] {
+        assert!(matches!(
+            workspace
+                .session_tool(&request(ROOT, action), &cancel)
+                .await,
+            Ok(Output::Notice(_))
+        ));
+    }
+    let stray = Action::Reply {
+        session: ROOT.into(),
+        text: "Not a side chat".into(),
+    };
+    assert!(matches!(
+        workspace.session_tool(&request(ROOT, stray), &cancel).await,
+        Err(WorkspaceError::NotSent(_))
+    ));
 }

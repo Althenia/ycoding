@@ -7,17 +7,21 @@ use gpui::{
 };
 
 use super::{
-    Action as HostAction, Desktop, Root, column, gpui_view, icons, live_control, management,
-    panels, services::Form, settings_pages::pref_toggle_button, shell, ui, view,
+    Action as HostAction, Desktop, Root, access, column, gpui_view, icons, live_control,
+    management, panels, screen_index,
+    services::Form,
+    settings_pages::{self, pref_toggle_button},
+    shell, ui, view,
 };
 use crate::gpui_host::atelier::empty::paint_mountains;
 use crate::gpui_view::SceneProbe;
 use crate::presentation::{ShellPalette, tokens};
-use crate::ui::{CredentialAction, DisplayValue, Intent, Mode, Read};
+use crate::ui::{CredentialAction, DisplayValue, Intent, McpAction, Mode, Read};
 
 const MONO: &str = crate::fonts::MONO_FAMILY;
 const RAIL_BREAKPOINT: f32 = 760.;
-const PLUGIN_LIST_HEIGHT: f32 = 300.;
+const DIAGNOSTICS_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
+const STALE_AFTER_MS: u64 = 15_000;
 const MCP_SEARCH: &str = "management-mcp-search";
 const SKILL_SEARCH: &str = "management-skill-search";
 const PLUGIN_SEARCH: &str = "management-plugin-search";
@@ -203,12 +207,18 @@ pub(super) enum Action {
     OpenLiveControl,
     OpenIntegrations,
     DiagnosticPreferences,
+    More,
+    ShowMore,
+    ToggleResources,
+    SelectBrowser(&'static str),
 }
 
 #[derive(Default)]
 pub(super) struct State {
+    poll: Option<gpui::Task<()>>,
     origins: Vec<Page>,
     pub(super) open: Option<Page>,
+    pub(super) more: bool,
     pub(super) provider_filter: ProviderFilter,
     pub(super) selected_provider: Option<String>,
     pub(super) selected_account: Option<String>,
@@ -217,6 +227,8 @@ pub(super) struct State {
     pub(super) skill_filter: SkillFilter,
     pub(super) selected_skill: Option<String>,
     pub(super) selected_plugin: Option<String>,
+    resources_open: bool,
+    selected_browser: Option<&'static str>,
     pub(super) rail: ScrollHandle,
     pub(super) rail_page: Option<usize>,
     scroll: [ScrollHandle; Page::ALL.len()],
@@ -952,6 +964,98 @@ fn dots_switch(controls: &[management::Control]) -> (bool, Option<ui::SystemChan
     (on, change)
 }
 
+fn reading_time(at: u64, now: u64, connected: bool) -> String {
+    let stale = if !connected || now.saturating_sub(at) > STALE_AFTER_MS {
+        " \u{b7} stale"
+    } else {
+        ""
+    };
+    format!("read {}{stale}", crate::usage::utc_timestamp(at))
+}
+
+fn route_label(route: &ui::RunningRoute) -> String {
+    let (Some(provider), Some(model)) = (&route.provider, &route.model) else {
+        return match route.source {
+            ui::RouteSource::NoDefault => "no default model set",
+            ui::RouteSource::DefaultFailed => "default model failed to load",
+            _ => "model failed to load",
+        }
+        .to_owned();
+    };
+    let mut label = format!("{provider}/{model}");
+    for value in [&route.effort, &route.profile].into_iter().flatten() {
+        label.push_str(" \u{b7} ");
+        label.push_str(value);
+    }
+    if route.source == ui::RouteSource::Default {
+        label.push_str(" \u{b7} default");
+    }
+    view::safe_text(&label)
+}
+
+fn diagnostics_rows(state: &ui::State, now: u64) -> Vec<(String, String)> {
+    let connected = matches!(state.connection.phase, ui::ConnectionPhase::Ready { .. });
+    let mut rows = vec![(
+        "Monitoring reading".to_owned(),
+        state.monitoring_read_at.map_or_else(
+            || "not reported".to_owned(),
+            |at| reading_time(at, now, connected),
+        ),
+    )];
+    let count = |value: Option<usize>| {
+        value.map_or_else(|| "not reported".to_owned(), |count| count.to_string())
+    };
+    match &state.workload {
+        None => rows.push(("Active workload".to_owned(), "not read yet".to_owned())),
+        Some(workload) => {
+            rows.push((
+                "Active workload".to_owned(),
+                format!(
+                    "{} running \u{b7} {} waiting \u{b7} {}",
+                    count(workload.running),
+                    count(workload.waiting),
+                    reading_time(workload.read_at, now, connected)
+                ),
+            ));
+            rows.extend(
+                workload
+                    .routes
+                    .iter()
+                    .map(|route| (view::safe_text(&route.title), route_label(route))),
+            );
+            let more = workload
+                .running
+                .unwrap_or_default()
+                .saturating_sub(workload.routes.len());
+            if more > 0 {
+                rows.push((
+                    format!("{more} more running Sessions"),
+                    "in Sessions".to_owned(),
+                ));
+            }
+            if let Some(open) = workload.open {
+                rows.push((
+                    "This Session".to_owned(),
+                    format!(
+                        "{} shells running \u{b7} {} subagents",
+                        open.shells, open.subagents
+                    ),
+                ));
+            }
+        }
+    }
+    rows.push((
+        "This app".to_owned(),
+        if connected {
+            "connected to the runtime"
+        } else {
+            "reconnecting"
+        }
+        .to_owned(),
+    ));
+    rows
+}
+
 fn round_trip_label(round_trip_ms: Option<u64>) -> String {
     round_trip_ms.map_or_else(|| "Not measured".into(), |ms| format!("{ms} ms"))
 }
@@ -1226,6 +1330,27 @@ fn note_box(text: impl Into<gpui::SharedString>, palette: ShellPalette) -> Div {
         .child(text.into())
 }
 
+fn v3_row(icon: icons::Icon, title: String, detail: String, palette: ShellPalette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .w_full()
+        .child(icons::icon(icon, 18., palette.accent_graphic))
+        .child(
+            column()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_color(rgb(palette.ink)).child(title))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child(detail),
+                ),
+        )
+}
+
 fn action_btn(
     id: impl Into<String>,
     label: impl Into<String>,
@@ -1293,7 +1418,508 @@ fn format_display_fallback(value: Option<&DisplayValue>) -> String {
     value.map_or_else(|| "No value".into(), view::display)
 }
 
+fn shows_connected_machine_row(identity: &access::Identity) -> bool {
+    !matches!(identity, access::Identity::SignedIn)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ProviderConnection {
+    Value,
+    Disconnect(String),
+    Connect,
+}
+
+fn provider_connection(
+    system: Option<&ui::SystemView>,
+    provider: &ProviderSummary,
+) -> ProviderConnection {
+    let connections = system
+        .into_iter()
+        .flat_map(|view| management::rows(view.sections.get("Providers")))
+        .filter(|row| management::text(row, "id") == Some(provider.id.as_str()))
+        .flat_map(|row| management::rows(management::property(row, "connections")))
+        .collect::<Vec<_>>();
+    match connections.as_slice() {
+        [only] if provider.connected && management::text(only, "type") == Some("credential") => {
+            management::text(only, "id").map_or(ProviderConnection::Value, |id| {
+                ProviderConnection::Disconnect(id.to_owned())
+            })
+        }
+        [] if !provider.connected && !provider.methods.is_empty() => ProviderConnection::Connect,
+        _ => ProviderConnection::Value,
+    }
+}
+
+fn secondary_account_actions(account: &AccountSummary) -> Vec<(&'static str, CredentialAction)> {
+    [
+        (
+            "Set default",
+            CredentialAction::Activate,
+            account.can_set_default,
+        ),
+        (
+            "Refresh credential",
+            CredentialAction::Refresh,
+            account.can_refresh,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, _, allowed)| account.credential && *allowed)
+    .map(|(name, action, _)| (name, action))
+    .collect()
+}
+
+fn mcp_catalog(system: Option<&ui::SystemView>, server: &str) -> (Vec<String>, Vec<String>) {
+    let names = |section: &str| {
+        system
+            .into_iter()
+            .flat_map(|view| management::rows(view.sections.get(section)))
+            .filter(|row| management::text(row, "server") == Some(server))
+            .filter_map(|row| management::text(row, "name"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    (names("MCP resources"), names("MCP templates"))
+}
+
+fn mcp_servers(system: Option<&ui::SystemView>, query: &str) -> Vec<McpSummary> {
+    let term = query.trim().to_lowercase();
+    let matched = mcp_items(system, query)
+        .into_iter()
+        .map(|item| item.key)
+        .collect::<BTreeSet<_>>();
+    mcp_items(system, "")
+        .into_iter()
+        .filter(|item| item.kind == "Server")
+        .filter(|item| {
+            let (resources, templates) = mcp_catalog(system, &item.name);
+            matched.contains(&item.key)
+                || resources
+                    .iter()
+                    .chain(&templates)
+                    .any(|name| name.to_lowercase().contains(&term))
+        })
+        .collect()
+}
+
+fn mcp_summary_line(system: Option<&ui::SystemView>, server: &McpSummary) -> String {
+    let (resources, templates) = mcp_catalog(system, &server.name);
+    if resources.is_empty() && templates.is_empty() {
+        return server.detail.clone();
+    }
+    let count =
+        |count: usize, noun: &str| format!("{count} {noun}{}", if count == 1 { "" } else { "s" });
+    format!(
+        "{} \u{b7} {}",
+        count(resources.len(), "resource"),
+        count(templates.len(), "template")
+    )
+}
+
+fn mcp_switch_action(connected: bool) -> McpAction {
+    if connected {
+        McpAction::Disconnect
+    } else {
+        McpAction::Connect
+    }
+}
+
+fn report_section<'a>(system: Option<&'a ui::SystemView>, name: &str) -> Option<&'a DisplayValue> {
+    system.and_then(|view| view.sections.get(name))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BrowserTarget {
+    key: &'static str,
+    name: &'static str,
+    summary: String,
+    active: bool,
+    tabs: Vec<(String, String, bool)>,
+}
+
+fn browser_targets(system: Option<&ui::SystemView>, query: &str) -> Vec<BrowserTarget> {
+    let section = |name| report_section(system, name);
+    let tabs = |name: &'static str, browser: &str| {
+        management::rows(section(name))
+            .iter()
+            .map(|tab| {
+                let title = management::text(tab, "title").unwrap_or("Untitled tab");
+                let status = management::text(tab, "status");
+                let state = match status {
+                    Some("shared") => "Shared tab",
+                    Some("paused") => "Paused tab",
+                    Some("unavailable") => "Unavailable tab",
+                    _ => "State not reported",
+                };
+                (
+                    title.to_owned(),
+                    format!("{browser} \u{b7} {state}"),
+                    status == Some("unavailable"),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let chrome_tabs = tabs("Paired browser tabs", "Chrome");
+    let isolated_tabs = tabs("Isolated browser tabs", "Isolated");
+    let paired = section("Paired browser");
+    let connected =
+        paired.and_then(|status| management::text(status, "state")) == Some("connected");
+    let chrome = match paired.and_then(|status| management::text(status, "state")) {
+        Some("connected") => format!(
+            "Paired \u{b7} {} tab{}",
+            chrome_tabs.len(),
+            if chrome_tabs.len() == 1 { "" } else { "s" }
+        ),
+        Some("paused") => "Paired \u{b7} paused".into(),
+        Some("pairing") => "Pairing".into(),
+        Some("unavailable") => "Cannot be reached".into(),
+        _ => "State not reported".into(),
+    };
+    let isolated_state =
+        section("Isolated browser").and_then(|status| management::text(status, "state"));
+    let term = query.trim().to_lowercase();
+    [
+        BrowserTarget {
+            key: "chrome",
+            name: "Chrome",
+            summary: chrome,
+            active: connected,
+            tabs: chrome_tabs,
+        },
+        BrowserTarget {
+            key: "new-tab",
+            name: "New tab",
+            summary: "Open in paired browser".into(),
+            active: false,
+            tabs: Vec::new(),
+        },
+        BrowserTarget {
+            key: "isolated",
+            name: "Isolated browser",
+            summary: "Separate browsing data".into(),
+            active: matches!(isolated_state, Some("running" | "paused" | "starting")),
+            tabs: isolated_tabs,
+        },
+    ]
+    .into_iter()
+    .filter(|target| {
+        term.is_empty()
+            || target.name.to_lowercase().contains(&term)
+            || target
+                .tabs
+                .iter()
+                .any(|(title, _, _)| title.to_lowercase().contains(&term))
+    })
+    .collect()
+}
+
+fn browser_control_target(change: &ui::SystemChange) -> Option<&'static str> {
+    match change {
+        ui::SystemChange::BrowserStart | ui::SystemChange::BrowserForget => Some("chrome"),
+        ui::SystemChange::IsolatedBrowserStart { .. }
+        | ui::SystemChange::IsolatedBrowserStop
+        | ui::SystemChange::IsolatedBrowserControl(_) => Some("isolated"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SkillConflictCard {
+    title: String,
+    sources: [String; 2],
+    instructions: [String; 2],
+    choices: Vec<(String, management::Control)>,
+}
+
+fn skill_field<'a>(
+    view: &'a ui::SystemView,
+    section: &str,
+    id: &str,
+    key: &str,
+) -> Option<&'a str> {
+    management::rows(view.sections.get(section))
+        .iter()
+        .find(|row| management::text(row, "id") == Some(id))
+        .and_then(|row| management::text(row, key))
+}
+
+fn skill_conflict_cards_of(
+    view: &ui::SystemView,
+    controls: &[management::Control],
+) -> Vec<SkillConflictCard> {
+    let field = |id: &str, key: &str| {
+        skill_field(view, "Session skills", id, key)
+            .or_else(|| skill_field(view, "Skills", id, key))
+            .map(str::to_owned)
+    };
+    let mut seen = BTreeSet::new();
+    let mut cards = Vec::new();
+    for control in controls {
+        let ui::SystemChange::ResolveSkillConflict { winner, loser } = &control.change else {
+            continue;
+        };
+        let (first, second) = if winner < loser {
+            (winner, loser)
+        } else {
+            (loser, winner)
+        };
+        if !seen.insert((first.clone(), second.clone())) {
+            continue;
+        }
+        let name = |id: &str| field(id, "name").unwrap_or_else(|| id.to_owned());
+        let source = |id: &str| {
+            field(id, "location").unwrap_or_else(|| {
+                format!(
+                    "{id} \u{b7} {} \u{b7} {}",
+                    skill_source_label(field(id, "source").as_deref()),
+                    skill_scope_label(field(id, "scope").as_deref())
+                )
+            })
+        };
+        let scopes = (field(first, "scope"), field(second, "scope"));
+        let by_scope = matches!(
+            (scopes.0.as_deref(), scopes.1.as_deref()),
+            (Some("project"), Some("global")) | (Some("global"), Some("project"))
+        );
+        let label = |id: &str| {
+            if by_scope {
+                if field(id, "scope").as_deref() == Some("project") {
+                    "Project skill".to_owned()
+                } else {
+                    "Personal skill".to_owned()
+                }
+            } else {
+                format!("Keep {id}")
+            }
+        };
+        let mut choices = controls
+            .iter()
+            .filter_map(|control| match &control.change {
+                ui::SystemChange::ResolveSkillConflict { winner, loser }
+                    if (winner == first && loser == second)
+                        || (winner == second && loser == first) =>
+                {
+                    Some((label(winner), control.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        choices.sort_by_key(|(label, _)| label != "Project skill");
+        cards.push(SkillConflictCard {
+            title: if name(first) == name(second) {
+                format!("Choose the {} skill", name(first))
+            } else {
+                format!("Choose between {} and {}", name(first), name(second))
+            },
+            sources: [source(first), source(second)],
+            instructions: [first, second].map(|id| {
+                field(id, "content")
+                    .filter(|content| !content.trim().is_empty())
+                    .unwrap_or_else(|| "Instructions not reported.".into())
+            }),
+            choices,
+        });
+    }
+    cards
+}
+
 impl Desktop {
+    fn management_button(
+        &self,
+        id: String,
+        label: &str,
+        action: Option<HostAction>,
+        fill: Option<u32>,
+        palette: ShellPalette,
+    ) -> Stateful<Div> {
+        let Some(action) = action else {
+            return disabled_btn(id, label, palette);
+        };
+        let tx = self.sender.clone();
+        settings_pages::pref_option_button(
+            gpui_view::action_button(
+                id,
+                label.to_owned(),
+                label.to_owned(),
+                None,
+                Rc::new(move || {
+                    let _ = tx.try_send(action.clone());
+                }),
+            ),
+            palette,
+        )
+        .when_some(fill, |button, fill| {
+            button
+                .bg(rgb(fill))
+                .border_color(rgb(fill))
+                .text_color(rgb(palette.on_accent))
+        })
+    }
+
+    fn switch_row(
+        &self,
+        id: String,
+        label: &'static str,
+        on: bool,
+        enabled: bool,
+        action: HostAction,
+        palette: ShellPalette,
+    ) -> Div {
+        let tx = self.sender.clone();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .py(px(10.))
+            .border_b_1()
+            .border_color(rgb(palette.divider))
+            .child(div().text_color(rgb(palette.ink)).child(label))
+            .child(settings_pages::pref_toggle_button(
+                id,
+                label.to_owned(),
+                on,
+                enabled,
+                palette,
+                Rc::new(move || {
+                    let _ = tx.try_send(action.clone());
+                }),
+            ))
+    }
+
+    fn connected_switch_row(
+        &self,
+        id: String,
+        on: bool,
+        enabled: bool,
+        action: HostAction,
+        palette: ShellPalette,
+    ) -> Div {
+        self.switch_row(id, "Connected", on, enabled, action, palette)
+    }
+
+    fn provider_connected_row(
+        &self,
+        system: Option<&ui::SystemView>,
+        provider: &ProviderSummary,
+        palette: ShellPalette,
+    ) -> Div {
+        let enabled = !self.state.system_busy && !self.state.service_review_required;
+        match provider_connection(system, provider) {
+            ProviderConnection::Value => fact_row(
+                "Connected",
+                if provider.connected { "Yes" } else { "No" }.into(),
+                palette,
+            ),
+            ProviderConnection::Disconnect(id) => self.connected_switch_row(
+                "management-provider-connected".into(),
+                true,
+                enabled,
+                HostAction::ServiceForm(Form::Credential(id, CredentialAction::Remove)),
+                palette,
+            ),
+            ProviderConnection::Connect => {
+                let tx = self.sender.clone();
+                let id = provider.id.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(palette.divider))
+                    .child(div().text_color(rgb(palette.ink)).child("Connected"))
+                    .child(settings_pages::pref_toggle_button(
+                        "management-provider-connected".into(),
+                        "Connected".into(),
+                        false,
+                        enabled,
+                        palette,
+                        Rc::new(move || {
+                            let _ =
+                                tx.try_send(HostAction::ServiceForm(Form::Provider(id.clone())));
+                            let _ = tx.try_send(HostAction::Management(Action::ShowMore));
+                        }),
+                    ))
+            }
+        }
+    }
+
+    pub(super) fn skill_conflict_cards(
+        &self,
+        revision: u64,
+        view: &ui::SystemView,
+        controls: &[management::Control],
+        palette: ShellPalette,
+    ) -> Div {
+        let mut section = column().gap(px(14.));
+        for conflict in skill_conflict_cards_of(view, controls) {
+            let mut sources = column().gap(px(6.));
+            for (source, instructions) in conflict.sources.iter().zip(&conflict.instructions) {
+                sources = sources.child(panels::skill_comparison(source, instructions, palette));
+            }
+            let mut actions = div().flex().flex_wrap().gap_2();
+            for (index, (label, control)) in conflict.choices.iter().enumerate() {
+                let action = control.enabled.then(|| {
+                    HostAction::SystemChange(revision, view.source.clone(), control.change.clone())
+                });
+                actions = actions.child(self.management_button(
+                    control.label.clone(),
+                    label,
+                    action,
+                    (index == 0).then_some(palette.accent_solid),
+                    palette,
+                ));
+            }
+            section = section.child(
+                card(palette)
+                    .child(
+                        div()
+                            .text_color(rgb(palette.secondary_ink))
+                            .child("Two active skills conflict."),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child(view::safe_text(&conflict.title)),
+                    )
+                    .child(sources)
+                    .child(actions),
+            );
+        }
+        let requests = self.sender.clone();
+        let history = self.sender.clone();
+        section.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(action_btn(
+                    "management-conflict-requests",
+                    "All requests",
+                    None,
+                    false,
+                    palette,
+                    move || {
+                        let _ = requests.try_send(HostAction::OpenScreen(88));
+                    },
+                ))
+                .child(action_btn(
+                    "management-conflict-history",
+                    "Decision history",
+                    None,
+                    false,
+                    palette,
+                    move || {
+                        let _ = history.try_send(HostAction::OpenScreen(94));
+                    },
+                )),
+        )
+    }
+
     pub(super) fn open_management_screen(
         &mut self,
         id: usize,
@@ -1310,6 +1936,42 @@ impl Desktop {
         self.show_management_detail(page, window, cx);
     }
 
+    fn read_workload(&mut self) {
+        if let Some(revision) = self.state.connection.revision() {
+            self.write(Intent::ReadWorkload {
+                revision,
+                session: self.state.chat.selected_session.clone(),
+            });
+        }
+    }
+
+    fn poll_diagnostics(&mut self, cx: &mut Context<Root>) {
+        self.read_workload();
+        self.management_console.poll = Some(cx.spawn(async move |root, cx| {
+            loop {
+                cx.background_executor().timer(DIAGNOSTICS_REFRESH).await;
+                let open = root.update(cx, |root, cx| {
+                    root.0
+                        .as_mut()
+                        .is_some_and(|desktop| desktop.diagnostics_tick(cx))
+                });
+                if !matches!(open, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn diagnostics_tick(&mut self, cx: &mut Context<Root>) -> bool {
+        if !self.management_console.reads_diagnostics() {
+            return false;
+        }
+        self.read_workload();
+        self.sync_backend_settings(true);
+        cx.notify();
+        true
+    }
+
     fn show_management_detail(&mut self, page: Page, window: &mut Window, cx: &mut Context<Root>) {
         self.settings_list_open = false;
         if let Some(tab) = page.tab() {
@@ -1320,6 +1982,7 @@ impl Desktop {
             self.reset_service_form();
         }
         if page == Page::RuntimeDiagnostics {
+            self.poll_diagnostics(cx);
             self.monitoring_open = true;
             self.latency_log_open = true;
             if self.state.connection.revision().is_some() {
@@ -1353,6 +2016,7 @@ impl Desktop {
     ) {
         match action {
             Action::Open(page) => {
+                self.management_console.more = false;
                 self.management_console.drill_into(page);
                 self.show_management_detail(page, window, cx);
             }
@@ -1366,6 +2030,12 @@ impl Desktop {
                 window.focus(&self.system_close_focus, cx);
             }
             Action::Close => self.close_management(window, cx),
+            Action::More => self.management_console.more = !self.management_console.more,
+            Action::ShowMore => self.management_console.more = true,
+            Action::ToggleResources => {
+                self.management_console.resources_open = !self.management_console.resources_open;
+            }
+            Action::SelectBrowser(key) => self.management_console.selected_browser = Some(key),
             Action::Refresh(page) => match page {
                 Page::RuntimeDiagnostics => self.sync_backend_settings(true),
                 Page::Updates => {
@@ -1451,11 +2121,10 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .min_w_0();
-        if wide || self.settings_list_open {
-            shell_el = shell_el.child(self.settings_navigation(window, cx, palette));
-            if !wide {
-                return shell_el;
-            }
+        if wide {
+            shell_el = shell_el.children(self.pages_rail(page.screen_id(), window, cx, palette));
+        } else if self.settings_list_open {
+            return shell_el.child(self.settings_navigation(window, cx, palette));
         }
         let gutter = if wide {
             (width * 0.051).clamp(22., 100.)
@@ -1543,9 +2212,18 @@ impl Desktop {
                     .items_end()
                     .justify_between()
                     .gap_3()
-                    .child(panels::page_head("Management", page.label(), palette))
-                    .child(header_actions),
-            );
+                    .child(screen_index::v3_head("Management", page.label(), palette))
+                    .child(self.icon_button(
+                        "management-more",
+                        "More",
+                        icons::Icon::Command,
+                        palette,
+                        HostAction::Management(Action::More),
+                    )),
+            )
+            .when(self.management_console.more, |body| {
+                body.child(header_actions.justify_end())
+            });
 
         if let Some(tab) = page.tab()
             && tab.service().is_some()
@@ -1586,10 +2264,13 @@ impl Desktop {
             }
             Page::MachineManager => {
                 let compact = f32::from(window.viewport_size().width) <= RAIL_BREAKPOINT;
+                let devices = self.account_devices(true, compact, window, cx, palette);
+                let identity = self.account_identity();
                 column()
                     .gap(px(14.))
-                    .child(self.account_devices(true, compact, window, cx, palette))
+                    .child(devices)
                     .child(self.render_machine_manager(
+                        shows_connected_machine_row(&identity),
                         &state,
                         revision,
                         system,
@@ -1801,7 +2482,22 @@ impl Desktop {
             ));
         }
 
-        let mut section = column().gap(px(14.)).child(filters);
+        let more = self.management_console.more;
+        let search = panels::field_frame(
+            self.field(
+                "service-provider-search",
+                "Search providers",
+                "",
+                None,
+                window,
+                cx,
+            ),
+            palette,
+        );
+        let mut section = column().gap(px(14.)).child(search);
+        if more {
+            section = section.child(filters);
+        }
         if let Some(notice) = &state.service_notice {
             section = section.child(note_box(view::safe_text(notice), palette));
         }
@@ -1818,7 +2514,7 @@ impl Desktop {
                 palette,
             ));
         } else {
-            let mut list = card(palette).gap(px(2.));
+            let mut list = column().gap(px(2.));
             for item in &items {
                 let active = selected_id.as_deref() == Some(item.id.as_str());
                 let tx = self.sender.clone();
@@ -1827,66 +2523,28 @@ impl Desktop {
                     format!("management-provider-{}", item.id),
                     active,
                     palette,
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .w_full()
-                        .child(
-                            column()
-                                .gap(px(2.))
-                                .flex_1()
-                                .min_w(px(160.))
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.ink))
-                                        .child(view::safe_text(&item.name)),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(MONO)
-                                        .text_size(px(12.))
-                                        .text_color(rgb(palette.secondary_ink))
-                                        .child(if item.methods.is_empty() {
-                                            view::safe_text(&item.id)
-                                        } else {
-                                            item.methods.join(" · ")
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(state_mark(
-                                    if item.connected {
-                                        "Connected"
-                                    } else {
-                                        "Available"
-                                    },
-                                    if item.connected {
-                                        Tone::Success
-                                    } else {
-                                        Tone::Neutral
-                                    },
-                                    palette,
-                                ))
-                                .child(
-                                    div()
-                                        .font_family(MONO)
-                                        .text_size(px(12.))
-                                        .text_color(rgb(palette.secondary_ink))
-                                        .child(format!(
-                                            "{} models · {} profiles",
-                                            item.model_count, item.profile_count
-                                        )),
-                                ),
-                        ),
+                    v3_row(
+                        icons::Icon::Cube,
+                        view::safe_text(&item.name),
+                        if item.methods.is_empty() {
+                            view::safe_text(&item.id)
+                        } else {
+                            item.methods.join(" \u{b7} ")
+                        },
+                        palette,
+                    )
+                    .when(item.connected, |row| {
+                        row.child(icons::icon(
+                            icons::Icon::Check,
+                            16.,
+                            palette.success_graphic,
+                        ))
+                    })
+                    .child(icons::icon(
+                        icons::Icon::ChevronRight,
+                        16.,
+                        palette.secondary_ink,
+                    )),
                     move || {
                         let _ =
                             tx.try_send(HostAction::Management(Action::SelectProvider(id.clone())));
@@ -1899,8 +2557,7 @@ impl Desktop {
                 .iter()
                 .find(|item| Some(item.id.as_str()) == selected_id.as_deref())
             {
-                let mut detail = card(palette)
-                    .child(panels::caps("Selected provider", palette))
+                let facts = column()
                     .child(fact_row(
                         "Provider ID",
                         view::safe_text(&selected.id),
@@ -1935,25 +2592,69 @@ impl Desktop {
                         },
                         palette,
                     ));
-                detail = detail.child(div().flex().child(action_btn(
-                    "management-open-accounts",
-                    "Manage accounts",
-                    None,
-                    false,
-                    palette,
-                    {
-                        let tx = self.sender.clone();
+                let choose = self.sender.clone();
+                let add = self.sender.clone();
+                let mut detail = card(palette)
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child(view::safe_text(&selected.name)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(10.))
+                            .child(action_btn(
+                                "management-open-accounts",
+                                "Manage accounts",
+                                None,
+                                false,
+                                palette,
+                                {
+                                    let tx = self.sender.clone();
+                                    move || {
+                                        let _ = tx.try_send(HostAction::Management(Action::Open(
+                                            Page::ProviderAccounts,
+                                        )));
+                                    }
+                                },
+                            ))
+                            .child(action_btn(
+                                "management-choose-model",
+                                "Choose model",
+                                None,
+                                false,
+                                palette,
+                                move || {
+                                    let _ = choose.try_send(HostAction::SettingsPage(54));
+                                },
+                            )),
+                    )
+                    .child(self.provider_connected_row(system, selected, palette));
+                if more {
+                    detail = detail.child(facts);
+                } else {
+                    detail = detail.child(div().flex().child(action_btn(
+                        "management-add-provider",
+                        "Add provider",
+                        None,
+                        false,
+                        palette,
                         move || {
-                            let _ = tx.try_send(HostAction::Management(Action::Open(
-                                Page::ProviderAccounts,
-                            )));
-                        }
-                    },
-                )));
+                            let _ = add.try_send(HostAction::Management(Action::More));
+                        },
+                    )));
+                }
                 section = section.child(detail);
             }
         }
-        section.child(self.provider_forms(system, window, cx))
+        if more || items.is_empty() {
+            section = section.child(self.provider_forms(system, window, cx));
+        }
+        section
     }
 
     fn render_provider_accounts(
@@ -1977,6 +2678,9 @@ impl Desktop {
             || self.state.service_attempt.is_some();
 
         let mut section = column().gap(px(14.));
+        if let Some(notice) = &self.state.service_notice {
+            section = section.child(note_box(view::safe_text(notice), palette));
+        }
         if accounts.is_empty() {
             section = section.child(note_box(
                 if system.is_none() {
@@ -1996,32 +2700,17 @@ impl Desktop {
                     format!("management-account-{}", account.row_id),
                     active,
                     palette,
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .w_full()
-                        .child(
-                            column()
-                                .gap(px(2.))
-                                .flex_1()
-                                .min_w(px(160.))
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.ink))
-                                        .child(view::safe_text(&account.label)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(rgb(palette.secondary_ink))
-                                        .child(view::safe_text(&account_line(account))),
-                                ),
-                        )
-                        .child(div().text_color(rgb(palette.tertiary_ink)).child("›")),
+                    v3_row(
+                        icons::Icon::UserRound,
+                        view::safe_text(&account.label),
+                        view::safe_text(&account_line(account)),
+                        palette,
+                    )
+                    .child(icons::icon(
+                        icons::Icon::ChevronRight,
+                        16.,
+                        palette.secondary_ink,
+                    )),
                     move || {
                         let _ =
                             tx.try_send(HostAction::Management(Action::SelectAccount(key.clone())));
@@ -2058,47 +2747,57 @@ impl Desktop {
                 },
                 palette,
             ));
+            if selected.kind == "oauth" {
+                detail = detail.child(
+                    div()
+                        .text_color(rgb(palette.secondary_ink))
+                        .child("Continue in the provider\u{2019}s sign-in window."),
+                );
+            }
+            let form =
+                |action| HostAction::ServiceForm(Form::Credential(selected.id.clone(), action));
             let mut actions = div().flex().flex_wrap().items_center().gap_2();
             if selected.credential {
-                for (name, action, allowed) in [
-                    ("Save name", CredentialAction::Rename, true),
-                    (
-                        "Set default",
-                        CredentialAction::Activate,
-                        selected.can_set_default,
-                    ),
-                    (
-                        "Refresh credential",
-                        CredentialAction::Refresh,
-                        selected.can_refresh,
-                    ),
-                    ("Remove", CredentialAction::Remove, true),
-                ] {
-                    if allowed {
-                        actions = actions.child(self.service_button(
-                            &format!("credential-{}-{name}", selected.id),
-                            name,
-                            Form::Credential(selected.id.clone(), action),
-                            enabled,
-                            palette,
-                        ));
-                    }
-                }
+                actions = actions.child(self.management_button(
+                    format!("credential-{}-Save name", selected.id),
+                    "Save name",
+                    enabled.then(|| form(CredentialAction::Rename)),
+                    Some(palette.accent_solid),
+                    palette,
+                ));
             }
-            section = section.child(detail.child(actions));
-        }
-        if !accounts.is_empty() {
-            let tx = self.sender.clone();
-            section = section.child(div().flex().child(action_btn(
-                "management-account-connect",
+            actions = actions.child(self.management_button(
+                "management-account-connect".into(),
                 "Connect account",
-                Some(connecting),
-                false,
+                Some(HostAction::Management(Action::ConnectAccount)),
+                None,
                 palette,
-                move || {
-                    let _ = tx.try_send(HostAction::Management(Action::ConnectAccount));
-                },
-            )));
+            ));
+            if selected.credential {
+                actions = actions.child(self.management_button(
+                    format!("credential-{}-Remove", selected.id),
+                    "Disconnect",
+                    enabled.then(|| form(CredentialAction::Remove)),
+                    Some(palette.danger_graphic),
+                    palette,
+                ));
+            }
+            detail = detail.child(actions);
+            let secondary = secondary_account_actions(selected);
+            if self.management_console.more && !secondary.is_empty() {
+                let mut extra = div().flex().flex_wrap().items_center().gap_2();
+                for (name, action) in secondary {
+                    extra = extra.child(self.management_button(
+                        format!("credential-{}-{name}", selected.id),
+                        name,
+                        enabled.then(|| form(action)),
+                        None,
+                        palette,
+                    ));
+                }
+                detail = detail.child(extra);
+            }
+            section = section.child(detail);
         }
         if connecting {
             section = section.child(self.provider_forms(system, window, cx));
@@ -2125,8 +2824,9 @@ impl Desktop {
             ),
             palette,
         );
+        let more = self.management_console.more;
         let query = self.field_text(MCP_SEARCH);
-        let items = mcp_items(system, &query);
+        let items = mcp_servers(system, &query);
         let selected_key = self
             .management_console
             .selected_mcp
@@ -2149,7 +2849,7 @@ impl Desktop {
                 palette,
             ));
         } else {
-            let mut list = card(palette).gap(px(2.));
+            let mut list = column().gap(px(2.));
             for item in &items {
                 let active = selected_key.as_deref() == Some(item.key.as_str());
                 let tx = self.sender.clone();
@@ -2158,42 +2858,24 @@ impl Desktop {
                     format!("management-mcp-{}", item.key),
                     active,
                     palette,
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .w_full()
-                        .child(
-                            column()
-                                .gap(px(2.))
-                                .flex_1()
-                                .min_w(px(160.))
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.ink))
-                                        .child(view::safe_text(&item.name)),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(MONO)
-                                        .text_size(px(12.))
-                                        .text_color(rgb(palette.secondary_ink))
-                                        .child(view::safe_text(&item.detail)),
-                                ),
-                        )
-                        .child(state_mark(
-                            format!("{} · {}", item.kind, view::safe_text(&item.state)),
-                            if item.state == "connected" {
-                                Tone::Success
-                            } else {
-                                Tone::Neutral
-                            },
-                            palette,
-                        )),
+                    v3_row(
+                        icons::Icon::Cube,
+                        view::safe_text(&item.name),
+                        view::safe_text(&mcp_summary_line(system, item)),
+                        palette,
+                    )
+                    .when(item.state == "connected", |row| {
+                        row.child(icons::icon(
+                            icons::Icon::Check,
+                            16.,
+                            palette.success_graphic,
+                        ))
+                    })
+                    .child(icons::icon(
+                        icons::Icon::ChevronRight,
+                        16.,
+                        palette.secondary_ink,
+                    )),
                     move || {
                         let _ = tx.try_send(HostAction::Management(Action::SelectMcp(key.clone())));
                     },
@@ -2205,21 +2887,97 @@ impl Desktop {
                 .iter()
                 .find(|item| Some(item.key.as_str()) == selected_key.as_deref())
             {
-                section = section.child(
-                    card(palette)
-                        .child(panels::caps("Selected MCP entry", palette))
-                        .child(fact_row("Kind", selected.kind.to_owned(), palette))
-                        .child(fact_row("Name", view::safe_text(&selected.name), palette))
-                        .child(fact_row(
-                            "Detail",
-                            view::safe_text(&selected.detail),
+                let connected = selected.state == "connected";
+                let (resources, templates) = mcp_catalog(system, &selected.name);
+                let names = if resources.is_empty() {
+                    "No resources advertised".to_owned()
+                } else {
+                    resources.join(" \u{b7} ")
+                };
+                let toggle = self.sender.clone();
+                let viewer = self.sender.clone();
+                let mut detail = card(palette)
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child(view::safe_text(&selected.name)),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(palette.secondary_ink))
+                            .child(view::safe_text(&mcp_summary_line(system, selected))),
+                    )
+                    .child(body_row_button(
+                        "management-mcp-resources".into(),
+                        false,
+                        palette,
+                        v3_row(
+                            icons::Icon::Layers,
+                            "Resources".into(),
+                            view::safe_text(&names),
                             palette,
-                        ))
-                        .child(fact_row("State", view::safe_text(&selected.state), palette)),
-                );
+                        )
+                        .child(icons::icon(
+                            icons::Icon::ChevronRight,
+                            16.,
+                            palette.secondary_ink,
+                        )),
+                        move || {
+                            let _ =
+                                toggle.try_send(HostAction::Management(Action::ToggleResources));
+                        },
+                    ));
+                if self.management_console.resources_open {
+                    for name in &resources {
+                        detail = detail.child(fact_row("Resource", view::safe_text(name), palette));
+                    }
+                    for name in &templates {
+                        detail = detail.child(fact_row("Template", view::safe_text(name), palette));
+                    }
+                }
+                detail = detail.child(body_row_button(
+                    "management-mcp-viewer".into(),
+                    false,
+                    palette,
+                    v3_row(
+                        icons::Icon::Cube,
+                        "Result viewer".into(),
+                        "Interactive content".into(),
+                        palette,
+                    )
+                    .child(icons::icon(
+                        icons::Icon::ChevronRight,
+                        16.,
+                        palette.secondary_ink,
+                    )),
+                    move || {
+                        let _ = viewer.try_send(HostAction::OpenScreen(100));
+                    },
+                ));
+                let enabled = !self.state.system_busy && !self.state.service_review_required;
+                detail = detail.child(self.connected_switch_row(
+                    "management-mcp-connected".into(),
+                    connected,
+                    enabled,
+                    HostAction::ServiceForm(Form::Mcp(
+                        selected.name.clone(),
+                        mcp_switch_action(connected),
+                    )),
+                    palette,
+                ));
+                if !connected {
+                    detail = detail.child(fact_row(
+                        "Status",
+                        view::safe_text(&selected.state),
+                        palette,
+                    ));
+                }
+                section = section.child(detail);
             }
         }
-        if let Some(system) = system {
+        if let Some(system) = system.filter(|_| more) {
             section = section.child(self.mcp_forms(system, window, cx));
         }
         section
@@ -2277,49 +3035,18 @@ impl Desktop {
             ));
         }
 
-        let mut section = column().gap(px(14.)).child(search).child(filters);
+        let more = self.management_console.more;
+        let mut section = column().gap(px(14.)).child(search);
+        if more || filter != SkillFilter::All {
+            section = section.child(filters);
+        }
         if let (Some(rev), Some(view)) = (revision, system) {
             let controls = management::skill_choices(
                 view,
                 state.chat.session.as_ref().map(|row| row.id.as_str()),
             );
             if !controls.is_empty() {
-                let resolve = card(palette)
-                    .child(panels::caps("Resolve active skill conflict", palette))
-                    .child(note_box(
-                        "Choose which conflicting skill stays active in the current Session.",
-                        palette,
-                    ));
-                let mut actions = div().flex().flex_wrap().gap_2();
-                for control in controls {
-                    if control.enabled {
-                        let source = view.source.clone();
-                        let label = control.label.clone();
-                        let change = control.change.clone();
-                        let tx = self.sender.clone();
-                        actions = actions.child(action_btn(
-                            format!("management-resolve-{label}"),
-                            label,
-                            None,
-                            false,
-                            palette,
-                            move || {
-                                let _ = tx.try_send(HostAction::SystemChange(
-                                    rev,
-                                    source.clone(),
-                                    change.clone(),
-                                ));
-                            },
-                        ));
-                    } else {
-                        actions = actions.child(disabled_btn(
-                            format!("management-resolve-disabled-{}", control.label),
-                            &control.label,
-                            palette,
-                        ));
-                    }
-                }
-                section = section.child(resolve.child(actions));
+                section = section.child(self.skill_conflict_cards(rev, view, &controls, palette));
             }
         }
 
@@ -2333,51 +3060,30 @@ impl Desktop {
                 palette,
             ));
         } else {
-            let mut list = card(palette).gap(px(2.));
+            let mut list = column().gap(px(2.));
             for item in &items {
                 let active = selected_id.as_deref() == Some(item.id.as_str());
                 let tx = self.sender.clone();
                 let id = item.id.clone();
-                let mut meta = vec![view::safe_text(&item.id)];
-                if item.source.is_some() {
-                    meta.push(skill_source_label(item.source.as_deref()).to_owned());
-                }
-                if item.scope.is_some() {
-                    meta.push(skill_scope_label(item.scope.as_deref()).to_owned());
-                }
-                let (badge_label, badge_tone) = skill_activation_badge(item);
                 list = list.child(body_row_button(
                     format!("management-skill-{}", item.id),
                     active,
                     palette,
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .w_full()
-                        .child(
-                            column()
-                                .gap(px(2.))
-                                .flex_1()
-                                .min_w(px(160.))
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.ink))
-                                        .child(view::safe_text(&item.name)),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(MONO)
-                                        .text_size(px(12.))
-                                        .text_color(rgb(palette.secondary_ink))
-                                        .child(meta.join(" · ")),
-                                ),
-                        )
-                        .child(state_mark(badge_label, badge_tone, palette)),
+                    v3_row(
+                        icons::Icon::Cube,
+                        view::safe_text(&item.name),
+                        format!(
+                            "{} \u{b7} {}",
+                            skill_activation_badge(item).0,
+                            skill_scope_label(item.scope.as_deref())
+                        ),
+                        palette,
+                    )
+                    .child(icons::icon(
+                        icons::Icon::ChevronRight,
+                        16.,
+                        palette.secondary_ink,
+                    )),
                     move || {
                         let _ =
                             tx.try_send(HostAction::Management(Action::SelectSkill(id.clone())));
@@ -2400,41 +3106,61 @@ impl Desktop {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                section = section.child(
-                    card(palette)
-                        .child(panels::caps("Selected skill", palette))
-                        .child(fact_row("ID", view::safe_text(&selected.id), palette))
-                        .child(fact_row(
-                            "Activation",
-                            skill_activation_detail(&selected.activation),
-                            palette,
-                        ))
-                        .child(fact_row(
-                            "Source",
-                            skill_source_label(selected.source.as_deref()).to_owned(),
-                            palette,
-                        ))
-                        .child(fact_row(
-                            "Scope",
-                            skill_scope_label(selected.scope.as_deref()).to_owned(),
-                            palette,
-                        ))
-                        .child(fact_row(
-                            "Invocation",
-                            skill_invocation_label(selected.slash, selected.autoinvoke).to_owned(),
-                            palette,
-                        ))
-                        .child(fact_row("Conflicts", conflicts_text, palette))
-                        .child(fact_row(
-                            "Description",
-                            if selected.description.is_empty() {
-                                "No description reported.".into()
-                            } else {
-                                view::safe_text(&selected.description)
-                            },
-                            palette,
-                        )),
+                let source = format!(
+                    "Source \u{b7} {} \u{b7} {}",
+                    skill_source_label(selected.source.as_deref()),
+                    skill_scope_label(selected.scope.as_deref())
                 );
+                let tx = self.sender.clone();
+                let detail = card(palette)
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child(view::safe_text(&selected.name)),
+                    )
+                    .child(div().text_color(rgb(palette.secondary_ink)).child(source))
+                    .when(!selected.conflict_ids.is_empty(), |detail| {
+                        detail.child(action_btn(
+                            "management-skill-conflict",
+                            "Skill conflict",
+                            None,
+                            false,
+                            palette,
+                            move || {
+                                let _ = tx.try_send(HostAction::Management(Action::SkillFilter(
+                                    SkillFilter::Conflicts,
+                                )));
+                            },
+                        ))
+                    })
+                    .when(more, |detail| {
+                        detail
+                            .child(fact_row("ID", view::safe_text(&selected.id), palette))
+                            .child(fact_row(
+                                "Activation",
+                                skill_activation_detail(&selected.activation),
+                                palette,
+                            ))
+                            .child(fact_row(
+                                "Invocation",
+                                skill_invocation_label(selected.slash, selected.autoinvoke)
+                                    .to_owned(),
+                                palette,
+                            ))
+                            .child(fact_row("Conflicts", conflicts_text, palette))
+                            .child(fact_row(
+                                "Description",
+                                if selected.description.is_empty() {
+                                    "No description reported.".into()
+                                } else {
+                                    view::safe_text(&selected.description)
+                                },
+                                palette,
+                            ))
+                    });
+                section = section.child(detail);
             }
         }
         section
@@ -2470,11 +3196,7 @@ impl Desktop {
                     section =
                         section.child(note_box("No plugins match the current search.", palette));
                 } else {
-                    let mut list = column()
-                        .id("management-plugin-list")
-                        .gap(px(2.))
-                        .max_h(px(PLUGIN_LIST_HEIGHT))
-                        .overflow_y_scroll();
+                    let mut list = column().id("management-plugin-list").gap(px(2.));
                     for entry in &filtered {
                         let active = selected_id.as_deref() == Some(entry.id);
                         let tx = self.sender.clone();
@@ -2495,43 +3217,21 @@ impl Desktop {
                         } else {
                             meta.join(" · ")
                         };
-                        let badge = entry
-                            .kind
-                            .map(|kind| plugin_kind_label(Some(kind)))
-                            .unwrap_or("Read-only");
                         list = list.child(body_row_button(
                             format!("management-plugin-{}", entry.id),
                             active,
                             palette,
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .w_full()
-                                .child(
-                                    column()
-                                        .gap(px(2.))
-                                        .flex_1()
-                                        .min_w(px(160.))
-                                        .child(
-                                            div()
-                                                .font_family(MONO)
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(palette.ink))
-                                                .child(view::safe_text(entry.id)),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(MONO)
-                                                .text_size(px(12.))
-                                                .text_color(rgb(palette.secondary_ink))
-                                                .child(subtitle),
-                                        ),
-                                )
-                                .child(state_mark(badge, Tone::Neutral, palette)),
+                            v3_row(
+                                icons::Icon::Cube,
+                                view::safe_text(entry.id),
+                                subtitle,
+                                palette,
+                            )
+                            .child(icons::icon(
+                                icons::Icon::ChevronRight,
+                                16.,
+                                palette.secondary_ink,
+                            )),
                             move || {
                                 let _ = tx.try_send(HostAction::Management(Action::SelectPlugin(
                                     owned.clone(),
@@ -2805,83 +3505,172 @@ impl Desktop {
         cx: &mut App,
         palette: ShellPalette,
     ) -> Div {
-        let mut section = column().gap(px(14.));
-        let mut facts = card(palette).child(panels::caps("Browser targets", palette));
-        let rows = browser_rows(system, state.interaction.as_ref());
-        if rows.is_empty() {
-            facts = facts.child(note_box(
-                browser_empty_note(system.is_some(), &state.system),
-                palette,
-            ));
+        const BROWSER_SEARCH: &str = "management-browser-search";
+        let search = panels::field_frame(
+            self.field(BROWSER_SEARCH, "Search browser", "", None, window, cx),
+            palette,
+        );
+        let query = self.field_text(BROWSER_SEARCH);
+        let targets = browser_targets(system, &query);
+        let selected = self
+            .management_console
+            .selected_browser
+            .and_then(|key| targets.iter().find(|target| target.key == key))
+            .or_else(|| targets.first());
+        let mut section = column().gap(px(14.)).child(search);
+        if targets.is_empty() {
+            section = section.child(note_box("No browser target matches this search.", palette));
         } else {
-            for (label, value) in rows {
-                facts = facts.child(fact_row(label, value, palette));
+            let mut list = column().gap(px(2.));
+            for target in &targets {
+                let active = selected.is_some_and(|selected| selected.key == target.key);
+                let tx = self.sender.clone();
+                let key = target.key;
+                list = list.child(body_row_button(
+                    format!("management-browser-target-{key}"),
+                    active,
+                    palette,
+                    v3_row(
+                        icons::Icon::Globe,
+                        target.name.into(),
+                        target.summary.clone(),
+                        palette,
+                    )
+                    .child(icons::icon(
+                        icons::Icon::ChevronRight,
+                        16.,
+                        palette.secondary_ink,
+                    )),
+                    move || {
+                        let _ = tx.try_send(HostAction::Management(Action::SelectBrowser(key)));
+                    },
+                ));
             }
+            section = section.child(list);
         }
-        section = section.child(facts);
+        if system.is_none() {
+            section = section.child(note_box(browser_empty_note(false, &state.system), palette));
+        }
 
-        if let (Some(rev), Some(view)) = (revision, system) {
-            let body = management::body_with_remote(
+        let body = system.map(|view| {
+            management::body_with_remote(
                 view,
                 management::Tab::Browser,
                 state.chat.session.as_ref().map(|row| row.id.as_str()),
                 state.system_busy,
                 state.remote_pending,
-            );
-            if let Some(reason) = management::browser_blocked_reason(
-                &body.controls,
-                state.chat.session.is_some(),
-                state.system_busy || state.remote_pending.is_some(),
-            ) {
-                section = section.child(
+            )
+        });
+        if let Some(target) = selected {
+            let mut detail = card(palette)
+                .child(
                     div()
-                        .id("management-browser-blocked")
-                        .role(gpui::Role::Group)
-                        .aria_label(reason)
-                        .child(note_box(reason, palette)),
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.ink))
+                        .child(target.name),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(palette.secondary_ink))
+                        .child(target.summary.clone()),
                 );
-            }
-            let mut actions = div().flex().flex_wrap().gap_2();
-            for control in body.controls {
-                if control.enabled
-                    && matches!(
-                        &control.change,
-                        ui::SystemChange::IsolatedBrowserStart { .. }
+            for (title, line, lost) in &target.tabs {
+                detail = detail.child(
+                    v3_row(
+                        icons::Icon::Globe,
+                        view::safe_text(title),
+                        view::safe_text(line),
+                        palette,
                     )
-                {
-                    section = section.child(panels::field_frame(
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(palette.divider)),
+                );
+                if *lost {
+                    detail = detail.child(note_box("Target lost", palette));
+                }
+            }
+            if let (Some(rev), Some(view), Some(body)) = (revision, system, &body) {
+                if target.key == "isolated" {
+                    detail = detail.child(panels::field_frame(
                         self.field("browser-url", "Isolated browser URL", "", None, window, cx),
                         palette,
                     ));
                 }
-                if control.enabled {
-                    let source = view.source.clone();
-                    let label = control.label.clone();
-                    let change = control.change.clone();
-                    let tx = self.sender.clone();
-                    actions = actions.child(action_btn(
-                        format!("management-browser-{label}"),
-                        label,
-                        None,
-                        false,
-                        palette,
-                        move || {
-                            let _ = tx.try_send(HostAction::SystemChange(
+                let mut actions = div().flex().flex_wrap().gap_2();
+                let mut switch = None;
+                for control in &body.controls {
+                    if browser_control_target(&control.change) != Some(target.key) {
+                        continue;
+                    }
+                    let is_switch = matches!(
+                        (&control.change, target.active),
+                        (ui::SystemChange::IsolatedBrowserStop, true)
+                            | (ui::SystemChange::IsolatedBrowserStart { .. }, false)
+                    ) && target.key == "isolated";
+                    if is_switch {
+                        switch = Some((control.enabled, control.change.clone()));
+                    } else if control.enabled {
+                        actions = actions.child(self.management_button(
+                            format!("management-browser-{}", control.label),
+                            &control.label,
+                            Some(HostAction::SystemChange(
                                 rev,
-                                source.clone(),
-                                change.clone(),
-                            ));
-                        },
-                    ));
-                } else {
-                    actions = actions.child(disabled_btn(
-                        format!("management-browser-disabled-{}", control.label),
-                        &control.label,
-                        palette,
-                    ));
+                                view.source.clone(),
+                                control.change.clone(),
+                            )),
+                            None,
+                            palette,
+                        ));
+                    } else {
+                        actions = actions.child(disabled_btn(
+                            format!("management-browser-disabled-{}", control.label),
+                            &control.label,
+                            palette,
+                        ));
+                    }
                 }
+                detail = detail.child(actions);
+                detail = match switch {
+                    Some((enabled, change)) => detail.child(self.switch_row(
+                        "management-browser-active".into(),
+                        "Active",
+                        target.active,
+                        enabled,
+                        HostAction::SystemChange(rev, view.source.clone(), change),
+                        palette,
+                    )),
+                    None => detail.child(fact_row(
+                        "Active",
+                        if target.active { "Yes" } else { "No" }.into(),
+                        palette,
+                    )),
+                };
             }
-            section = section.child(actions);
+            section = section.child(detail);
+        }
+        if let Some(body) = &body
+            && let Some(reason) = management::browser_blocked_reason(
+                &body.controls,
+                state.chat.session.is_some(),
+                state.system_busy || state.remote_pending.is_some(),
+            )
+        {
+            section = section.child(
+                div()
+                    .id("management-browser-blocked")
+                    .role(gpui::Role::Group)
+                    .aria_label(reason)
+                    .child(note_box(reason, palette)),
+            );
+        }
+        if self.management_console.more {
+            let mut facts = card(palette).child(panels::caps("Reported browser state", palette));
+            for (label, value) in browser_rows(system, state.interaction.as_ref()) {
+                facts = facts.child(fact_row(label, value, palette));
+            }
+            section = section.child(facts);
         }
 
         let mut links = div().flex().flex_wrap().gap_2();
@@ -2916,6 +3705,7 @@ impl Desktop {
 
     fn render_machine_manager(
         &self,
+        local_row: bool,
         state: &ui::State,
         revision: Option<u64>,
         system: Option<&ui::SystemView>,
@@ -2923,17 +3713,21 @@ impl Desktop {
         palette: ShellPalette,
     ) -> Div {
         let (phase_label, phase_tone, phase_detail) = connection_summary(&state.connection.phase);
+        let mode = match state.settings.mode {
+            Mode::Own => "Own backend",
+            Mode::Shared => "Shared backend",
+        };
+        let settings_tx = self.sender.clone();
         let mut overview = card(palette)
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.ink))
+                    .child("Connected machine"),
+            )
             .child(state_mark(phase_label, phase_tone, palette))
-            .child(fact_row(
-                "Backend mode",
-                match state.settings.mode {
-                    Mode::Own => "Own backend",
-                    Mode::Shared => "Shared backend",
-                }
-                .into(),
-                palette,
-            ))
+            .child(fact_row("Backend mode", mode.into(), palette))
             .child(fact_row("Connection", phase_detail, palette));
         if let Some(settings) = backend_settings {
             let awake = match &settings.keep_awake {
@@ -2945,7 +3739,51 @@ impl Desktop {
             overview = overview.child(fact_row("Keep awake", awake, palette));
         }
 
-        let mut section = column().gap(px(14.)).child(overview);
+        let pair_tx = self.sender.clone();
+        overview = overview.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(action_btn(
+                    "management-pair-device",
+                    "Pair a device",
+                    None,
+                    false,
+                    palette,
+                    move || {
+                        let _ = pair_tx.try_send(HostAction::OpenScreen(67));
+                    },
+                ))
+                .child(action_btn(
+                    "management-open-machine-settings",
+                    "Machine settings",
+                    None,
+                    false,
+                    palette,
+                    move || {
+                        let _ = settings_tx.try_send(HostAction::SettingsPage(59));
+                    },
+                )),
+        );
+        let device = v3_row(
+            icons::Icon::Cube,
+            "Connected machine".into(),
+            mode.into(),
+            palette,
+        )
+        .py(px(10.))
+        .border_b_1()
+        .border_color(rgb(palette.divider))
+        .child(icons::icon(
+            icons::Icon::Check,
+            16.,
+            palette.success_graphic,
+        ));
+        let mut section = column()
+            .gap(px(14.))
+            .when(local_row, |section| section.child(device))
+            .child(overview);
         if let (Some(rev), Some(view)) = (revision, system) {
             let body = management::body_with_remote(
                 view,
@@ -3074,7 +3912,9 @@ impl Desktop {
                     remote_card = remote_card.child(note_box(outcome.label(), palette));
                 }
             }
-            section = section.child(remote_card);
+            if local_row || self.management_console.more || issued.is_some() {
+                section = section.child(remote_card);
+            }
         } else {
             section = section.child(note_box(
                 view::unavailable(&state.system, "Remote & pairing"),
@@ -3082,19 +3922,7 @@ impl Desktop {
             ));
         }
 
-        section.child(div().flex().child(action_btn(
-            "management-open-machine-settings",
-            "Open Machine settings",
-            None,
-            false,
-            palette,
-            {
-                let tx = self.sender.clone();
-                move || {
-                    let _ = tx.try_send(HostAction::SettingsPage(59));
-                }
-            },
-        )))
+        section
     }
 
     fn render_diagnostics(
@@ -3156,21 +3984,38 @@ impl Desktop {
                         .child("Round trip to the backend"),
                 ),
         );
-        section = section.child(stats);
-        if let Some(settings) = backend_settings {
-            let not_reported = || "The backend sends no value".to_owned();
-            section = section.child(
-                card(palette)
-                    .child(panels::caps("Connection to the backend", palette))
-                    .child(fact_row(
-                        "Transport",
-                        transport_label(state.connection.mode),
-                        palette,
-                    ))
-                    .child(fact_row("Projection delay", not_reported(), palette))
-                    .child(fact_row("Active streams", not_reported(), palette))
-                    .child(fact_row("Last interruption", not_reported(), palette)),
-            );
+        section = section.children(
+            [
+                ("Transport", transport_label(state.connection.mode)),
+                ("Projection delay", "Runtime does not measure it".to_owned()),
+                ("Active streams", "Runtime does not measure it".to_owned()),
+                (
+                    "Last interruption",
+                    "Runtime does not measure it".to_owned(),
+                ),
+            ]
+            .map(|(title, value)| {
+                v3_row(icons::Icon::Activity, title.to_owned(), value, palette)
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(palette.divider))
+            }),
+        );
+        section = section.children(
+            diagnostics_rows(state, management::now_ms())
+                .into_iter()
+                .map(|(title, value)| {
+                    v3_row(icons::Icon::Activity, title, value, palette)
+                        .py(px(10.))
+                        .border_b_1()
+                        .border_color(rgb(palette.divider))
+                }),
+        );
+        let more = self.management_console.more;
+        if more {
+            section = section.child(stats);
+        }
+        if let Some(settings) = backend_settings.filter(|_| more) {
             let mut latency_card = card(palette).child(panels::caps("Latency samples", palette));
             match &settings.samples {
                 Read::Ready(samples) if samples.is_empty() => {
@@ -3233,7 +4078,7 @@ impl Desktop {
                 }
             }
             section = section.child(monitor_card);
-        } else {
+        } else if more {
             section = section.child(note_box(
                 view::unavailable(&state.backend_settings, "Diagnostics"),
                 palette,
@@ -3277,15 +4122,57 @@ impl Desktop {
             self.update_relaunch_blocked(),
             self.update_relaunch.attempted(),
         );
+        let hero = div()
+            .debug_selector(|| "management-updates-banner".into())
+            .relative()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(6.))
+            .w_full()
+            .min_h(px(154.))
+            .px(px(28.))
+            .rounded(px(18.))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .bg(rgb(palette.chrome))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(gpui::relative(0.5))
+                    .max_w(px(462.))
+                    .child(
+                        drawing(
+                            |_, _, _| (),
+                            move |bounds, (), window, _| paint_mountains(window, bounds, palette),
+                        )
+                        .size_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.success_ink))
+                    .child(format!("INSTALLED \u{b7} {}", summary.current_version)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .text_size(px(28.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.ink))
+                    .child(summary.status_label),
+            );
         let mut status_card = card(palette)
             .child(state_mark(
                 summary.status_label,
                 summary.status_tone,
-                palette,
-            ))
-            .child(fact_row(
-                "Current version",
-                summary.current_version.to_owned(),
                 palette,
             ))
             .child(fact_row(
@@ -3380,7 +4267,10 @@ impl Desktop {
                 },
             ));
         }
-        column().gap(px(14.)).child(status_card.child(actions))
+        column()
+            .gap(px(14.))
+            .child(hero)
+            .child(status_card.child(actions))
     }
 }
 
@@ -3593,6 +4483,172 @@ mod tests {
         }
     }
 
+    fn section(system: &mut SystemView, name: &str, rows: DisplayValue) {
+        system.sections.insert(name.to_owned(), rows);
+    }
+
+    #[test]
+    fn a_made_up_skill_conflict_shows_both_sources_and_a_choice_for_each() {
+        let mut system = sample_system();
+        let skill = |id: &str, scope: &str| {
+            fields(vec![
+                ("id", text(id)),
+                ("name", text("release")),
+                ("scope", text(scope)),
+                ("location", text(&format!("/synthetic/{id}"))),
+            ])
+        };
+        section(
+            &mut system,
+            "Skills",
+            DisplayValue::List(vec![
+                skill("skill-a", "global"),
+                skill("skill-b", "project"),
+            ]),
+        );
+        let conflicting = |id: &str, other: &str| {
+            fields(vec![
+                ("id", text(id)),
+                ("name", text("release")),
+                ("state", text("active")),
+                (
+                    "conflicts",
+                    DisplayValue::List(vec![fields(vec![
+                        ("type", text("skill")),
+                        ("id", text(other)),
+                    ])]),
+                ),
+            ])
+        };
+        section(
+            &mut system,
+            "Session skills",
+            DisplayValue::List(vec![
+                conflicting("skill-a", "skill-b"),
+                conflicting("skill-b", "skill-a"),
+            ]),
+        );
+        let controls = management::skill_choices(&system, Some("ses-1"));
+        let cards = skill_conflict_cards_of(&system, &controls);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].title, "Choose the release skill");
+        assert_eq!(
+            cards[0].sources,
+            ["/synthetic/skill-a", "/synthetic/skill-b"]
+        );
+        assert_eq!(
+            cards[0]
+                .choices
+                .iter()
+                .map(|(label, control)| (label.as_str(), control.label.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Project skill", "Keep skill-b over skill-a"),
+                ("Personal skill", "Keep skill-a over skill-b")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_provider_offers_a_switch_only_when_switching_it_has_an_operation() {
+        let mut system = sample_system();
+        let provider = |system: &SystemView, id: &str| {
+            provider_items(Some(system), None, "", ProviderFilter::All)
+                .into_iter()
+                .find(|item| item.id == id)
+                .unwrap()
+        };
+        let two = provider(&system, "anthropic");
+        assert_eq!(
+            provider_connection(Some(&system), &two),
+            ProviderConnection::Value
+        );
+        section(
+            &mut system,
+            "Providers",
+            DisplayValue::List(vec![fields(vec![
+                ("id", text("openai")),
+                (
+                    "connections",
+                    DisplayValue::List(vec![fields(vec![
+                        ("type", text("credential")),
+                        ("id", text("cred-9")),
+                    ])]),
+                ),
+            ])]),
+        );
+        let one = provider(&system, "openai");
+        assert_eq!(
+            provider_connection(Some(&system), &one),
+            ProviderConnection::Disconnect("cred-9".into())
+        );
+    }
+
+    #[test]
+    fn set_default_and_refresh_are_the_account_actions_kept_under_more() {
+        let system = sample_system();
+        let accounts = account_items(Some(&system), "");
+        let oauth = accounts.iter().find(|row| row.id == "cred-1").unwrap();
+        assert_eq!(
+            secondary_account_actions(oauth),
+            [("Refresh credential", CredentialAction::Refresh)]
+        );
+    }
+
+    #[test]
+    fn an_mcp_server_row_counts_its_resources_and_is_found_by_their_names() {
+        let mut system = sample_system();
+        section(
+            &mut system,
+            "MCP resources",
+            DisplayValue::List(vec![fields(vec![
+                ("server", text("docs")),
+                ("name", text("release notes")),
+            ])]),
+        );
+        let servers = mcp_servers(Some(&system), "release");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "docs");
+        assert_eq!(
+            mcp_summary_line(Some(&system), &servers[0]),
+            "1 resource \u{b7} 0 templates"
+        );
+        assert_eq!(mcp_switch_action(true), McpAction::Disconnect);
+        assert_eq!(mcp_switch_action(false), McpAction::Connect);
+    }
+
+    #[test]
+    fn browser_targets_are_three_and_an_unavailable_tab_is_marked_lost() {
+        let mut system = sample_system();
+        section(
+            &mut system,
+            "Paired browser",
+            fields(vec![("state", text("connected"))]),
+        );
+        section(
+            &mut system,
+            "Paired browser tabs",
+            DisplayValue::List(vec![fields(vec![
+                ("title", text("Release notes")),
+                ("status", text("unavailable")),
+            ])]),
+        );
+        let targets = browser_targets(Some(&system), "");
+        assert_eq!(
+            targets.iter().map(|target| target.name).collect::<Vec<_>>(),
+            ["Chrome", "New tab", "Isolated browser"]
+        );
+        assert_eq!(targets[0].summary, "Paired \u{b7} 1 tab");
+        assert!(targets[0].tabs[0].2);
+        assert!(!targets[2].active);
+    }
+
+    #[test]
+    fn a_signed_in_machine_manager_lists_account_devices_instead_of_a_stand_in_row() {
+        assert!(!shows_connected_machine_row(&access::Identity::SignedIn));
+        assert!(shows_connected_machine_row(&access::Identity::SignedOut));
+    }
+
     #[test]
     fn management_pages_cover_screens_101_through_111_uniquely() {
         assert_eq!(Page::ALL.len(), 11);
@@ -3653,6 +4709,8 @@ mod tests {
             current: None,
             default: None,
             running: false,
+            agents: Vec::new(),
+            location_default: None,
         };
         let all = provider_items(Some(&system), Some(&catalog), "", ProviderFilter::All);
         assert_eq!(all.len(), 2);
@@ -3952,5 +5010,70 @@ mod tests {
         let ready = updates_summary(&updates, &ui::ConnectionPhase::Idle, false, false);
         assert_eq!(ready.status_label, "Update available");
         assert!(ready.has_release_url);
+    }
+
+    #[test]
+    fn diagnostics_show_running_routes_and_mark_old_or_disconnected_readings_stale() {
+        let mut state = ui::State::default();
+        let row = |state: &ui::State, now: u64, title: &str| {
+            diagnostics_rows(state, now)
+                .into_iter()
+                .find(|row| row.0 == title)
+                .map(|row| row.1)
+                .unwrap_or_else(|| panic!("no {title} row"))
+        };
+        assert_eq!(row(&state, 0, "Active workload"), "not read yet");
+        assert_eq!(row(&state, 0, "Monitoring reading"), "not reported");
+        state.workload = Some(ui::Workload {
+            read_at: 1_000,
+            running: Some(2),
+            waiting: Some(1),
+            routes: vec![ui::RunningRoute {
+                title: "Release planning".into(),
+                provider: Some("openai".into()),
+                model: Some("gpt".into()),
+                effort: Some("high".into()),
+                profile: Some("work".into()),
+                source: ui::RouteSource::Session,
+            }],
+            open: Some(ui::OpenWork {
+                shells: 1,
+                subagents: 3,
+            }),
+        });
+        assert_eq!(
+            row(&state, 1_000, "Release planning"),
+            "openai/gpt \u{b7} high \u{b7} work"
+        );
+        assert_eq!(row(&state, 1_000, "1 more running Sessions"), "in Sessions");
+        assert_eq!(
+            row(&state, 1_000, "This Session"),
+            "1 shells running \u{b7} 3 subagents"
+        );
+        assert!(row(&state, 1_000, "Active workload").starts_with("2 running \u{b7} 1 waiting"));
+        assert!(row(&state, 1_000, "Active workload").ends_with("stale"));
+        let route = |source, model: Option<&str>| {
+            route_label(&ui::RunningRoute {
+                title: "Work".into(),
+                provider: model.map(|_| "openai".into()),
+                model: model.map(str::to_owned),
+                source,
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            route(ui::RouteSource::Default, Some("gpt")),
+            "openai/gpt \u{b7} default"
+        );
+        assert_eq!(
+            route(ui::RouteSource::DefaultFailed, None),
+            "default model failed to load"
+        );
+        assert_eq!(
+            route(ui::RouteSource::NoDefault, None),
+            "no default model set"
+        );
+        assert!(!reading_time(1_000, 16_000, true).ends_with("stale"));
+        assert!(reading_time(1_000, 16_001, true).ends_with("stale"));
     }
 }

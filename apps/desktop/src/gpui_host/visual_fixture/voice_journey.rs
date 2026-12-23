@@ -46,7 +46,7 @@ struct VoiceFixture {
     connected_key: std::cell::Cell<bool>,
 }
 
-fn synthetic_integrations(connected_key: bool) -> Vec<serde_json::Value> {
+pub(super) fn synthetic_integrations(connected_key: bool) -> Vec<serde_json::Value> {
     let key = |label: &str, active: bool| serde_json::json!({"type":"credential","id":format!("crd_{label}"),"label":label,"active":active,"kind":"key","status":"connected"});
     let mut google = vec![
         key("studio-key", false),
@@ -417,9 +417,9 @@ impl Journey {
 
     fn lab_viewport() -> Result<(f32, f32, [f32; 4]), String> {
         let header = probe("voice-lab-header").ok_or("Voice & audio header missing")?;
-        let footer = probe("voice-lab-footer").ok_or("Voice & audio footer missing")?;
         let sheet = probe("voice-lab").ok_or("Voice & audio sheet missing")?;
-        Ok((header[1] + header[3], footer[1], sheet))
+        let bottom = probe("voice-lab-footer").map_or(sheet[1] + sheet[3], |footer| footer[1]);
+        Ok((header[1] + header[3], bottom, sheet))
     }
 
     fn lab_shows(id: &str) -> Result<bool, String> {
@@ -450,8 +450,78 @@ impl Journey {
         draw_scene(self.window.into(), cx)
     }
 
+    async fn toggle_options(&self, cx: &mut gpui::AsyncApp, open: bool) -> Result<(), String> {
+        self.click(cx, "voice-lab-more")?;
+        self.until(cx, "More voice options", move |_, _| {
+            probe("voice-lab-more-menu").is_some() == open
+        })
+        .await
+        .or_else(|_| {
+            draw_scene(self.window.into(), cx)?;
+            check(probe("voice-lab-more-menu").is_some() == open, || {
+                format!("More voice options did not reach open={open}")
+            })
+        })?;
+        draw_scene(self.window.into(), cx)
+    }
+
+    async fn click_option(&self, cx: &mut gpui::AsyncApp, id: &str) -> Result<(), String> {
+        draw_scene(self.window.into(), cx)?;
+        if probe(id).is_none() && probe("voice-lab-more").is_some() {
+            self.toggle_options(cx, true).await?;
+        }
+        self.click(cx, id)
+    }
+
+    async fn close_options(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+        draw_scene(self.window.into(), cx)?;
+        if probe("voice-lab-more-menu").is_some() {
+            self.toggle_options(cx, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn offers(&self, cx: &mut gpui::AsyncApp, id: &str) -> Result<bool, String> {
+        draw_scene(self.window.into(), cx)?;
+        if probe("voice-lab-more").is_none() {
+            return Ok(probe(id).is_some());
+        }
+        self.toggle_options(cx, true).await?;
+        check(probe("voice-lab-more-menu").is_some(), || {
+            "More voice options did not open".into()
+        })?;
+        let offered = probe(id).is_some();
+        self.close_options(cx).await?;
+        Ok(offered)
+    }
+
     fn reveal_key_controls(&self, cx: &mut gpui::AsyncApp, name: &str) -> Result<(), String> {
         draw_scene(self.window.into(), cx)?;
+        if probe("voice-lab-more").is_some() {
+            self.scroll_lab(cx, 4000.)?;
+            for _ in 0..16 {
+                if Self::lab_shows("voice-lab-profile")? {
+                    break;
+                }
+                self.scroll_lab(cx, -60.)?;
+            }
+            check(Self::lab_shows("voice-lab-profile")?, || {
+                format!(
+                    "{name}: the API key profile {:?} is not in view {:?}",
+                    probe("voice-lab-profile"),
+                    Self::lab_viewport()
+                )
+            })?;
+            for _ in 0..16 {
+                if Self::lab_shows("voice-lab-key")? {
+                    return Ok(());
+                }
+                self.scroll_lab(cx, -60.)?;
+            }
+            return Err(format!(
+                "{name}: scrolling did not bring the API key note fully into view"
+            ));
+        }
         for _ in 0..16 {
             if Self::lab_shows("voice-lab-profile")? && Self::lab_shows("voice-lab-live-cloud")? {
                 return Ok(());
@@ -494,18 +564,9 @@ impl Journey {
             let size = window.viewport_size();
             (f32::from(size.width), f32::from(size.height))
         })?;
-        let expected = (width - if width < 610. { 18. } else { 28. }).min(676.);
-        check(
-            (sheet[2] - expected).abs() <= 2.
-                && (sheet[0] + sheet[2] / 2. - width / 2.).abs() < 1.
-                && sheet[1] >= 0.
-                && sheet[1] + sheet[3] <= height,
-            || {
-                format!(
-                    "{name}: sheet {sheet:?} is not a centered {expected}pt panel in {width}x{height}"
-                )
-            },
-        )?;
+        check(*sheet == [0., 0., width, height], || {
+            format!("{name}: {sheet:?} is not a full page over the {width}x{height} window")
+        })?;
         check(hero[3] >= 104. && hero[2] <= sheet[2] - 2. * 13., || {
             format!("{name}: preview card {hero:?}")
         })?;
@@ -556,7 +617,27 @@ impl Journey {
                 .filter_map(|id| outer(format!("voice-lab-cue-{id}")))
                 .collect(),
         };
-        if width >= 610. {
+        if width >= 900. {
+            let page: Vec<[f32; 4]> = (0..5)
+                .filter_map(|index| geometry.get(&format!("voice-lab-voice-{index}")).copied())
+                .collect();
+            check(
+                !page.is_empty()
+                    && page.iter().all(|row| {
+                        (row[3] - 72.).abs() <= 1.
+                            && row[0] + row[2] <= hero[0]
+                            && hero[0] + hero[2] - row[0] <= 1044.
+                    })
+                    && page
+                        .windows(2)
+                        .all(|pair| (pair[1][1] - pair[0][1] - 73.).abs() <= 1.),
+                || {
+                    format!(
+                        "{name}: page rows {page:?} and preview card {hero:?} differ from the two-column page"
+                    )
+                },
+            )?;
+        } else if width >= 610. {
             let (top, card) = (sheet[1] - 1., hero[1] - 1.);
             let (reference, row_height, first_row, last_row) = match tab {
                 Tab::Voice => (624., 57., None, None),
@@ -661,9 +742,10 @@ impl Journey {
         )?;
         self.lab_frame(cx, "09-lab-cloud-disclosure")?;
         self.busy_sample(cx).await?;
+        let live_offered = self.offers(cx, "voice-lab-live-cloud").await?;
         check(
             probe("voice-lab-key").is_some()
-                && probe("voice-lab-live-cloud").is_some()
+                && live_offered
                 && self.lab(cx, |lab| {
                     !lab.draft.live_cloud && lab.draft.profile() == Some("studio-key")
                 })?,
@@ -696,7 +778,7 @@ impl Journey {
         draw_scene(self.window.into(), cx)?;
         let rest = probe("voice-lab-preview").ok_or("Voice preview card missing")?;
         self.reveal_key_controls(cx, "09a-lab-key-profile")?;
-        self.click(cx, "voice-lab-live-cloud")?;
+        self.click_option(cx, "voice-lab-live-cloud").await?;
         self.lab_until(cx, "Live control opt-in", |lab| lab.draft.live_cloud)
             .await?;
         self.open_key_menu(cx, "09a-lab-key-profile").await?;
@@ -756,16 +838,21 @@ impl Journey {
         )
         .await?;
         self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
-        self.click(cx, "voice-lab-source")?;
+        if probe("voice-lab-source").is_some() {
+            self.click(cx, "voice-lab-source")?;
+        } else {
+            self.click(cx, "voice-lab-more")?;
+        }
         self.until(cx, "source menu", |_, _| {
-            probe("voice-lab-source-menu").is_some()
+            probe("voice-lab-source-menu").is_some() || probe("voice-lab-more-menu").is_some()
         })
         .await
         .or_else(|_| {
             draw_scene(self.window.into(), cx)?;
-            check(probe("voice-lab-source-menu").is_some(), || {
-                "Voice source menu did not open".into()
-            })
+            check(
+                probe("voice-lab-source-menu").is_some() || probe("voice-lab-more-menu").is_some(),
+                || "Voice source menu did not open".into(),
+            )
         })?;
         self.lab_frame(cx, "09b-lab-source-menu")?;
         self.click(cx, "voice-lab-source-device")?;
@@ -777,8 +864,11 @@ impl Journey {
         })
         .await?;
         draw_scene(self.window.into(), cx)?;
+        let live_offered = self.offers(cx, "voice-lab-live-cloud").await?;
         check(
-            self.lab(cx, |lab| !lab.draft.live_cloud)? && probe("voice-lab-live-cloud").is_none(),
+            self.lab(cx, |lab| !lab.draft.live_cloud)?
+                && !live_offered
+                && probe("voice-lab-key").is_none(),
             || "Switching source kept the cloud Live control opt-in".into(),
         )?;
         self.click(cx, "voice-lab-voice-0-preview")?;
@@ -815,12 +905,13 @@ impl Journey {
             lab.draft.voice().is_some() && lab.playing().is_none()
         })
         .await?;
-        self.click(cx, "voice-lab-faster")?;
+        self.click_option(cx, "voice-lab-faster").await?;
         self.lab_until(cx, "speed 1.05×", |lab| lab.draft.speed.label() == "1.05×")
             .await?;
-        self.click(cx, "voice-lab-faster")?;
+        self.click_option(cx, "voice-lab-faster").await?;
         self.lab_until(cx, "speed 1.10×", |lab| lab.draft.speed.label() == "1.10×")
             .await?;
+        self.close_options(cx).await?;
         if probe("voice-lab-tab-persona").is_some() {
             self.click(cx, "voice-lab-tab-persona")?;
             self.lab_until(cx, "persona tab", |lab| lab.tab == Tab::Persona)
@@ -841,6 +932,12 @@ impl Journey {
                 })
             })
             .await?;
+        }
+        for _ in 0..16 {
+            if Self::lab_shows("voice-lab-cue-felt")? {
+                break;
+            }
+            self.scroll_lab(cx, -60.)?;
         }
         self.click(cx, "voice-lab-cue-felt")?;
         self.until(cx, "felt cue audition", |desktop, _| {
@@ -955,6 +1052,7 @@ impl Journey {
                 live: None,
                 report: None,
                 pill_action: None,
+                last_engaged: None,
             });
             (previous_tool_session, previous_interaction)
         };

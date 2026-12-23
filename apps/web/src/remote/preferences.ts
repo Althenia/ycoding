@@ -78,8 +78,9 @@ export const NOTIFICATION_CATEGORIES = [
 
 export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number]["id"]
 export type NotificationChannel = "in-app" | "desktop"
+export type AlertPreference = NotificationCategory | "task-failed"
 type NotificationPreference = Record<NotificationChannel, boolean>
-export type NotificationPreferences = Record<NotificationCategory, NotificationPreference>
+export type NotificationPreferences = Record<AlertPreference, NotificationPreference>
 
 export const NOTIFICATION_CHANNELS: readonly { id: NotificationChannel; label: string }[] = [
   { id: "in-app", label: "In app" },
@@ -89,6 +90,7 @@ export const NOTIFICATION_CHANNELS: readonly { id: NotificationChannel; label: s
 export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
   "agent-completed": { "in-app": true, desktop: true },
   "approval-requested": { "in-app": true, desktop: true },
+  "task-failed": { "in-app": true, desktop: true },
   "machine-offline": { "in-app": true, desktop: true },
   "quota-pace": { "in-app": true, desktop: true },
 }
@@ -96,7 +98,7 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
 /** Merges stored values over the defaults, ignoring anything that is not a boolean channel. */
 export function normalizeNotificationPreferences(value: unknown): NotificationPreferences {
   const source = isRecord(value) ? value : {}
-  return NOTIFICATION_CATEGORIES.reduce<NotificationPreferences>((preferences, category) => {
+  const merged = NOTIFICATION_CATEGORIES.reduce<NotificationPreferences>((preferences, category) => {
     const stored = source[category.id]
     const entry = isRecord(stored) ? stored : {}
     preferences[category.id] = {
@@ -105,6 +107,13 @@ export function normalizeNotificationPreferences(value: unknown): NotificationPr
     }
     return preferences
   }, {} as NotificationPreferences)
+  const failed = source["task-failed"]
+  const entry = isRecord(failed) ? failed : {}
+  merged["task-failed"] = {
+    "in-app": booleanOr(entry["in-app"], merged["approval-requested"]["in-app"]),
+    desktop: booleanOr(entry.desktop, merged["approval-requested"].desktop),
+  }
+  return merged
 }
 
 export function readNotificationPreferences(
@@ -122,7 +131,7 @@ export function writeNotificationPreferences(
 
 export function toggleNotificationChannel(
   preferences: NotificationPreferences,
-  category: NotificationCategory,
+  category: AlertPreference,
   channel: NotificationChannel,
 ): NotificationPreferences {
   return {
@@ -137,7 +146,7 @@ export function createNotificationPreferences(storage: StorageLike | null | unde
   store.subscribe((preferences) => writeNotificationPreferences(storage, preferences))
   return {
     store,
-    toggle: (category: NotificationCategory, channel: NotificationChannel) =>
+    toggle: (category: AlertPreference, channel: NotificationChannel) =>
       store.setState(() => toggleNotificationChannel(readNotificationPreferences(storage), category, channel)),
     reload: () => store.setState(() => readNotificationPreferences(storage)),
   }

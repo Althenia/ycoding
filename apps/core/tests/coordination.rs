@@ -237,12 +237,16 @@ async fn pausing_by_session_requires_the_master_and_persists_without_a_run() {
 
     for id in ["ses_member", "ses_supervisor", "ses_other"] {
         service
-            .pause_master(&session::Id::new(id).unwrap())
+            .pause_master_async(&session::Id::new(id).unwrap())
+            .await
             .unwrap();
         assert!(service.get(&group.id).unwrap().active);
     }
 
-    service.pause_master(&group.master_session_id).unwrap();
+    service
+        .pause_master_async(&group.master_session_id)
+        .await
+        .unwrap();
     assert!(!service.get(&group.id).unwrap().active);
     let reopened = Service::new(store.client(), feed);
     let paused = reopened.get(&group.id).unwrap();

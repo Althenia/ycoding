@@ -1,5 +1,6 @@
 import type { RemoteUsageDashboard, RemoteUsageForecast, RemoteUsageProvider, RemoteUsageReportInput, RemoteUsageReportValue, RemoteUsageSummaryValue, RemoteUsageTokens } from "@ycoding-ai/remote"
 import type { ModelRefView } from "../projection"
+import { formatElapsed } from "./landing-model"
 import { pricedCostText, type CostPresentation } from "./usage-accounting"
 import type { UsageFiltersPresentation, UsageGroupPresentation } from "./usage-filter-model"
 
@@ -138,8 +139,13 @@ export function usageScopeLabel(scope: UsageReport["scope"]) {
 export function breakdownRowNote(group: UsageReportInput["group"]) {
   if (group === "session") return "Each Session row counts only that Session's own requests; child Sessions appear as separate rows."
   if (group === "prompt") return "Prompt rows include descendant work the prompt dispatched."
-  if (group === "task") return "Inclusive task rows overlap; do not add them for a family total."
+  if (group === "task") return "Inclusive task rows overlap; do not add them for a family total. Duration runs from first start to last end and includes idle time."
   return undefined
+}
+
+export function taskDurationText(row: Pick<UsageReportRow, "duration">) {
+  if (row.duration === undefined) return "not reported"
+  return `${formatElapsed(row.duration.milliseconds)}${row.duration.running ? " so far, running" : ""}${row.duration.resumed ? ", resumed, includes idle time" : ""}`
 }
 
 export function reportLabel(row: Pick<UsageReportRow, "key" | "label">, group: UsageReportInput["group"]) {
@@ -148,8 +154,11 @@ export function reportLabel(row: Pick<UsageReportRow, "key" | "label">, group: U
 
 export const visibleProviders = (providers: readonly UsageProvider[]) => providers.filter((provider) => provider.source !== "local_session")
 
+const isUnsupportedOnly = (provider: UsageProvider) => provider.status === "unsupported" && provider.windows.length === 0
+
+export const reportingProviders = (providers: readonly UsageProvider[]) => providers.filter((provider) => !isUnsupportedOnly(provider))
+
 export function sortProvidersActiveFirst(providers: readonly UsageProvider[]): readonly UsageProvider[] {
-  const isUnsupportedOnly = (provider: UsageProvider) => provider.status === "unsupported" && provider.windows.length === 0
   return [
     ...providers.filter((provider) => !isUnsupportedOnly(provider)),
     ...providers.filter(isUnsupportedOnly),

@@ -230,10 +230,10 @@ const snapshotScript = `(() => {
   const findPressed = (list, re) => list.find((el) => re.test(el.textContent?.trim() ?? ''))?.getAttribute('aria-pressed') ?? ''
   const rows = [...document.querySelectorAll('.sessions-table__row[data-session-id]')].map((el) => {
     const openBtn = el.querySelector('button.sessions-table__select')
-    const openCue = el.querySelector('.sessions-table__open-cue')
+    const openCue = openBtn
     const manageBtn = el.querySelector('button[data-tooltip="Manage session"]')
     const rowRect = el.getBoundingClientRect()
-    const actions = [...el.querySelectorAll('.sessions-table__pin button')].map((btn) => {
+    const actions = [...el.querySelectorAll('.sessions-table__actions button')].map((btn) => {
       const br = btn.getBoundingClientRect()
       return { left: br.left, right: br.right, width: br.width, height: br.height }
     })
@@ -669,7 +669,7 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
       for (const row of mobile.rows) {
         expect(row.manageText).toBe("Manage")
         expect(row.manageClippedX).toBe(false)
-        expect(row.actions.length).toBe(3)
+        expect(row.actions.length).toBe(2)
         for (const [index, btn] of row.actions.entries()) {
           expect(btn.width).toBeGreaterThanOrEqual(44)
           expect(btn.height).toBeGreaterThanOrEqual(44)

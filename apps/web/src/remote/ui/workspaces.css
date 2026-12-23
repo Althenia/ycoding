@@ -1,5 +1,6 @@
 .workspaces-page {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: var(--yc-space-5);
   min-inline-size: 0;
@@ -125,6 +126,7 @@
 
 .workspaces-notice {
   margin: 0;
+  overflow-wrap: anywhere;
   padding: var(--yc-space-3) var(--yc-space-4);
   border-inline-start: 3px solid var(--yc-accent-graphic);
   background: var(--yc-plane-recess);

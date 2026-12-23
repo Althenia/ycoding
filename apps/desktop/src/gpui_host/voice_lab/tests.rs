@@ -281,3 +281,9 @@ fn settings_voice_opens_as_a_page_with_every_section_and_narrow_windows_keep_tab
         assert_eq!(sections(Some(screen), 1363., Tab::Voice), vec![Tab::Voice]);
     }
 }
+
+#[test]
+fn the_recovery_waveform_draws_only_measured_levels() {
+    assert!(wave_heights(&[]).is_empty());
+    assert_eq!(wave_heights(&[0., 1., 2.]), vec![3., 32., 32.]);
+}

@@ -117,18 +117,18 @@ fn endpoint(
     })
 }
 
-fn catalogs(
+async fn catalogs(
     invocation: &Invocation,
     location: &ycoding_core::ycoding_schema::location::Info,
 ) -> Result<CatalogServices, Failure> {
-    invocation
+    let resolver = invocation
         .core()?
         .catalogs
         .as_ref()
-        .ok_or_else(|| Failure::Unavailable("Configuration reload is not composed".into()))?(
-        location,
-    )
-    .map_err(|_| Failure::Unavailable("Configuration reload unavailable".into()))
+        .ok_or_else(|| Failure::Unavailable("Configuration reload is not composed".into()))?;
+    crate::services::off_core(resolver, location)
+        .await
+        .map_err(|_| Failure::Unavailable("Configuration reload unavailable".into()))
 }
 
 pub(crate) fn target(target: &config::Target) -> v5::ConfigurationTarget {
@@ -149,7 +149,7 @@ async fn configure_provider(
     let scope = scope(request.payload.scope)?;
     let input = endpoint(&request.payload)?;
     input.validate().map_err(Failure::ConfigurationWrite)?;
-    let before = catalogs(&invocation, &location)?;
+    let before = catalogs(&invocation, &location).await?;
     if let Some(existing) = before
         .models
         .catalog()
@@ -175,12 +175,14 @@ async fn configure_provider(
             registration: false,
         });
     }
-    let registered = (|| {
-        let after = catalogs(&invocation, &location)?;
-        let integrations =
+    let registered = async {
+        let after = catalogs(&invocation, &location).await?;
+        let resolver =
             invocation.core()?.integrations.as_ref().ok_or_else(|| {
                 Failure::Unavailable("Integration registration unavailable".into())
-            })?(&location)
+            })?;
+        let integrations = crate::services::off_core(resolver, &location)
+            .await
             .map_err(|_| Failure::Unavailable("Integration registration failed".into()))?;
         let catalog = after.models.catalog();
         let registered_provider = catalog
@@ -197,7 +199,8 @@ async fn configure_provider(
             .map_err(|_| Failure::Unavailable("Integration registration failed".into()))?
             .ok_or_else(|| Failure::Unavailable("Integration did not register".into()))?;
         Ok::<_, Failure>(())
-    })();
+    }
+    .await;
     if registered.is_err() {
         return Err(Failure::ConfigurationPartial {
             target: written,
@@ -219,7 +222,7 @@ pub(crate) async fn configure_mcp(
 ) -> Result<v5::McpConfigureResult, Failure> {
     let (location, platform) = resolve(&invocation, &request.query).await?;
     let scope = scope(request.payload.scope)?;
-    let before = catalogs(&invocation, &location)?;
+    let before = catalogs(&invocation, &location).await?;
     let input = mcp_convert::config(&request.payload.config)
         .map_err(|_| Failure::ConfigurationWrite(config::WriteError::InvalidConfig))?;
     let name = convert::domain(&request.payload.name)?;

@@ -444,16 +444,18 @@ type FocusAnchorRow = {
   getBoundingClientRect(): { readonly top: number }
 }
 
+type HiddenState = boolean | "until-found"
+
 type FocusAnchorTranscript = {
   readonly isConnected: boolean
-  readonly hidden?: HTMLElement["hidden"]
+  readonly hidden?: HiddenState
   closest(selector: string): unknown
   querySelectorAll(selector: string): Iterable<FocusAnchorRow>
 }
 
 export type FocusAnchorHost = {
   readonly isConnected: boolean
-  readonly hidden: HTMLElement["hidden"]
+  readonly hidden: HiddenState
   readonly scrollTop: number
   readonly scrollHeight: number
   readonly clientHeight: number
@@ -519,6 +521,16 @@ export function shouldAutoOpenCompanion(input: {
   readonly explicitlyClosed?: boolean
 }): boolean {
   return !input.alreadyApplied && input.startup && !input.explicitlyClosed && input.sessionShown && input.hasTeam && !input.officeShown && !input.phoneLayout && input.viewportWidth >= 780
+}
+
+export function companionLayoutChange(input: {
+  readonly phoneLayout: boolean
+  readonly open: boolean
+  readonly autoOpened: boolean
+  readonly hiddenForPhone: boolean
+}): "hide" | "restore" | undefined {
+  if (input.phoneLayout) return input.open && input.autoOpened ? "hide" : undefined
+  return input.hiddenForPhone && !input.open ? "restore" : undefined
 }
 
 export function companionEdgeForDisplay(input: {

@@ -102,7 +102,8 @@ async fn resolve_app_service(
         .mcp
         .as_ref()
         .ok_or_else(|| Failure::Unavailable("Location MCP resolver is not composed".into()))?;
-    let service = resolver(&location.info)
+    let service = crate::services::off_core(resolver, &location.info)
+        .await
         .map_err(|_| Failure::Unavailable("Location MCP manager unavailable".into()))?;
     Ok(Some((id, message, call, service)))
 }
@@ -252,7 +253,8 @@ async fn resolve(
         .mcp
         .as_ref()
         .ok_or_else(|| Failure::Unavailable("Location MCP resolver is not composed".into()))?;
-    let service = resolver(&location.info)
+    let service = crate::services::off_core(resolver, &location.info)
+        .await
         .map_err(|_| Failure::Unavailable("Location MCP manager unavailable".into()))?;
     service
         .bind_events(

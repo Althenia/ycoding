@@ -312,6 +312,50 @@ impl Tool for ShellTool {
     }
 }
 
+fn external_directories(paths: &Paths, command: &str, cwd: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/"));
+    let guardrail_paths = crate::process::guardrails::Paths {
+        workdir: LosslessString::from(path_text(cwd)),
+        project: LosslessString::from(path_text(cwd)),
+        home: LosslessString::from(path_text(&home)),
+        tmpdir: None,
+        trusted_paths: vec![],
+    };
+    let targets = crate::process::guardrails::shell_file_targets(
+        &LosslessString::from(command),
+        &guardrail_paths,
+    );
+    for target in targets {
+        let Some(value) = target.as_str() else {
+            continue;
+        };
+        if !Path::new(value).is_absolute() {
+            continue;
+        }
+        let Ok(resolved_target) = paths.resolve(value, false) else {
+            continue;
+        };
+        let resolved = resolved_target.mutation.canonical;
+        if filesystem::contains(cwd, &resolved) {
+            continue;
+        }
+        let directory = if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+            resolved
+        } else if let Some(parent) = resolved.parent() {
+            parent.to_path_buf()
+        } else {
+            continue;
+        };
+        if !directories.iter().any(|known| known == &directory) {
+            directories.push(directory);
+        }
+    }
+    directories
+}
+
 impl ShellTool {
     pub fn tool_definition(name: &str) -> ToolDefinition {
         definition(name, include_str!("shell.tool.json"))
@@ -362,7 +406,8 @@ impl ShellTool {
             .map_err(|_| Failure::message("Invalid tool call identity"))?;
         let target = self
             .paths
-            .resolve(input.workdir.as_deref().unwrap_or("."), true)
+            .resolve_off_core(input.workdir.as_deref().unwrap_or("."), true)
+            .await
             .map_err(|_| generic())?;
         let cwd = target.mutation.canonical.clone();
         let timeout = match input.timeout {
@@ -383,24 +428,26 @@ impl ShellTool {
             create_input(&input, &cwd, timeout, &context)
                 .map_err(|_| generic())
                 .map(|created| {
-                    self.shell.prepare_tool(
-                        created,
-                        &self.configuration,
-                        mode,
-                        escalate,
-                        restrictions,
-                    )
+                    let shell = self.shell.clone();
+                    let configuration = self.configuration.clone();
+                    let restrictions = restrictions.to_vec();
+                    crate::exec::spawn_blocking(move || {
+                        shell.prepare_tool(created, &configuration, mode, escalate, &restrictions)
+                    })
                 })
         };
         let mut escalation = None;
         let rules = restrictions()?;
-        let mut prepared = match prepare(escalate, &rules)? {
+        let mut prepared = match prepare(escalate, &rules)?.await.map_err(|_| generic())? {
             Ok(prepared) => prepared,
             Err(error) => match unconfinable(&error) {
                 Some(reason) => {
                     escalate = true;
                     escalation = Some(reason);
-                    prepare(true, &rules)?.map_err(|error| prepare_failure(error, &command))?
+                    prepare(true, &rules)?
+                        .await
+                        .map_err(|_| generic())?
+                        .map_err(|error| prepare_failure(error, &command))?
                 }
                 None => return Err(prepare_failure(error, &command)),
             },
@@ -411,7 +458,15 @@ impl ShellTool {
             .await
             .map_err(&unable)?;
         let mut warnings = prepared.warnings.clone();
-        warnings.extend(self.external_directories(&command, &cwd).iter().map(|directory| {
+        let directories = {
+            let paths = self.paths.clone();
+            let command = command.clone();
+            let cwd = cwd.clone();
+            crate::exec::spawn_blocking(move || external_directories(&paths, &command, &cwd))
+                .await
+                .map_err(|_| generic())?
+        };
+        warnings.extend(directories.iter().map(|directory| {
             format!(
                 "Command argument references external directory {}/*. Shell runs with host-user filesystem, process, and network authority; this scan is advisory only.",
                 path_text(directory).replace('\\', "/")
@@ -469,6 +524,8 @@ impl ShellTool {
         })?;
         if confined {
             prepared = prepare(false, &restrictions()?)?
+                .await
+                .map_err(|_| generic())?
                 .map_err(|error| prepare_failure(error, &command))?;
         }
         let info = self
@@ -667,50 +724,6 @@ impl ShellTool {
         })
         .detach();
         Ok(started.into_output())
-    }
-
-    fn external_directories(&self, command: &str, cwd: &Path) -> Vec<PathBuf> {
-        let mut directories = Vec::new();
-        let home = std::env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/"));
-        let guardrail_paths = crate::process::guardrails::Paths {
-            workdir: LosslessString::from(path_text(cwd)),
-            project: LosslessString::from(path_text(cwd)),
-            home: LosslessString::from(path_text(&home)),
-            tmpdir: None,
-            trusted_paths: vec![],
-        };
-        let targets = crate::process::guardrails::shell_file_targets(
-            &LosslessString::from(command),
-            &guardrail_paths,
-        );
-        for target in targets {
-            let Some(value) = target.as_str() else {
-                continue;
-            };
-            if !Path::new(value).is_absolute() {
-                continue;
-            }
-            let Ok(resolved_target) = self.paths.resolve(value, false) else {
-                continue;
-            };
-            let resolved = resolved_target.mutation.canonical;
-            if filesystem::contains(cwd, &resolved) {
-                continue;
-            }
-            let directory = if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
-                resolved
-            } else if let Some(parent) = resolved.parent() {
-                parent.to_path_buf()
-            } else {
-                continue;
-            };
-            if !directories.iter().any(|known| known == &directory) {
-                directories.push(directory);
-            }
-        }
-        directories
     }
 }
 

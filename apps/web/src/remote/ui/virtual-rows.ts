@@ -265,7 +265,7 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
     measureLayout()
   })
 
-  // The virtualizer anchors a front change before the list's new height reaches the DOM, where the
+  // The virtualizer anchors an inserted row before the list's new height reaches the DOM, where the
   // browser clamps the write; repeat it once the DOM has caught up.
   let previousKeys = untrack(input.keys)
   createEffect(() => {
@@ -274,7 +274,8 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
     previousKeys = next
     const root = input.scroller()
     const anchored = untrack(() => virtualizer.scrollOffset)
-    if (!root || frozen() || anchored === null || previous.length === 0 || previous[0] === next[0]) return
+    if (!root || frozen() || anchored === null || previous.length === 0) return
+    if (previous[0] === next[0] && (previous.length === next.length || input.compensate?.() !== true)) return
     write(root, anchored)
   })
 

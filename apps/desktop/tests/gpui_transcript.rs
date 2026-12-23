@@ -1362,8 +1362,9 @@ fn desktop_atelier_focus_shows_resident_steps_and_notices_without_details(cx: &m
         session_id: "ses_focus".into(),
         revision: 4,
         generation: 0,
+        list: 0,
         notices: ui::Read::Ready(vec![
-            ui::TranscriptNotice::Recall(serde_json::json!({
+            ui::TranscriptNotice::Recall(std::sync::Arc::new(serde_json::json!({
                 "id": "recall_old",
                 "created": 100,
                 "data": {
@@ -1375,8 +1376,8 @@ fn desktop_atelier_focus_shows_resident_steps_and_notices_without_details(cx: &m
                     "elapsedMs": 10,
                     "injectedTokens": 200
                 }
-            })),
-            ui::TranscriptNotice::Recall(serde_json::json!({
+            }))),
+            ui::TranscriptNotice::Recall(std::sync::Arc::new(serde_json::json!({
                 "id": "recall_new",
                 "created": 2_050,
                 "data": {
@@ -1388,8 +1389,9 @@ fn desktop_atelier_focus_shows_resident_steps_and_notices_without_details(cx: &m
                     "elapsedMs": 12,
                     "injectedTokens": 120
                 }
-            })),
+            }))),
         ]),
+        position: None,
     });
     let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
         state,

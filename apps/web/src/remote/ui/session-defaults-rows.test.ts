@@ -14,3 +14,9 @@ test("in Settings the Autonomy and Sandbox rows are settings rows: flush, divide
   expect((await declared(".preferences .session-defaults .companion__note")).color).toBe("var(--pref-soft)")
   expect((await declared(".session-defaults__row"))["padding-inline"]).toBe("var(--yc-space-2)")
 })
+
+test("the Autonomy and Sandbox rows keep their description on screen once the defaults are read", async () => {
+  const source = await Bun.file(new URL("./session-defaults.tsx", import.meta.url)).text()
+  expect(source).toContain("<small>Continue working between steps.</small>")
+  expect(source).toContain("<small>Isolate commands from the host.</small>")
+})

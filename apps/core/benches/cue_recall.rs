@@ -1,7 +1,13 @@
+#[path = "recall/auto.rs"]
+mod auto;
 #[path = "recall/corpus.rs"]
 mod corpus;
+#[path = "recall/events.rs"]
+mod events;
 #[path = "recall/exchange.rs"]
 pub(crate) mod exchange;
+#[path = "recall/memory_set.rs"]
+mod memory_set;
 #[path = "recall/metrics.rs"]
 mod metrics;
 #[path = "../tests/policy_fixture.rs"]
@@ -1073,12 +1079,20 @@ async fn main() {
             .cloned()
     };
     let parent = flag("--scratch").expect("--scratch <dir>");
-    let variant =
-        flag("--variant").expect("--variant bm25|bge|hybrid|scale|prefix|precision|exchange");
+    let variant = flag("--variant")
+        .expect("--variant bm25|bge|hybrid|scale|prefix|precision|exchange|auto|events");
     assert!(
         matches!(
             variant.as_str(),
-            "bm25" | "bge" | "hybrid" | "scale" | "prefix" | "precision" | "exchange"
+            "bm25"
+                | "bge"
+                | "hybrid"
+                | "scale"
+                | "prefix"
+                | "precision"
+                | "exchange"
+                | "auto"
+                | "events"
         ),
         "unknown variant {variant}"
     );
@@ -1087,6 +1101,8 @@ async fn main() {
     let corpus = corpus::load();
     let mut report = match variant.as_str() {
         "exchange" => exchange::run(&root.0),
+        "auto" => auto::run(&root.0, &corpus).await,
+        "events" => events::run(&root.0).await,
         "bm25" => variant_bm25(&corpus, &root.0),
         "bge" => variant_bge(&corpus, &root.0, models.as_deref().expect("--models <dir>")),
         "hybrid" => variant_hybrid(&corpus, &root.0, models.as_deref().expect("--models <dir>")),

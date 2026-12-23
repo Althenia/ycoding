@@ -1,5 +1,6 @@
 export const keyboardOpenThreshold = 80
 export const keyboardLayoutMax = 1280
+export const keyboardShortHeight = 480
 
 export function keyboardOcclusion(input: {
   readonly layoutWidth: number
@@ -23,13 +24,13 @@ export type KeyboardChromeTarget = {
   style: { setProperty(name: string, value: string): void }
 }
 
-export function paintKeyboardChrome(element: KeyboardChromeTarget, occlusion: { readonly open: boolean; readonly inset: number }): void {
+export function paintKeyboardChrome(element: KeyboardChromeTarget, occlusion: { readonly open: boolean; readonly inset: number }, visibleHeight = Number.POSITIVE_INFINITY): void {
   element.style.setProperty("--yc-keyboard-inset", `${occlusion.open ? occlusion.inset : 0}px`)
   if (!occlusion.open) {
     delete element.dataset.keyboardOpen
     return
   }
-  element.dataset.keyboardOpen = ""
+  element.dataset.keyboardOpen = visibleHeight < keyboardShortHeight ? "short" : ""
 }
 
 type ViewportLike = EventTarget & { readonly offsetTop: number; readonly height: number }
@@ -71,6 +72,6 @@ export function watchKeyboardChrome(element: HTMLElement): () => void {
       layoutHeight: window.innerHeight,
       offsetTop: viewport?.offsetTop ?? 0,
       height: viewport?.height ?? 0,
-    }))
+    }), viewport?.height)
   })
 }

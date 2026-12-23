@@ -12,6 +12,7 @@ use crate::{
     style::Color,
     terminal::{self, Key},
 };
+pub(crate) use audition::wave;
 use audition::{AuditionPhase, AuditionState};
 use futures_util::future::{Either, select};
 use std::pin::pin;
@@ -122,7 +123,6 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
-    #[cfg(test)]
     pub(crate) fn preferences(&self) -> &VoicePreferences {
         &self.preferences
     }

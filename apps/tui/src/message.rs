@@ -4896,7 +4896,10 @@ pub(crate) fn latest_todo(messages: &[Value]) -> Option<(&str, &str)> {
 
 fn structured_patches_completed(part: &Value) -> Vec<Patch> {
     if part["state"]["status"] == "completed"
-        && matches!(field(part, "name"), Some("edit" | "patch" | "apply_patch"))
+        && matches!(
+            field(part, "name"),
+            Some("edit" | "write" | "patch" | "apply_patch")
+        )
     {
         structured_patches(part)
     } else {
@@ -5230,6 +5233,19 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
             terminal::mark(&mut frame.lines, before, node);
         }
     }
+    if frame.lines.is_empty()
+        && field(message, "finish") == Some("stop")
+        && message["error"].is_null()
+        && message["retry"].is_null()
+        && message["content"].as_array().is_none_or(|parts| {
+            parts
+                .iter()
+                .all(|part| field(part, "text").is_some_and(|text| text.trim().is_empty()))
+        })
+        && !finished_without_text(context, message)
+    {
+        return frame.lines;
+    }
     if footer_row {
         let answered = !headed && finished_without_text(context, message);
         if answered {
@@ -5242,6 +5258,20 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
             }
         } else {
             frame.blank();
+        }
+        if answered {
+            for part in message["content"].as_array().into_iter().flatten() {
+                let written = structured_patches_completed(part);
+                if field(part, "name") == Some("write") && !written.is_empty() {
+                    file_changes(
+                        &mut frame,
+                        written,
+                        base,
+                        field(part, "id").unwrap_or_default(),
+                    );
+                    frame.blank();
+                }
+            }
         }
         let before = frame.lines.len();
         footer(&mut frame, context.app, message, answered);
@@ -7697,6 +7727,58 @@ width boundary|t14
     }
 
     #[test]
+    fn a_write_only_turn_shows_its_changed_file_and_a_refused_write_shows_none() {
+        let files = json!({"files": [{"file": "src/new.ts", "patch": "@@ -0,0 +1 @@\n+export {}\n", "additions": 1, "deletions": 0, "status": "added"}]});
+        let input = json!({"path": "src/new.ts", "content": "export {}"});
+        let written = tool(
+            "call_write",
+            "write",
+            input.clone(),
+            json!({"structured": files.clone()}),
+            2000,
+        );
+        let refused = tool(
+            "call_write",
+            "write",
+            input,
+            json!({"status": "error", "error": {"type": "permission.rejected", "message": "Denied"}}),
+            2000,
+        );
+        assert_eq!(super::structured_patches_completed(&written).len(), 1);
+        assert!(!super::tool_visible(&written, true));
+        assert!(super::structured_patches_completed(&refused).is_empty());
+        assert!(super::tool_visible(&refused, true));
+        for (part, shown) in [(written, true), (refused, false)] {
+            let app = app(json!([
+                {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                    "content": [part], "finish": "stop", "time": {"created": 2000, "completed": 3000}},
+            ]));
+            let mut cache = super::MarkdownCache::default();
+            let mut context = super::Assistant {
+                app: &app,
+                active_find: None,
+                markdown_cache: &mut cache,
+                root: true,
+                latest_todo: None,
+                closing: true,
+                waiting: false,
+                now: 3000,
+                still: true,
+            };
+            let text = super::assistant(&mut context, &app.transcript.messages[0], 100)
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                text.contains("+1") && text.contains("new.ts"),
+                shown,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_omission_notice_is_visible_in_the_transcript() {
         let text = "[assistant message omitted from snapshot: exceeds wire limits]";
         let app = app(json!([{
@@ -7848,6 +7930,17 @@ width boundary|t14
             row(&rows, "╰─ YCoding").is_some() && row(&rows, cause).is_some(),
             "{rows:#?}"
         );
+    }
+
+    #[test]
+    fn a_silent_wake_step_draws_no_row_while_work_runs() {
+        let mut messages = thought_and_tools(json!("stop"));
+        messages[1]["content"] = json!([]);
+        let mut quiet = app(messages);
+        quiet.subagents = 1;
+        let rows = rows_of(&quiet);
+        assert!(row(&rows, "Test Model").is_none(), "{rows:#?}");
+        assert!(row(&rows, super::NO_ANSWER).is_none(), "{rows:#?}");
     }
 
     #[test]

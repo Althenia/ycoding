@@ -1,6 +1,9 @@
 use super::*;
 use ycoding_core::session::{execution::ProcessExecution, orchestration, pending};
-use ycoding_store::session::{EventTable, NewEvent, NotificationTable, PendingTable};
+use ycoding_store::{
+    TableSpec,
+    session::{EventTable, NewEvent, NotificationTable, PendingTable},
+};
 
 async fn failed_member() -> (Family, Runtimes, orchestration::Service) {
     let family = family().await;
@@ -175,31 +178,179 @@ async fn detaching_failed_member_retains_undelivered_restart_losses() {
     assert_eq!(evidence(), before);
 }
 
-async fn blocked(family: &Family, runtimes: &Runtimes) {
-    let group = family.coordination.get(&family.group).unwrap();
-    let error = runtimes
+fn member(family: &Family) -> coordination::runtime::MemberInput {
+    coordination::runtime::MemberInput {
+        session_id: family.member.clone(),
+    }
+}
+
+async fn removed(family: &Family, runtimes: &Runtimes) {
+    let revision = family
+        .coordination
+        .get(&family.group)
+        .unwrap()
+        .revision
+        .get();
+    let result = runtimes
         .runtime
-        .remove(
-            &family.master,
-            coordination::runtime::MemberInput {
-                session_id: family.member.clone(),
-            },
-            Some(&family.group),
-        )
+        .remove(&family.master, member(family), Some(&family.group))
         .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("active work or pending requests"),
-        "{error}"
-    );
-    assert_eq!(family.coordination.get(&family.group).unwrap(), group);
+        .unwrap();
+    assert!(result.removed);
+    let group = family.coordination.get(&family.group).unwrap();
+    assert!(group.member_session_ids.is_empty());
+    assert_eq!(group.revision.get(), revision + 1);
     assert_eq!(runtimes.wakes.load(Ordering::SeqCst), 0);
 }
 
+fn scan<T: TableSpec>(family: &Family) -> Vec<T::Record> {
+    use std::ops::Bound::Unbounded;
+    family
+        .fixture
+        .store
+        .snapshot()
+        .unwrap()
+        .scan::<T>(Unbounded, Unbounded, 32)
+        .unwrap()
+}
+
+async fn put_task(family: &Family, child: &'static str, parent: &'static str, state: &'static str) {
+    family
+        .fixture
+        .store
+        .submit(move |tx| TaskTable::put(tx, &task(child, parent, state)))
+        .unwrap()
+        .await
+        .unwrap();
+}
+
 #[compio::test]
-async fn restart_losses_still_block_removal_after_a_new_success() {
+async fn input_left_in_ended_children_does_not_block_removal() {
+    if !isolated_detach() {
+        return;
+    }
+    let (family, runtimes, _) = failed_member().await;
+    put_task(&family, "ses_helper", "ses_alpha", "cancelled").await;
+    put_task(&family, "ses_nested", "ses_helper", "failed").await;
+    for (index, target) in [&family.helper, &family.nested, &family.member]
+        .into_iter()
+        .enumerate()
+    {
+        runtimes
+            .sessions
+            .admit(pending::Request {
+                id: ycoding_schema::session_message::Id::new(format!("msg_left_{index}")).unwrap(),
+                session_id: target.clone(),
+                input: ycoding_schema::session_pending::Message::decode(
+                    &parse_json(
+                        r#"{"type":"user","data":{"text":"Left over"},"delivery":"queue"}"#,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                event_id: ycoding_schema::event::Id::new(format!("evt_left_{index}")).unwrap(),
+                created: 3,
+            })
+            .await
+            .unwrap();
+    }
+    let kept = scan::<PendingTable>(&family);
+    assert_eq!(kept.len(), 3);
+    removed(&family, &runtimes).await;
+    assert_eq!(scan::<PendingTable>(&family), kept);
+}
+
+#[compio::test]
+async fn an_undelivered_notice_does_not_block_removal() {
+    if !isolated_detach() {
+        return;
+    }
+    let (family, runtimes, _) = failed_member().await;
+    let notice = ycoding_store::session::Notification {
+        id: "ntf_completed_child".into(),
+        parent_id: family.helper.as_lossless().clone(),
+        task_session_id: family.nested.as_lossless().clone(),
+        revision: 9,
+        type_: "completed".into(),
+        excerpt: Some("Child finished".into()),
+        delivered: 0,
+        time_created: 3,
+        time_delivered: None,
+    };
+    family
+        .fixture
+        .store
+        .submit(move |tx| NotificationTable::insert(tx, &notice))
+        .unwrap()
+        .await
+        .unwrap();
+    let kept = scan::<NotificationTable>(&family);
+    removed(&family, &runtimes).await;
+    assert_eq!(scan::<NotificationTable>(&family), kept);
+}
+
+#[compio::test]
+async fn an_open_review_and_a_restart_hold_do_not_block_removal() {
+    if !isolated_detach() {
+        return;
+    }
+    let (family, runtimes, _) = failed_member().await;
+    for (id, data) in [
+        (
+            "evt_open_review",
+            r#"{"sessionID":"ses_alpha","itemID":"rvw_open","kind":"question","reason":"defer_entry","origin":{"requestID":"frm_plan"},"payload":{"type":"form","title":"Plan","fields":[{"key":"plan","type":"string","required":true}]}}"#,
+        ),
+        (
+            "evt_member_recovery",
+            r#"{"sessionID":"ses_alpha","itemID":"rvw_restart","kind":"recovery","reason":"restart","origin":{"questionID":"qst_one"},"payload":{"type":"recovery","tools":[{"messageID":"msg_unknown","callID":"call_write","name":"write"}]}}"#,
+        ),
+    ] {
+        runtimes
+            .sessions
+            .publish(NewEvent {
+                id: id.into(),
+                aggregate_id: family.member.as_lossless().clone(),
+                created: 3,
+                type_: "session.review.deferred.1".into(),
+                data: parse_json(data).unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    let reviews = || {
+        runtimes
+            .sessions
+            .index_snapshot()
+            .unwrap()
+            .open_reviews_for_root(family.member.as_lossless())
+    };
+    let kept = reviews();
+    assert_eq!(kept.len(), 2);
+    removed(&family, &runtimes).await;
+    assert_eq!(reviews(), kept);
+}
+
+#[compio::test]
+async fn an_idle_member_with_an_active_goal_is_removed() {
+    use ycoding_core::session::autonomy::{Goal, Service};
+    if !isolated_detach() {
+        return;
+    }
+    let (family, runtimes, _) = failed_member().await;
+    let goals = Service::new(family.fixture.store.client());
+    for target in [&family.member, &family.nested] {
+        goals
+            .set_goal(target, Goal::new("Finish the assignment", None, None))
+            .await
+            .unwrap();
+    }
+    let kept = goals.snapshot(&family.member).unwrap().state;
+    removed(&family, &runtimes).await;
+    assert_eq!(goals.snapshot(&family.member).unwrap().state, kept);
+}
+
+#[compio::test]
+async fn a_member_whose_last_run_succeeded_keeps_no_hold_on_its_lost_children() {
     if !isolated_detach() {
         return;
     }
@@ -217,33 +368,90 @@ async fn restart_losses_still_block_removal_after_a_new_success() {
         })
         .await
         .unwrap();
-    assert_eq!(
-        runtimes
-            .runtime
-            .roster(&family.master)
-            .await
-            .unwrap()
-            .members[0]
-            .state,
-        c::MemberState::Idle
-    );
-    blocked(&family, &runtimes).await;
+    removed(&family, &runtimes).await;
 }
 
 #[compio::test]
-async fn restart_losses_do_not_mask_an_undispatched_board_assignment() {
+async fn a_member_whose_directory_is_missing_is_removed() {
+    if !isolated_detach() {
+        return;
+    }
+    let (family, runtimes, _) = failed_member().await;
+    let store = &family.fixture.store;
+    let key =
+        ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(family.member.as_lossless())]);
+    let session = || {
+        store
+            .snapshot()
+            .unwrap()
+            .get::<SessionTable>(&key)
+            .unwrap()
+            .unwrap()
+    };
+    let directory =
+        std::env::temp_dir().join(format!("ycoding-removed-member-{}", std::process::id()));
+    let mut moved = session();
+    moved.directory = directory.to_str().unwrap().into();
+    store
+        .submit(move |tx| tx.put::<SessionTable>(&moved))
+        .unwrap()
+        .await
+        .unwrap();
+    let kept = session();
+    assert!(!directory.exists());
+    removed(&family, &runtimes).await;
+    assert_eq!(session(), kept);
+    assert!(!directory.exists());
+}
+
+#[compio::test]
+async fn unfinished_task_records_without_a_running_worker_do_not_block_removal() {
+    use std::sync::OnceLock;
+    use ycoding_core::tools::{builtin::project::Project, context::Context, registry::Tool};
+    use ycoding_schema::stringify_json;
+    if !isolated_detach() {
+        return;
+    }
+    let (family, runtimes, _) = failed_member().await;
+    let project = Project {
+        runtime: Arc::new(OnceLock::from(runtimes.runtime.clone())),
+    };
+    for state in [
+        "starting",
+        "waiting",
+        "supervising",
+        "cancelling",
+        "running",
+    ] {
+        put_task(&family, "ses_nested", "ses_helper", state).await;
+        let status = project
+            .settle(
+                parse_json(r#"{"action":"status","sessionID":"ses_alpha"}"#).unwrap(),
+                Context::new("ses_master", "test", "msg_master", "call_status").unwrap(),
+            )
+            .await
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&stringify_json(&status.structured)).unwrap();
+        assert_eq!(value["backgroundWork"], true, "{state}");
+    }
+    removed(&family, &runtimes).await;
+}
+
+#[compio::test]
+async fn an_unfinished_board_task_returns_to_the_master_on_removal() {
     if !isolated_detach() {
         return;
     }
     let (family, runtimes, _) = failed_member().await;
     let (request, _, wait) = family.review(&family.member);
-    let assignment = runtimes
+    let sent = runtimes
         .runtime
         .send_task(
             &family.owner,
             SendInput {
                 session_id: family.member.clone(),
-                text: "Retain the assignment".into(),
+                text: "Keep the assignment".into(),
                 delivery: None,
                 message_id: None,
                 model: None,
@@ -263,649 +471,59 @@ async fn restart_losses_do_not_mask_an_undispatched_board_assignment() {
             .unwrap()
             .is_err()
     );
+    removed(&family, &runtimes).await;
     let board = runtimes.runtime.board(&family.group).await.unwrap();
-    assert_eq!(board.tasks[0].task_id, assignment.message_id);
-    assert_eq!(board.tasks[0].state, c::TaskState::Queued);
-    assert!(
-        runtimes
-            .sessions
-            .pending_list(&family.member)
-            .unwrap()
-            .is_empty()
-    );
-    blocked(&family, &runtimes).await;
-    assert_eq!(
-        runtimes.runtime.board(&family.group).await.unwrap().tasks,
-        board.tasks
-    );
+    let task = board
+        .tasks
+        .iter()
+        .find(|task| task.task_id == sent.message_id)
+        .unwrap();
+    assert_eq!(task.state, c::TaskState::Cancelled);
 }
 
 #[compio::test]
-async fn restart_losses_do_not_mask_jobs_live_reviews_or_queued_input() {
+async fn a_running_job_blocks_removal_by_name_until_stop_and_remove() {
     if !isolated_detach() {
         return;
     }
     let (family, runtimes, _) = failed_member().await;
     let jobs = Execution::global().unwrap().jobs();
-    let (finish, held) = futures_channel::oneshot::channel();
     let job = jobs
         .start(job::StartInput {
             id: None,
             kind: "shell".into(),
-            title: None,
+            title: Some("make all".into()),
             metadata: Some(serde_json::Map::from_iter([(
                 "sessionID".into(),
                 family.nested.as_lossless().to_utf8().unwrap().into(),
             )])),
-            run: Box::pin(async move { held.await.unwrap() }),
+            run: Box::pin(std::future::pending()),
         })
         .unwrap();
     jobs.background(&job.id).unwrap();
-    blocked(&family, &runtimes).await;
-    finish.send(Ok("done".into())).unwrap();
-    assert_eq!(
-        jobs.wait(&job.id, None).await.info.unwrap().status,
-        job::Status::Completed
-    );
-    assert!(jobs.outstanding_sessions().contains(&family.nested));
-    blocked(&family, &runtimes).await;
-    jobs.notice_admitted(&job.id);
-    assert!(jobs.outstanding_sessions().is_empty());
-
-    let (request, _, wait) = family.review(&family.helper);
-    blocked(&family, &runtimes).await;
-    assert!(
-        family
-            .guardrails
-            .request_snapshot(&family.helper, &request.id)
-            .unwrap()
-            .is_some()
-    );
-    family.guardrails.cancel(&request.id);
-    assert!(
-        ycoding_core::exec::timeout(BOUND, wait)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err()
-    );
-
-    for (index, target) in [&family.member, &family.nested].into_iter().enumerate() {
-        let message =
-            ycoding_schema::session_message::Id::new(format!("msg_queued_{index}")).unwrap();
-        let queued = runtimes.sessions.admit(pending::Request {
-            id: message.clone(),
-            session_id: target.clone(),
-            input: ycoding_schema::session_pending::Message::decode(
-                &parse_json(r#"{"type":"user","data":{"text":"Keep this assignment"},"delivery":"queue"}"#).unwrap(),
-            ).unwrap(),
-            event_id: ycoding_schema::event::Id::new(format!("evt_queued_{index}")).unwrap(),
-            created: 3,
-        }).await.unwrap();
-        blocked(&family, &runtimes).await;
-        assert_eq!(runtimes.sessions.pending(&message).unwrap(), Some(queued));
-        assert!(
-            runtimes
-                .sessions
-                .promote_next_queued(target, 4)
-                .await
-                .unwrap()
-        );
-    }
-}
-
-#[compio::test]
-async fn restart_losses_do_not_mask_durable_family_reviews() {
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    runtimes.sessions.publish(NewEvent {
-        id: "evt_open_review".into(),
-        aggregate_id: family.helper.as_lossless().clone(),
-        created: 3,
-        type_: "session.review.deferred.1".into(),
-        data: parse_json(r#"{"sessionID":"ses_helper","itemID":"rvw_open","kind":"question","reason":"defer_entry","origin":{"requestID":"frm_plan"},"payload":{"type":"form","title":"Plan","fields":[{"key":"plan","type":"string","required":true}]}}"#).unwrap(),
-    }).await.unwrap();
-    let reviews = || {
-        runtimes
-            .sessions
-            .index_snapshot()
-            .unwrap()
-            .open_reviews_for_root(family.member.as_lossless())
-    };
-    let before = reviews();
-    assert_eq!(before.len(), 1);
-    assert!(before[0].is_open());
-    blocked(&family, &runtimes).await;
-    assert_eq!(reviews(), before);
-}
-
-#[compio::test]
-async fn restart_losses_do_not_mask_unfinished_tasks_or_ordinary_loss_notices() {
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, tasks) = failed_member().await;
-    let other = family
-        .fixture
-        .session("ses_other", Some("ses_helper"), 0, false, None);
-    for state in [
-        "starting",
-        "waiting",
-        "supervising",
-        "cancelling",
-        "running",
-    ] {
-        family
-            .fixture
-            .store
-            .submit(move |tx| TaskTable::put(tx, &task("ses_other", "ses_helper", state)))
-            .unwrap()
-            .await
-            .unwrap();
-        blocked(&family, &runtimes).await;
-    }
-    runtimes
-        .sessions
-        .publish(NewEvent {
-            id: "evt_live_child_loss".into(),
-            aggregate_id: other.as_lossless().clone(),
-            created: 3,
-            type_: "session.task.updated.1".into(),
-            data: ycoding_schema::ObjectEncoder::new()
-                .field("sessionID", &other)
-                .field(
-                    "change",
-                    &ycoding_schema::session_orchestration::Change::Lost { excerpt: None },
-                )
-                .finish(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        tasks.get(&family.helper, &other).unwrap().state,
-        ycoding_schema::session_orchestration::State::Lost
-    );
-    let index = runtimes.sessions.index_snapshot().unwrap();
-    assert_eq!(index.status.undelivered_notifications.len(), 3);
-    assert_eq!(index.status.lost_notifications.len(), 2);
-    blocked(&family, &runtimes).await;
-}
-
-#[compio::test]
-async fn restart_losses_do_not_mask_an_open_recovery_hold() {
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    runtimes.sessions.publish(NewEvent {
-        id: "evt_member_recovery".into(),
-        aggregate_id: family.member.as_lossless().clone(),
-        created: 3,
-        type_: "session.review.deferred.1".into(),
-        data: parse_json(r#"{"sessionID":"ses_alpha","itemID":"rvw_restart","kind":"recovery","reason":"restart","origin":{"questionID":"qst_one"},"payload":{"type":"recovery","tools":[{"messageID":"msg_unknown","callID":"call_write","name":"write"}]}}"#).unwrap(),
-    }).await.unwrap();
-    let holds = || {
-        runtimes
-            .sessions
-            .index_snapshot()
-            .unwrap()
-            .open_reviews_for_root(family.member.as_lossless())
-    };
-    let before = holds();
-    assert_eq!(before.len(), 1);
-    assert!(before[0].is_open());
-    blocked(&family, &runtimes).await;
-    assert_eq!(holds(), before);
-}
-
-#[compio::test]
-async fn restart_losses_do_not_mask_a_live_descendant_permission() {
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    let (request, fingerprint, wait) = family.ask_permission("per_nested", &family.nested).await;
-    blocked(&family, &runtimes).await;
-    assert_eq!(
-        family
-            .permissions
-            .snapshot(&request.id)
-            .unwrap()
-            .fingerprint,
-        fingerprint
-    );
-    family.permissions.cancel(&request.id);
-    assert!(!joined(wait).await);
-}
-
-#[compio::test]
-async fn restart_losses_do_not_mask_a_live_descendant_form() {
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    let info = family.form("frm_nested", &family.nested);
-    let wait = family.forms.ask(info.clone()).unwrap();
-    let before = family.forms.snapshot(&info.id).unwrap();
-    blocked(&family, &runtimes).await;
-    assert_eq!(
-        family.forms.snapshot(&info.id).unwrap().fingerprint,
-        before.fingerprint
-    );
-    family.forms.cancel(&info.id).unwrap();
-    assert_eq!(wait.await.unwrap(), form::State::Cancelled);
-}
-
-#[compio::test]
-async fn restart_losses_do_not_mask_nested_pending_compaction() {
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    family
-        .fixture
-        .store
-        .submit(|tx| {
-            PendingTable::insert(
-                tx,
-                &ycoding_store::session::Pending {
-                    id: "msg_nested_compaction".into(),
-                    session_id: "ses_nested".into(),
-                    type_: "compaction".into(),
-                    data: JsonValue::Object(Default::default()),
-                    delivery: None,
-                    admitted_seq: 1,
-                    time_created: 3,
-                },
-            )
-        })
-        .unwrap()
-        .await
-        .unwrap();
-    let pending = || {
-        runtimes
-            .sessions
-            .has_pending_compaction(&family.nested)
-            .unwrap()
-    };
-    assert!(pending());
-    blocked(&family, &runtimes).await;
-    assert!(pending());
-}
-
-#[compio::test]
-async fn retained_restart_notice_must_match_the_current_task_revision() {
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    let store = &family.fixture.store;
-    let notices = || {
-        store
-            .snapshot()
-            .unwrap()
-            .scan::<NotificationTable>(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded, 32)
-            .unwrap()
-    };
-    let before = notices();
-    let notice = before
-        .iter()
-        .find(|row| row.parent_id == *family.helper.as_lossless())
-        .unwrap();
-    assert_eq!(notice.delivered, 0);
-    let key =
-        ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(family.nested.as_lossless())]);
-    let current = || {
-        store
-            .snapshot()
-            .unwrap()
-            .get::<TaskTable>(&key)
-            .unwrap()
-            .unwrap()
-    };
-    let mut nested = current();
-    assert_eq!(nested.state.as_str(), Some("lost"));
-    assert_eq!(nested.revision, notice.revision);
-    nested.revision += 1;
-    store
-        .submit(move |tx| TaskTable::put(tx, &nested))
-        .unwrap()
-        .await
-        .unwrap();
-    assert_eq!(current().revision, notice.revision + 1);
-    blocked(&family, &runtimes).await;
-    assert_eq!(notices(), before);
-}
-
-#[compio::test]
-async fn retaining_restart_losses_does_not_authorize_session_deletion() {
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, tasks) = failed_member().await;
     let group = family.coordination.get(&family.group).unwrap();
-    let losses = tasks.lost_sessions().unwrap();
     let error = runtimes
         .runtime
-        .remove_before_delete(
-            &family.master,
-            coordination::runtime::MemberInput {
-                session_id: family.member.clone(),
-            },
-            &family.group,
-        )
+        .remove(&family.master, member(&family), Some(&family.group))
         .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("active work or pending requests")
-    );
+        .unwrap_err()
+        .to_string();
+    for part in [
+        "Session ses_alpha was not removed".to_owned(),
+        format!("job {} (make all) is running in Session ses_nested", job.id),
+        "Stop and remove".to_owned(),
+    ] {
+        assert!(error.contains(&part), "{error}");
+    }
     assert_eq!(family.coordination.get(&family.group).unwrap(), group);
-    assert_eq!(tasks.lost_sessions().unwrap(), losses);
-    assert_eq!(runtimes.wakes.load(Ordering::SeqCst), 0);
-}
-
-#[compio::test]
-async fn restart_losses_do_not_mask_pending_or_active_goals() {
-    use ycoding_core::session::autonomy::{Goal, Service};
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    let goals = Service::new(family.fixture.store.client());
-    let member = &family.member;
-    let revision = goals.snapshot(member).unwrap().sequence;
-    let request = goals
-        .accept_goal(member, revision, None, "Finish the assignment".into(), 3)
-        .await
-        .unwrap();
-    assert!(request.applied);
-    blocked(&family, &runtimes).await;
-    assert_eq!(goals.snapshot(member).unwrap().state, request.state);
-    let active = goals
-        .set_goal(member, Goal::new("Finish the assignment", None, None))
-        .await
-        .unwrap();
-    assert!(active.goal.as_ref().unwrap().is_active());
-    assert!(
-        active
-            .goal_request
-            .as_ref()
-            .is_none_or(|request| !request.status.in_flight())
-    );
-    blocked(&family, &runtimes).await;
-    assert_eq!(goals.snapshot(member).unwrap().state, active);
-}
-
-#[compio::test]
-async fn restart_losses_do_not_mask_descendant_pending_or_active_goals() {
-    use ycoding_core::session::autonomy::{Goal, Service};
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    let goals = Service::new(family.fixture.store.client());
-    let nested = &family.nested;
-    let revision = goals.snapshot(nested).unwrap().sequence;
-    let request = goals
-        .accept_goal(nested, revision, None, "Finish the nested work".into(), 3)
-        .await
-        .unwrap();
-    assert!(request.applied);
-    blocked(&family, &runtimes).await;
-    assert_eq!(goals.snapshot(nested).unwrap().state, request.state);
-    let active = goals
-        .set_goal(nested, Goal::new("Finish the nested work", None, None))
-        .await
-        .unwrap();
-    assert!(active.goal.as_ref().unwrap().is_active());
-    assert!(
-        active
-            .goal_request
-            .as_ref()
-            .is_none_or(|request| !request.status.in_flight())
-    );
-    blocked(&family, &runtimes).await;
-    assert_eq!(goals.snapshot(nested).unwrap().state, active);
-}
-
-#[compio::test]
-async fn reattached_member_still_blocks_removal_for_nonterminal_board_task() {
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    let (request, _, wait) = family.review(&family.member);
-    let assignment = runtimes
+    let result = runtimes
         .runtime
-        .send_task(
-            &family.owner,
-            SendInput {
-                session_id: family.member.clone(),
-                text: "Retain after update cycle".into(),
-                delivery: None,
-                message_id: None,
-                model: None,
-            },
-            coordination::runtime::TaskOptions {
-                title: "Surviving board task".into(),
-                dependencies: vec![],
-            },
-        )
+        .stop_and_remove(&family.master, member(&family), Some(&family.group))
         .await
         .unwrap();
-    family.guardrails.cancel(&request.id);
-    assert!(
-        ycoding_core::exec::timeout(BOUND, wait)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err()
-    );
-    let current = family.coordination.get(&family.group).unwrap();
-    let detached = family
-        .coordination
-        .update(
-            &family.group,
-            c::UpdateInput {
-                revision: current.revision,
-                name: None,
-                master_session_id: None,
-                member_session_ids: Some(vec![]),
-                settings: None,
-            },
-        )
-        .await
-        .unwrap();
-    family
-        .coordination
-        .update(
-            &family.group,
-            c::UpdateInput {
-                revision: detached.revision,
-                name: None,
-                master_session_id: None,
-                member_session_ids: Some(vec![family.member.clone()]),
-                settings: None,
-            },
-        )
-        .await
-        .unwrap();
-    let board = runtimes.runtime.board(&family.group).await.unwrap();
-    assert!(
-        board
-            .tasks
-            .iter()
-            .any(|task| task.task_id == assignment.message_id && task.state == c::TaskState::Queued)
-    );
-    blocked(&family, &runtimes).await;
-}
-
-#[compio::test]
-async fn failed_member_with_restart_losses_keeps_background_work_and_blocks_other_notices() {
-    use std::sync::OnceLock;
-    use ycoding_core::tools::{builtin::project::Project, context::Context, registry::Tool};
-    use ycoding_schema::stringify_json;
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    let project = Project {
-        runtime: Arc::new(OnceLock::from(runtimes.runtime.clone())),
-    };
-    let status = project
-        .settle(
-            parse_json(r#"{"action":"status","sessionID":"ses_alpha"}"#).unwrap(),
-            Context::new("ses_master", "test", "msg_master", "call_status").unwrap(),
-        )
-        .await
-        .unwrap();
-    let value: serde_json::Value =
-        serde_json::from_str(&stringify_json(&status.structured)).unwrap();
-    assert_eq!(value["backgroundWork"], true);
-
-    let store = &family.fixture.store;
-    let other = family
-        .fixture
-        .session("ses_completed_child", Some("ses_helper"), 0, false, None);
-    let mut completed = task("ses_completed_child", "ses_helper", "completed");
-    completed.revision = 2;
-    let notice = ycoding_store::session::Notification {
-        id: "ntf_completed_child".into(),
-        parent_id: family.helper.as_lossless().clone(),
-        task_session_id: other.as_lossless().clone(),
-        revision: 2,
-        type_: "completed".into(),
-        excerpt: Some("Child finished".into()),
-        delivered: 0,
-        time_created: 3,
-        time_delivered: None,
-    };
-    store
-        .submit(move |tx| {
-            TaskTable::put(tx, &completed)?;
-            NotificationTable::insert(tx, &notice)
-        })
-        .unwrap()
-        .await
-        .unwrap();
-    blocked(&family, &runtimes).await;
-    store
-        .submit(|tx| {
-            let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(
-                &"ntf_completed_child".into(),
-            )]);
-            tx.delete::<NotificationTable>(&key)
-        })
-        .unwrap()
-        .await
-        .unwrap();
-
-    let key =
-        ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(family.nested.as_lossless())]);
-    let mut nested = store
-        .snapshot()
-        .unwrap()
-        .get::<TaskTable>(&key)
-        .unwrap()
-        .unwrap();
-    assert_eq!(nested.state.as_str(), Some("lost"));
-    nested.state = "failed".into();
-    store
-        .submit(move |tx| TaskTable::put(tx, &nested))
-        .unwrap()
-        .await
-        .unwrap();
-    blocked(&family, &runtimes).await;
-}
-
-#[compio::test]
-async fn defer_enabled_does_not_waive_open_family_review_for_removal() {
-    use ycoding_core::session::autonomy::Service;
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    let goals = Service::new(family.fixture.store.client());
-    goals.set_defer(&family.member, true).await.unwrap();
-    assert!(goals.snapshot(&family.member).unwrap().state.is_deferred());
-    runtimes.sessions.publish(NewEvent {
-        id: "evt_defer_open_review".into(),
-        aggregate_id: family.nested.as_lossless().clone(),
-        created: 3,
-        type_: "session.review.deferred.1".into(),
-        data: parse_json(r#"{"sessionID":"ses_nested","itemID":"rvw_defer_ordinary","kind":"question","reason":"defer_entry","origin":{"requestID":"frm_defer"},"payload":{"type":"form","title":"Plan","fields":[{"key":"plan","type":"string","required":true}]}}"#).unwrap(),
-    }).await.unwrap();
-    blocked(&family, &runtimes).await;
-}
-
-#[compio::test]
-async fn restart_losses_do_not_mask_root_pending_compaction() {
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    family
-        .fixture
-        .store
-        .submit(|tx| {
-            PendingTable::insert(
-                tx,
-                &ycoding_store::session::Pending {
-                    id: "msg_root_compaction".into(),
-                    session_id: "ses_alpha".into(),
-                    type_: "compaction".into(),
-                    data: JsonValue::Object(Default::default()),
-                    delivery: None,
-                    admitted_seq: 1,
-                    time_created: 3,
-                },
-            )
-        })
-        .unwrap()
-        .await
-        .unwrap();
-    assert!(
-        runtimes
-            .sessions
-            .has_pending_compaction(&family.member)
-            .unwrap()
-    );
-    blocked(&family, &runtimes).await;
-}
-
-#[compio::test]
-async fn restart_losses_still_block_removal_after_an_interruption() {
-    if !isolated_detach() {
-        return;
-    }
-    let (family, runtimes, _) = failed_member().await;
-    runtimes
-        .sessions
-        .publish(NewEvent {
-            id: "evt_member_interrupted".into(),
-            aggregate_id: family.member.as_lossless().clone(),
-            created: 3,
-            type_: "session.execution.interrupted.1".into(),
-            data: ycoding_schema::ObjectEncoder::new()
-                .field("sessionID", &family.member)
-                .field("reason", "shutdown")
-                .finish(),
-        })
-        .await
-        .unwrap();
+    assert!(result.removed);
     assert_eq!(
-        runtimes
-            .runtime
-            .roster(&family.master)
-            .await
-            .unwrap()
-            .members[0]
-            .state,
-        c::MemberState::Idle
+        jobs.wait(&job.id, None).await.info.unwrap().status,
+        job::Status::Cancelled
     );
-    blocked(&family, &runtimes).await;
 }

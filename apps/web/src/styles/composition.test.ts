@@ -390,11 +390,11 @@ describe("responsive contract", () => {
     expect(phone.flatMap((rule) => rule.header.split(",").map((part) => part.trim())).every((selector) => !selector.endsWith(".button--icon"))).toBe(true)
   })
 
-  test("keeps the shell at the viewport height while the phone keyboard is open", async () => {
+  test("keeps the shell at the viewport height while the phone keyboard is open unless the companion is open", async () => {
     const remote = await readStylesheet("remote.css")
     expect(base(remote, ".app")["block-size"]).toBe("100dvh")
     expect(remote.rules.some((rule) => rule.header === ".app[data-keyboard-open]")).toBe(false)
-    expect(remote.rules.some((rule) => rule.header.includes("[data-keyboard-open]") && rule.declarations["block-size"] !== undefined)).toBe(false)
+    expect(remote.rules.filter((rule) => rule.header.includes("[data-keyboard-open]") && (rule.declarations["block-size"] ?? rule.declarations["max-block-size"]) !== undefined).map((rule) => rule.header)).toEqual([".app--team-open[data-keyboard-open]"])
   })
 
   test("bounds the application shell column to the viewport", async () => {

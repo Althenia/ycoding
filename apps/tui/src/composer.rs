@@ -166,8 +166,17 @@ enum Recovery {
     Failed(String),
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct Reply {
+    pub(crate) text: String,
+    pub(crate) sending: bool,
+    pub(crate) error: Option<String>,
+    id: Option<String>,
+}
+
 #[derive(Default)]
 struct Side {
+    replies: BTreeMap<String, Reply>,
     parent: Option<String>,
     chats: Vec<Value>,
     cursor: Option<String>,
@@ -179,6 +188,11 @@ struct Side {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
+    Reply {
+        chat: String,
+        id: String,
+        text: String,
+    },
     Steer {
         parent: String,
         child: String,
@@ -256,6 +270,7 @@ pub(crate) enum Next {
     RefreshReviews,
     ProjectWrite(Box<crate::projects::Write>),
     ProjectSettings,
+    SideChats,
 }
 
 pub(crate) fn rail_task_page(app: &mut App, older: bool) -> Option<Op> {
@@ -794,6 +809,8 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Option<Next> {
             app.composer.selected = None;
             return Some(if next == Tab::Shell {
                 Next::Shells
+            } else if next == Tab::SideChats {
+                Next::SideChats
             } else {
                 Next::None
             });
@@ -1074,7 +1091,7 @@ fn shell_key(app: &mut App, key: &Key) -> Option<Next> {
     Some(next)
 }
 
-fn side_key(app: &mut App, key: &Key) -> Option<Next> {
+pub(crate) fn side_key(app: &mut App, key: &Key) -> Option<Next> {
     let parent = parent(app)?;
     let chats = side_entries(app);
     let index = side_index(app, &chats);
@@ -1146,6 +1163,12 @@ pub(crate) fn invalidate(app: &mut App) {
     state.cache_dirty = true;
     state.error = None;
     state.locating = None;
+    for reply in state.side.replies.values_mut() {
+        if reply.sending {
+            reply.sending = false;
+            reply.error = Some("Send may not have completed".into());
+        }
+    }
     if state.side.loading {
         state.side.parent = None;
         state.side.loading = false;
@@ -1331,6 +1354,19 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
             }
         }
         Outcome::Mutated(op, result) => {
+            if let Op::Reply { chat, .. } = &op {
+                match &result {
+                    Ok(()) => {
+                        app.composer.side.replies.remove(chat);
+                    }
+                    Err(error) => {
+                        if let Some(reply) = app.composer.side.replies.get_mut(chat) {
+                            reply.sending = false;
+                            reply.error = Some(error.clone());
+                        }
+                    }
+                }
+            }
             if let (Op::Recover { item, .. }, recovery) = (&op, &result) {
                 app.composer.recovery.insert(
                     item.clone(),
@@ -1409,6 +1445,21 @@ pub(crate) fn tasks_request(parent: &str, cursor: Option<&str>) -> Value {
 
 pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
     match op {
+        Op::Reply {
+            ref chat,
+            ref id,
+            ref text,
+        } => {
+            let result = mutate(
+                client,
+                "session.prompt",
+                chat,
+                json!({"params":{"sessionID":chat},
+                    "payload":{"id":id,"text":text,"delivery":"steer"}}),
+            )
+            .await;
+            Outcome::Mutated(op, result)
+        }
         Op::Tasks {
             ref parent,
             ref cursor,
@@ -1857,7 +1908,7 @@ pub(crate) fn panel(
         Tab::Subagents => Some(subagents(app, list_width, now)),
         Tab::Review => Some(reviews(app, inner)),
         Tab::Shell => Some(shells(app, inner, now)),
-        Tab::SideChats => Some(side_chats(app, inner)),
+        Tab::SideChats => None,
     };
     let Some(dock) = dock else {
         return (Vec::new(), None);
@@ -2686,79 +2737,103 @@ fn shell_row(shell: &Shell, chosen: bool, width: usize, now: u64) -> Spans {
     on(fill(spans, width, bg), bg)
 }
 
-fn side_chats(app: &App, width: usize) -> Dock {
-    let side = &app.composer.side;
-    let chats = side_entries(app);
-    let mut rows = vec![Row::from(vec![text(
-        if app.drafting.creating {
-            "Opening side chat…"
-        } else {
-            "+ New side chat"
+pub(crate) struct SideView {
+    pub(crate) parent: Option<(String, String)>,
+    pub(crate) chats: Vec<(String, String)>,
+    pub(crate) creating: bool,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) more: bool,
+    pub(crate) current: Option<String>,
+}
+
+pub(crate) fn reply(app: &App, chat: &str) -> Reply {
+    app.composer
+        .side
+        .replies
+        .get(chat)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) fn reply_edit(app: &mut App, chat: &str, key: &Key) {
+    let reply = app.composer.side.replies.entry(chat.into()).or_default();
+    if reply.sending {
+        return;
+    }
+    match key {
+        Key::Char(value) => reply.text.push(*value),
+        Key::Paste(value) => reply.text.push_str(value),
+        Key::Newline => reply.text.push('\n'),
+        Key::Backspace => {
+            reply.text.pop();
+        }
+        _ => return,
+    }
+    reply.id = None;
+}
+
+pub(crate) fn reply_send(app: &mut App, chat: &str) -> Next {
+    let Some(reply) = app.composer.side.replies.get_mut(chat) else {
+        return Next::None;
+    };
+    if reply.sending || reply.text.trim().is_empty() {
+        return Next::None;
+    }
+    let id = match reply.id.clone() {
+        Some(id) => id,
+        None => match crate::session::new_id("msg") {
+            Ok(id) => id,
+            Err(error) => {
+                reply.error = Some(error.to_string());
+                return Next::None;
+            }
         },
-        TEXT,
-    )])];
-    if let Some(error) = &side.error {
-        rows.push(Row::from(vec![
-            text(
-                format!("Unable to load side chats: {}", terminal::safe(error)),
-                ERROR,
-            ),
-            gap(1),
-            text("Retry", TEXT),
-        ]));
-    }
-    if side.loading && chats.is_empty() {
-        rows.push(Row::from(vec![text("Loading side chats…", SUBDUED)]));
-    }
-    if !side.loading && side.error.is_none() && chats.is_empty() {
-        rows.push(Row::from(vec![text("No side chats", SUBDUED)]));
-    }
-    let index = side_index(app, &chats);
-    let focus = rows.len() + index;
-    for (at, id) in chats.iter().enumerate() {
-        let chosen = at == index;
-        let title = side
-            .chats
+    };
+    reply.id = Some(id.clone());
+    reply.sending = true;
+    reply.error = None;
+    Next::Op(Op::Reply {
+        chat: chat.into(),
+        id,
+        text: reply.text.clone(),
+    })
+}
+
+pub(crate) fn side_view(app: &App) -> SideView {
+    let side = &app.composer.side;
+    let title = |id: &str| {
+        side.chats
             .iter()
             .find(|chat| field(chat, "id") == Some(id))
             .and_then(|chat| field(chat, "title"))
-            .unwrap_or_default();
-        let color = if chosen || app.id.as_ref() == Some(id) {
-            INFO
-        } else {
-            TEXT
-        };
-        rows.push(Row {
-            mark: chosen.then_some((INFO, PANEL)),
-            spans: vec![text(
-                terminal::trim_cells(&terminal::safe(title), width),
-                color,
-            )],
-            hit: None,
-        });
-    }
-    if side.cursor.is_some() {
-        rows.push(Row::from(vec![text(
-            if side.loading {
-                "Loading older side chats…"
+            .map(terminal::safe)
+            .unwrap_or_default()
+    };
+    SideView {
+        parent: parent(app).map(|id| {
+            let name = if app.id.as_deref() == Some(&id) {
+                field(app.session_info(), "title").map(terminal::safe)
             } else {
-                "+ More side chats"
-            },
-            TEXT,
-        )]));
-    }
-    Dock {
-        body: rows,
-        focus,
-        note: Row::default(),
-        hints: hint_row(spaced(vec![
-            ("Enter", "open"),
-            ("↑↓", "move"),
-            ("n", "new side chat"),
-            ("Esc", "close"),
-        ]))
-        .into(),
-        caret: None,
+                None
+            };
+            (id, name.unwrap_or_else(|| "Parent conversation".into()))
+        }),
+        chats: side_entries(app)
+            .into_iter()
+            .map(|id| {
+                let name = title(&id);
+                (id, name)
+            })
+            .collect(),
+        creating: app.drafting.creating,
+        loading: side.loading,
+        error: side.error.as_ref().map(|error| terminal::safe(error)),
+        more: side.cursor.is_some(),
+        current: {
+            let chats = side_entries(app);
+            chats.get(side_index(app, &chats)).cloned()
+        },
     }
 }
 
@@ -3442,6 +3517,7 @@ mod tests {
         assert_eq!(app.react(Key::Right, SIZE), Some(Next::Shells));
         failures.extend(check("subagents-right", &app, SIZE));
         assert_eq!(app.react(Key::Right, SIZE), Some(Next::None));
+        assert!(matches!(app.modal, crate::session::Modal::Tool(_)));
         let Some(Op::SideChats {
             generation, cursor, ..
         }) = due(&mut app)
@@ -3449,16 +3525,27 @@ mod tests {
             panic!("expected a side chat read");
         };
         assert_eq!(cursor, None);
-        assert!(side_chats(&app, 100).body.iter().any(|row| {
-            row.spans
+        assert!(
+            side_page(&app)
                 .iter()
-                .any(|(_, text)| text == "Loading side chats…")
-        }));
+                .any(|line| line.contains("Loading side chats…"))
+        );
         apply(
             &mut app,
             Outcome::SideChats(generation, true, Ok((Vec::new(), None))),
         );
-        failures.extend(check("subagents-right2", &app, SIZE));
+        let page = view::frame(&app, SIZE);
+        assert!(
+            page.lines
+                .iter()
+                .any(|line| line.text.contains("No side chats"))
+        );
+        let name = "actions-subagents-right2-110x50";
+        failures.extend(compare(
+            name,
+            &fixture(&format!("{name}.panel")),
+            &encode(&page, (0, 0, SIZE.0, SIZE.1)),
+        ));
         let mut app = self::app();
         app.react(Key::Ctrl('x'), SIZE);
         assert_eq!(app.react(Key::Down, SIZE), Some(Next::None));
@@ -3816,13 +3903,10 @@ mod tests {
                 )),
             ),
         );
-        let lines = text(&app, SIZE);
-        let first = lines
-            .iter()
-            .position(|line| line == " ▸ Chat ses_x")
-            .unwrap();
-        assert_eq!(lines[first + 1], "   Chat ses_y");
-        assert_eq!(lines[first + 2], "   + More side chats");
+        let lines = side_page(&app);
+        let at = |needle: &str| lines.iter().position(|line| line.contains(needle)).unwrap();
+        assert!(at("Chat ses_x") < at("Chat ses_y"));
+        assert!(at("Chat ses_y") < at("More side chats"));
         assert!(!lines.iter().any(|line| line.contains("ses_z")));
         app.react(Key::Down, SIZE);
         assert_eq!(
@@ -3843,9 +3927,9 @@ mod tests {
             Outcome::SideChats(generation, true, Err("offline".into())),
         );
         assert!(
-            text(&app, SIZE)
+            side_page(&app)
                 .iter()
-                .any(|line| line.contains(" Unable to load side chats: offline Retry"))
+                .any(|line| line.contains("Unable to load side chats: offline"))
         );
         assert_eq!(app.react(Key::Char('r'), SIZE), Some(Next::None));
         assert!(matches!(
@@ -3871,7 +3955,7 @@ mod tests {
             Outcome::SideChats(failed, false, Err("session.list timed out".into())),
         );
         let warning = |app: &App| {
-            text(app, SIZE)
+            side_page(app)
                 .iter()
                 .any(|line| line.contains("Unable to load side chats: session.list timed out"))
         };
@@ -4171,6 +4255,15 @@ mod tests {
         app
     }
 
+    fn side_page(app: &App) -> Vec<String> {
+        let page = crate::tool_page::Page::open(crate::tool_page::Kind::SideChats);
+        crate::tool_page::frame(app, &page, (140, 42), 0)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect()
+    }
+
     fn side_app(chats: Vec<Value>) -> App {
         let mut app = app();
         app.composer.tab = Some(Tab::SideChats);
@@ -4249,7 +4342,6 @@ mod tests {
     }
 
     fn dock_states() -> Vec<(&'static str, App)> {
-        let chat = |id: &str, created: u64| json!({"id": id, "parentID": "ses_palette_keyboard", "agent": "btw", "title": format!("Chat {id}"), "time": {"created": created}});
         let mut member = project_app();
         member.react(Key::Down, SIZE);
         member.react(Key::Down, SIZE);
@@ -4270,11 +4362,6 @@ mod tests {
             ("review-populated", review_app()),
             ("shell-empty", empty_shell),
             ("shell-populated", shell_app()),
-            ("side-chats-empty", side_app(Vec::new())),
-            (
-                "side-chats-populated",
-                side_app(vec![chat("ses_y", 2), chat("ses_x", 1)]),
-            ),
             ("projects-master-selected", project_app()),
             ("projects-member-selected", member),
         ]

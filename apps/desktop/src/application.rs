@@ -561,7 +561,7 @@ impl crate::voice::LiveControl for LiveSessionControl {
     }
 
     fn stop_control(&self) {
-        if let Some((owner, generation)) = self.target(interaction::View::engaged) {
+        if let Some((owner, generation)) = self.target(interaction::View::stoppable) {
             self.safety.stop(&owner, &generation);
             let _ = self.commands.try_send(Intent::Interaction(
                 owner,
@@ -740,15 +740,18 @@ fn priority_control(change: &ui::SessionManage) -> Option<PriorityControl> {
 struct ManagedOutcome {
     fork: Option<SessionItem>,
     policy: Option<companion::SessionPolicy>,
+    report: Option<String>,
 }
 
 struct ManagedJobOutcome {
     fork: Option<String>,
     policy: Option<companion::SessionPolicy>,
+    report: Option<String>,
 }
 
 #[derive(Default)]
 struct View {
+    runs: crate::attention::Runs,
     meshes: Arc<crate::mesh_artifact::Hub>,
     scenario_epoch: Arc<std::sync::atomic::AtomicU64>,
     selected: Option<String>,
@@ -757,6 +760,7 @@ struct View {
     shell_output_request: u64,
     search: String,
     refresh: Option<AbortHandle>,
+    history: Option<(u64, u64, String, AbortHandle)>,
     active_reads: Reads,
     usage_force_refresh: bool,
     outbox: Vec<OutboxEntry>,
@@ -792,6 +796,7 @@ struct View {
     editor_generation: u64,
     interaction: Option<interaction::Flow>,
     pending_correction: Option<interaction::Correction>,
+    grant_memories: std::collections::HashMap<String, interaction::GrantMemory>,
     interaction_sequence: u64,
     companion_reads: [Option<(u64, AbortHandle)>; companion::Query::SLOTS],
     accounting_due: [Option<Instant>; 3],
@@ -929,6 +934,7 @@ struct RemoteWrite {
 }
 
 enum Job {
+    History(u64),
     Meeting(Box<crate::meeting::Reply>),
     VoiceIntegrations {
         token: u64,
@@ -962,6 +968,12 @@ enum Job {
         outcome: Result<crate::client::AttachmentAsset, WorkspaceError>,
     },
     Refresh(u64, Option<String>),
+    RunSettled {
+        revision: u64,
+        session: String,
+        token: u64,
+        quiet: bool,
+    },
     UsageClear(u64, Result<(), WorkspaceError>),
     MoreTeam {
         revision: u64,
@@ -1166,8 +1178,15 @@ enum Job {
         target: ui::ProjectBoardTarget,
         outcome: Result<ui::ProjectBoard, WorkspaceError>,
     },
+    Workload {
+        revision: u64,
+        workload: ui::Workload,
+    },
     Project {
         revision: u64,
+        request: ui::ProjectRequest,
+        machine: u64,
+        created: Option<String>,
         outcome: Result<(), WorkspaceError>,
     },
     ProjectTaskControl {
@@ -1323,6 +1342,25 @@ fn finish_team_shell_control(
     refresh
 }
 
+const PROJECT_CHANGE_UNREFRESHED: &str =
+    "The Project change was confirmed, but the Projects view could not be refreshed.";
+
+fn project_change_refusal(
+    busy: bool,
+    current: Option<Revision>,
+    sent: Revision,
+) -> Option<&'static str> {
+    if current.is_none() {
+        return Some("The Project change was not sent: the app was reconnecting.");
+    }
+    if current != Some(sent) {
+        return Some(
+            "The Project change was not sent: the Project list changed. Check it and try again.",
+        );
+    }
+    busy.then_some("The Project change was not sent: another Project change was still running.")
+}
+
 async fn run(
     workspace: Workspace,
     backend: Arc<dyn Backend>,
@@ -1443,6 +1481,7 @@ async fn window_loop(
     let mut view = View::default();
     let mut pending_reads = Reads::default();
     let mut read_id = 0u64;
+    let mut history_id = 0_u64;
     let mut cursor = None;
     let mut recent_models_path = None;
     let mut restoring = !workspace.meeting_window;
@@ -1980,7 +2019,11 @@ async fn window_loop(
                             }
                         }
                         update(&snapshot, |state| {
-                            state.settings = ui_settings(&preferences)
+                            let chosen = ui_settings(&preferences);
+                            if state.settings != chosen {
+                                state.project_changes.leave_machine();
+                            }
+                            state.settings = chosen;
                         });
                         workspace.disconnect();
                         begin_connection(&mut jobs, (Some(native), lifecycle.clone())).await;
@@ -1994,6 +2037,7 @@ async fn window_loop(
                         .await;
                     }
                     Intent::Disconnect => {
+                        update(&snapshot, |state| state.project_changes.leave_machine());
                         workspace.disconnect();
                         begin_connection(&mut jobs, (None, lifecycle.clone())).await;
                     }
@@ -2517,7 +2561,9 @@ async fn window_loop(
                             view.backend_settings_request.wrapping_add(1);
                         let token = view.backend_settings_request;
                         update(&snapshot, |state| {
-                            state.backend_settings = ui::Read::Loading;
+                            if !matches!(state.backend_settings, ui::Read::Ready(_)) {
+                                state.backend_settings = ui::Read::Loading;
+                            }
                             state.backend_settings_notice = None;
                         });
                         let workspace = workspace.clone();
@@ -2953,20 +2999,32 @@ async fn window_loop(
                     | Intent::CreateProject { .. }
                     | Intent::UpdateProject { .. }
                     | Intent::DeleteProject { .. }) => {
+                        let Some(request) = ui::ProjectRequest::of_intent(&intent) else {
+                            continue;
+                        };
                         let (revision, native) = match intent {
                             Intent::CreateProject {
                                 revision,
                                 name,
                                 directory,
                                 outcome,
+                                master_session_id,
                             } => (
                                 revision,
-                                ProjectChange::CreateInDirectory {
-                                    name,
-                                    directory,
-                                    master_title: None,
-                                    members: Vec::new(),
-                                    outcome,
+                                match master_session_id {
+                                    Some(master_session_id) => ProjectChange::Create {
+                                        name,
+                                        master_session_id,
+                                        members: Vec::new(),
+                                        outcome,
+                                    },
+                                    None => ProjectChange::CreateInDirectory {
+                                        name,
+                                        directory,
+                                        master_title: None,
+                                        members: Vec::new(),
+                                        outcome,
+                                    },
                                 },
                             ),
                             Intent::UpdateProject {
@@ -3009,6 +3067,15 @@ async fn window_loop(
                                     } => ProjectChange::Detach {
                                         id: project,
                                         session_id,
+                                        stop: false,
+                                    },
+                                    ui::MemberChange::StopAndDetach {
+                                        project,
+                                        session_id,
+                                    } => ProjectChange::Detach {
+                                        id: project,
+                                        session_id,
+                                        stop: true,
                                     },
                                     ui::MemberChange::New {
                                         project,
@@ -3034,15 +3101,81 @@ async fn window_loop(
                             ),
                             _ => continue,
                         };
-                        if lock(&snapshot).project_busy || workspace.revision() != Some(revision) {
+                        let refused = project_change_refusal(
+                            lock(&snapshot).project_busy,
+                            workspace.revision(),
+                            revision,
+                        );
+                        if let Some(reason) = refused {
+                            update(&snapshot, |state| {
+                                state.project_changes.record(&request, false);
+                                state.project_changes.failure = Some(reason.into());
+                            });
                             continue;
                         }
-                        update(&snapshot, |state| state.project_busy = true);
+                        let known = matches!(
+                            native,
+                            ProjectChange::Create { .. } | ProjectChange::CreateInDirectory { .. }
+                        )
+                        .then(|| {
+                            crate::view::visible(&lock(&snapshot).projects, Some(revision)).map(
+                                |groups| {
+                                    groups
+                                        .iter()
+                                        .map(|group| group.id.clone())
+                                        .collect::<Vec<_>>()
+                                },
+                            )
+                        })
+                        .flatten();
+                        let detaching = match &native {
+                            ProjectChange::Detach {
+                                id,
+                                session_id,
+                                stop: false,
+                            } => Some((id.clone(), session_id.clone())),
+                            _ => None,
+                        };
+                        let mut machine = 0;
+                        update(&snapshot, |state| {
+                            state.project_busy = true;
+                            state.project_changes.failure = None;
+                            state.project_changes.stoppable = detaching;
+                            machine = state.project_changes.machine;
+                        });
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
+                            let changed = workspace.change_project(revision, native).await;
+                            let created =
+                                known
+                                    .zip(changed.as_ref().ok())
+                                    .and_then(|(known, projects)| {
+                                        projects
+                                            .value
+                                            .groups
+                                            .iter()
+                                            .filter_map(|group| group["id"].as_str())
+                                            .find(|id| !known.iter().any(|known| known == id))
+                                            .map(str::to_owned)
+                                    });
                             Job::Project {
                                 revision,
-                                outcome: workspace.change_project(revision, native).await.map(drop),
+                                request,
+                                machine,
+                                created,
+                                outcome: changed.map(drop),
+                            }
+                        });
+                    }
+                    Intent::ReadWorkload { revision, session } => {
+                        if workspace.revision() != Some(revision) {
+                            continue;
+                        }
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            Job::Workload {
+                                revision,
+                                workload: workspace.workload(revision, session).await,
                             }
                         });
                     }
@@ -3052,7 +3185,12 @@ async fn window_loop(
                         group_revision,
                         action,
                     } => {
-                        if workspace.revision() != Some(revision) {
+                        if let Some(reason) =
+                            project_change_refusal(false, workspace.revision(), revision)
+                        {
+                            update(&snapshot, |state| {
+                                state.project_changes.failure = Some(reason.into());
+                            });
                             continue;
                         }
                         let already_pending = lock(&snapshot)
@@ -3069,6 +3207,7 @@ async fn window_loop(
                             });
                             continue;
                         }
+                        update(&snapshot, |state| state.project_changes.failure = None);
                         let workspace = workspace.clone();
                         let snapshot = snapshot.clone();
                         jobs.spawn(async move {
@@ -4038,6 +4177,7 @@ async fn window_loop(
                                 .map(|result| ManagedJobOutcome {
                                     fork: result.value.fork.map(|fork| fork.id),
                                     policy: result.value.policy,
+                                    report: result.value.report,
                                 });
                             Job::Managed {
                                 revision,
@@ -4261,6 +4401,7 @@ async fn window_loop(
                         cursor = None;
                         pending_reads = Reads::default();
                         view.meshes.reset();
+                        view.runs = Default::default();
                         update(&snapshot, |state| {
                             clear_meshes(state);
                             state.attention_events.clear();
@@ -4387,6 +4528,7 @@ async fn window_loop(
                         match &event {
                             connection::Event::IndexResync => {
                                 invalidate_project_home(&snapshot);
+                                view.runs = Default::default();
                                 let (page, panel, usage_dock) = {
                                     let state = lock(&snapshot);
                                     (state.page, state.project_panel, state.usage_dock)
@@ -4688,11 +4830,30 @@ async fn window_loop(
                                 }
                                 if let Some(value) = value
                                     && !workspace.meeting_window
-                                    && crate::attention::is_attention(&value)
                                 {
-                                    update(&snapshot, |state| {
-                                        state.attention_events.push(value);
-                                    });
+                                    match view.runs.observe(&value) {
+                                        crate::attention::Notice::Ignore => {}
+                                        crate::attention::Notice::Deliver => {
+                                            update(&snapshot, |state| {
+                                                state.attention_events.push(value);
+                                            });
+                                        }
+                                        crate::attention::Notice::Check { session, token } => {
+                                            let workspace = workspace.clone();
+                                            jobs.spawn(async move {
+                                                let quiet = workspace
+                                                    .session_quiet(revision, &session)
+                                                    .await
+                                                    .unwrap_or(false);
+                                                Job::RunSettled {
+                                                    revision,
+                                                    session,
+                                                    token,
+                                                    quiet,
+                                                }
+                                            });
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4887,6 +5048,24 @@ async fn window_loop(
                     });
                     if !retry && lock(&snapshot).page == ui::Page::Usage {
                         pending_reads.page = true;
+                    }
+                }
+                Some(Ok(Job::History(id)))
+                    if view
+                        .history
+                        .as_ref()
+                        .is_some_and(|(token, ..)| *token == id) =>
+                {
+                    view.history = None;
+                }
+                Some(Ok(Job::RunSettled {
+                    revision,
+                    session,
+                    token,
+                    quiet,
+                })) if workspace.revision() == Some(revision) => {
+                    if let Some(value) = view.runs.settle(&session, token, quiet) {
+                        update(&snapshot, |state| state.attention_events.push(value));
                     }
                 }
                 Some(Ok(Job::Refresh(id, removed))) if id == read_id => {
@@ -5114,6 +5293,9 @@ async fn window_loop(
                     }
                     update(&snapshot, |state| {
                         state.backend_settings_review = outcome.is_err();
+                        if outcome.is_ok() {
+                            state.monitoring_read_at = Some(crate::management::now_ms());
+                        }
                         state.backend_settings = match outcome {
                             Ok(settings) => ui::Read::Ready(settings),
                             Err(error) => ui::Read::Failed(error.to_string()),
@@ -5185,6 +5367,17 @@ async fn window_loop(
                                         state.service_notice = Some("Change confirmed. Refresh to read the updated inventory.".into());
                                     }
                                 }
+                            }
+                            Ok(ServiceResult::Rejected(message, snapshot)) => {
+                                state.service_attempt = None;
+                                match snapshot {
+                                    Ok(value) => {
+                                        state.system =
+                                            ui::Read::Ready(ui::AtRevision { revision, value });
+                                    }
+                                    Err(_) => state.service_review_required = true,
+                                }
+                                state.service_notice = Some(message);
                             }
                             Err(error) => {
                                 state.service_review_required =
@@ -5268,11 +5461,37 @@ async fn window_loop(
                         }
                     });
                 }
-                Some(Ok(Job::Project { revision, outcome })) => {
+                Some(Ok(Job::Workload { revision, workload })) => {
+                    if workspace.revision() == Some(revision) {
+                        update(&snapshot, |state| state.workload = Some(workload));
+                    }
+                }
+                Some(Ok(Job::Project {
+                    revision,
+                    request,
+                    machine,
+                    created,
+                    outcome,
+                })) => {
                     update(&snapshot, |state| {
                         state.project_busy = false;
-                        if let Err(error) = &outcome {
-                            state.notice = Some(error.to_string());
+                        if let Some(id) = created {
+                            state.project_home.selected = Some(id);
+                            state.project_home.show_detail();
+                        }
+                        let saved = match &outcome {
+                            Ok(()) => true,
+                            Err(WorkspaceError::Read(text)) => *text == PROJECT_CHANGE_UNREFRESHED,
+                            Err(_) => false,
+                        };
+                        state.project_changes.record(&request, saved);
+                        if saved {
+                            state.project_changes.stoppable = None;
+                        }
+                        if state.project_changes.machine == machine
+                            && let Err(error) = outcome
+                        {
+                            state.project_changes.failure = Some(error.to_string());
                         }
                     });
                     if workspace.revision() == Some(revision) {
@@ -5393,6 +5612,11 @@ async fn window_loop(
                             }
                             if change == ui::SessionManage::Compact {
                                 state.notice = Some(COMPACTION_REQUESTED.into());
+                            }
+                            if let Ok(result) = &outcome
+                                && let Some(report) = &result.report
+                            {
+                                state.notice = Some(report.clone());
                             }
                             if change.changes_policy() {
                                 state.notice = Some(match &change {
@@ -6264,6 +6488,49 @@ async fn window_loop(
             reads.transcript = false;
             reads.transcript_history = false;
         }
+        if std::mem::take(&mut reads.transcript_history) {
+            let page = lock(&snapshot).page;
+            let wanted = view.selected.clone().filter(|_| page == ui::Page::Chat);
+            let running = view.history.as_ref().is_some_and(|(_, held, session, _)| {
+                *held == revision && Some(session) == wanted.as_ref()
+            });
+            if !running {
+                pending_reads.transcript_history = false;
+                if let Some((.., job)) = view.history.take() {
+                    job.abort();
+                }
+                if let Some(session) = wanted {
+                    history_id = history_id.wrapping_add(1);
+                    let id = history_id;
+                    let request = Refresh {
+                        revision,
+                        reads: Reads {
+                            transcript_history: true,
+                            ..Reads::default()
+                        },
+                        selected: Some(session.clone()),
+                        search: String::new(),
+                        cursor: None,
+                        page,
+                    };
+                    let (workspace, snapshot) = (workspace.clone(), snapshot.clone());
+                    let live_overlay = view.live_overlay.clone();
+                    let job = jobs.spawn(async move {
+                        refresh_with_overlay(
+                            workspace,
+                            snapshot,
+                            request,
+                            false,
+                            None,
+                            live_overlay,
+                        )
+                        .await;
+                        Job::History(id)
+                    });
+                    view.history = Some((id, revision, session, job));
+                }
+            }
+        }
         if view.refresh.is_none()
             && (reads.transcript
                 || reads.rail
@@ -6271,13 +6538,11 @@ async fn window_loop(
                 || reads.cost
                 || reads.page
                 || reads.project_home
-                || reads.directories
-                || reads.transcript_history)
+                || reads.directories)
         {
             pending_reads.transcript &= !reads.transcript;
             pending_reads.chat &= !reads.chat;
             pending_reads.cost &= !reads.cost;
-            pending_reads.transcript_history &= !reads.transcript_history;
             pending_reads.rail = false;
             pending_reads.page = false;
             pending_reads.project_home = false;
@@ -6654,11 +6919,16 @@ fn sync_interaction(
     if view.interaction.as_ref().map(|flow| &flow.view.owner) != owner.as_ref() {
         if let Some(mut flow) = view.interaction.take() {
             view.pending_correction = flow.steering.take();
+            view.grant_memories
+                .insert(flow.view.owner.session.id.clone(), flow.memory());
             flow.cancel();
         }
         view.interaction = owner.map(|owner| {
             let local = owner.local(workspace);
             let mut flow = interaction::Flow::new(owner, local);
+            if let Some(memory) = view.grant_memories.remove(&flow.view.owner.session.id) {
+                flow.recall(memory);
+            }
             flow.steering = view
                 .pending_correction
                 .take()
@@ -8393,6 +8663,7 @@ fn remote_data(value: Value) -> Result<Value, WorkspaceError> {
 enum ServiceResult {
     Applied(Result<ui::SystemView, WorkspaceError>),
     Attempt(ui::ServiceAttempt),
+    Rejected(String, Result<ui::SystemView, WorkspaceError>),
 }
 
 fn invalidate_provider_models(
@@ -8560,11 +8831,17 @@ async fn change_service(
         }
     };
     let (owner, change) = provider;
-    match workspace
-        .manage_integration(revision, native, change)
-        .await?
-        .value
-    {
+    let removal = matches!(change, IntegrationChange::RemoveCredential(_));
+    let changed = match workspace.manage_integration(revision, native, change).await {
+        Err(error) if removal => {
+            return Ok(ServiceResult::Rejected(
+                error.to_string(),
+                read_service(workspace, revision, source, service).await,
+            ));
+        }
+        changed => changed?,
+    };
+    match changed.value {
         IntegrationResult::Attempt { id, kind, data } => {
             let integration = owner.ok_or(INVALID_DATA)?;
             if data["status"] == "complete" {
@@ -8750,7 +9027,7 @@ fn settle_system(
     }
     match outcome {
         Ok(value) => state.system = ui::Read::Ready(ui::AtRevision { revision, value }),
-        Err(error @ WorkspaceError::NotSent(_)) if kind == SystemJobKind::Change => {
+        Err(error) if kind == SystemJobKind::Change && error.never_applied() => {
             state.notice = Some(error.to_string());
         }
         Err(error) if kind != SystemJobKind::Read => {
@@ -8901,6 +9178,16 @@ fn ui_models(source: ui::ModelSource, models: workspace::Models) -> ui::ModelCat
         running: models.running,
         current: models.current.map(ui_model_choice),
         default: models.default.map(ui_model_choice),
+        agents: models
+            .agents
+            .into_iter()
+            .map(|agent| ui::AgentModel {
+                id: agent.id,
+                selectable: agent.selectable,
+                model: agent.model.map(ui_model_choice),
+            })
+            .collect(),
+        location_default: models.location_default.map(ui_model_choice),
         items: models
             .items
             .into_iter()
@@ -9634,6 +9921,7 @@ async fn refresh_with_overlay(
                 && matches!(&catalog.value.source, ui::ModelSource::Session(owner) if owner == &session.item.id)
             {
                 catalog.value.current = session.model_choice.map(ui_model_choice);
+                catalog.value.default = catalog.value.default_for(session.item.agent.as_deref());
             }
             state.chat.revert = ui::Read::Ready(ui::AtRevision {
                 revision: request.revision,
@@ -9837,11 +10125,10 @@ async fn refresh_with_overlay(
         else {
             return conversation.await;
         };
-        let ((), pending, inputs, files, running) = futures_util::join!(
+        let ((), pending, inputs, running) = futures_util::join!(
             conversation,
             workspace.pending(id),
             workspace.pending_inputs(id),
-            workspace.file_changes(id),
             async {
                 let lease = workspace.lease(Some(request.revision), false)?;
                 workspace.running_at(&lease, id).await
@@ -9869,7 +10156,35 @@ async fn refresh_with_overlay(
                     items.value.iter().map(|item| item.id.as_str()),
                 );
             }
-            state.chat.files = to_read(files, |files| files.data);
+        });
+    };
+    let session_files = async {
+        let Some(id) = request
+            .selected
+            .as_deref()
+            .filter(|id| request.reads.chat && covered(id))
+        else {
+            return;
+        };
+        let directory = lock(&snapshot)
+            .chat
+            .session
+            .as_ref()
+            .filter(|session| session.id == id)
+            .and_then(|session| session.directory.clone());
+        let result = crate::runtime::timeout(
+            std::time::Duration::from_secs(5),
+            workspace.file_changes(id, directory.as_deref()),
+        )
+        .await;
+        publish(&workspace, &snapshot, request.revision, |state| {
+            if !covered(id) || state.chat.selected_session.as_deref() != Some(id) {
+                return;
+            }
+            state.chat.files = match result {
+                Ok(files) => to_read(files, |files| files.data),
+                Err(_) => ui::Read::Failed("Session changes read timed out.".into()),
+            };
         });
     };
     let captured_origins = async {
@@ -9958,6 +10273,13 @@ async fn refresh_with_overlay(
             return;
         };
         let generation = lock(&snapshot).connection.generation;
+        let held = lock(&snapshot)
+            .chat
+            .transcript_history
+            .as_ref()
+            .is_some_and(|history| {
+                history.session_id == id && matches!(history.notices, ui::Read::Ready(_))
+            });
         publish(&workspace, &snapshot, request.revision, |state| {
             if !state
                 .chat
@@ -9971,10 +10293,62 @@ async fn refresh_with_overlay(
                     session_id: id.into(),
                     revision: request.revision,
                     generation,
+                    list: ui::next_list(),
                     notices: ui::Read::Loading,
+                    position: None,
                 });
             }
         });
+        let since = lock(&snapshot)
+            .chat
+            .transcript_history
+            .as_ref()
+            .filter(|history| history.session_id == id && history.revision == request.revision)
+            .and_then(|history| history.position.clone());
+        if let Some(position) = since
+            && let Ok((rows, position)) = workspace
+                .transcript_since(request.revision, id, &position)
+                .await
+        {
+            publish(&workspace, &snapshot, request.revision, |state| {
+                if covered(id)
+                    && state.connection.generation == generation
+                    && state.page == ui::Page::Chat
+                    && let Some(history) = &mut state.chat.transcript_history
+                    && history.session_id == id
+                    && let ui::Read::Ready(previous) = &history.notices
+                {
+                    history.generation = generation;
+                    history.position = position;
+                    if !rows.is_empty() {
+                        let shown = crate::workspace::append_notices(previous, rows);
+                        history.list = ui::next_list();
+                        history.notices = ui::Read::Ready(shown);
+                    }
+                }
+            });
+            return;
+        }
+        if !held
+            && let Ok(newest) = workspace.transcript_newest(request.revision, id).await
+            && !newest.is_empty()
+        {
+            publish(&workspace, &snapshot, request.revision, |state| {
+                if covered(id)
+                    && state.connection.generation == generation
+                    && state.page == ui::Page::Chat
+                    && let Some(history) = &mut state.chat.transcript_history
+                    && history.session_id == id
+                {
+                    let mut rows = vec![ui::TranscriptNotice::Recall(std::sync::Arc::new(
+                        serde_json::json!({"loading":true}),
+                    ))];
+                    rows.extend(newest);
+                    history.list = ui::next_list();
+                    history.notices = ui::Read::Ready(rows);
+                }
+            });
+        }
         let result = workspace.transcript_history(request.revision, id).await;
         publish(&workspace, &snapshot, request.revision, |state| {
             if covered(id)
@@ -9983,11 +10357,30 @@ async fn refresh_with_overlay(
                 && let Some(history) = &mut state.chat.transcript_history
                 && history.session_id == id
             {
+                if history.revision != request.revision {
+                    history.position = None;
+                }
                 history.revision = request.revision;
                 history.generation = generation;
+                history.list = ui::next_list();
+                let result = result.map(|(notices, position)| {
+                    if position.is_some() && !crate::workspace::has_gap(&notices) {
+                        history.position = position;
+                    }
+                    notices
+                });
                 history.notices = match result {
-                    Ok(notices) => ui::Read::Ready(notices),
-                    Err(error) => ui::Read::Failed(error.to_string()),
+                    Ok(notices) if !crate::workspace::has_gap(&notices) => ui::Read::Ready(notices),
+                    result => match (&history.notices, result) {
+                        (ui::Read::Ready(previous), result) => {
+                            ui::Read::Ready(crate::workspace::merge_notices(
+                                previous,
+                                result.unwrap_or_else(|_| vec![crate::workspace::gap_notice()]),
+                            ))
+                        }
+                        (_, Ok(notices)) => ui::Read::Ready(notices),
+                        (_, Err(error)) => ui::Read::Failed(error.to_string()),
+                    },
                 };
             }
         });
@@ -10215,6 +10608,7 @@ async fn refresh_with_overlay(
         page,
         transcript_history,
         captured_origins,
+        session_files,
         cost
     );
     removed.into_inner().ok().flatten()
@@ -11669,6 +12063,7 @@ pub enum ProjectChange {
     Detach {
         id: String,
         session_id: String,
+        stop: bool,
     },
     NewMember {
         id: String,
@@ -11974,7 +12369,11 @@ impl Workspace {
                 let policy = field(&response, "data")
                     .ok()
                     .and_then(|data| companion::SessionPolicy::reported(data).ok());
-                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
+                return Ok(lease.at(ManagedOutcome {
+                    fork: None,
+                    policy,
+                    report: None,
+                }));
             }
             SessionChange::Sandbox | SessionChange::SetExecution { .. } => {
                 let execution_of = |response: &Value| {
@@ -12042,7 +12441,11 @@ impl Workspace {
                 let policy = field(&response, "data")
                     .ok()
                     .and_then(|data| companion::SessionPolicy::reported(data).ok());
-                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
+                return Ok(lease.at(ManagedOutcome {
+                    fork: None,
+                    policy,
+                    report: None,
+                }));
             }
             SessionChange::SetApproval(mode) => {
                 let value = mode.value();
@@ -12066,7 +12469,11 @@ impl Workspace {
                 let policy = field(&response, "data")
                     .ok()
                     .and_then(|data| companion::SessionPolicy::reported(data).ok());
-                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
+                return Ok(lease.at(ManagedOutcome {
+                    fork: None,
+                    policy,
+                    report: None,
+                }));
             }
             SessionChange::StopGoal { text, status } => {
                 let current = self
@@ -12106,7 +12513,11 @@ impl Workspace {
                 let policy = field(&response, "data")
                     .ok()
                     .and_then(|data| companion::SessionPolicy::reported(data).ok());
-                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
+                return Ok(lease.at(ManagedOutcome {
+                    fork: None,
+                    policy,
+                    report: None,
+                }));
             }
             SessionChange::SetGoal {
                 text,
@@ -12166,7 +12577,11 @@ impl Workspace {
                 let policy = field(&response, "data")
                     .ok()
                     .and_then(|data| companion::SessionPolicy::reported(data).ok());
-                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
+                return Ok(lease.at(ManagedOutcome {
+                    fork: None,
+                    policy,
+                    report: None,
+                }));
             }
             SessionChange::SaveAutonomyDefault {
                 category,
@@ -12198,6 +12613,7 @@ impl Workspace {
                 return Ok(lease.at(ManagedOutcome {
                     fork: None,
                     policy: None,
+                    report: None,
                 }));
             }
             SessionChange::ApplyAutonomy { previous, modes } => {
@@ -12233,7 +12649,11 @@ impl Workspace {
                 let policy = field(&response, "data")
                     .ok()
                     .and_then(|data| companion::SessionPolicy::reported(data).ok());
-                return Ok(lease.at(ManagedOutcome { fork: None, policy }));
+                return Ok(lease.at(ManagedOutcome {
+                    fork: None,
+                    policy,
+                    report: None,
+                }));
             }
             SessionChange::Background => ("session.background", session_params(id)),
             SessionChange::Redo(expected) => {
@@ -12280,6 +12700,7 @@ impl Workspace {
                 return Ok(lease.at(ManagedOutcome {
                     fork: None,
                     policy: None,
+                    report: None,
                 }));
             }
             SessionChange::CancelSubagent(child) => {
@@ -12304,6 +12725,7 @@ impl Workspace {
                 return Ok(lease.at(ManagedOutcome {
                     fork: None,
                     policy: None,
+                    report: None,
                 }));
             }
         };
@@ -12330,11 +12752,14 @@ impl Workspace {
             Ok(lease.at(ManagedOutcome {
                 fork: Some(fork),
                 policy: None,
+                report: None,
             }))
         } else {
             Ok(lease.at(ManagedOutcome {
                 fork: None,
                 policy: None,
+                report: (operation == "session.revert.clear")
+                    .then(|| ycoding_client::wording::revert_report(false, &result["report"])),
             }))
         }
     }
@@ -12520,14 +12945,22 @@ impl Workspace {
                     ));
                 }
             }
-            ProjectChange::Detach { id, session_id } => {
+            ProjectChange::Detach {
+                id,
+                session_id,
+                stop,
+            } => {
                 validate_session(&session_id)?;
                 let result = self
                     .mutate(
                         &lease,
                         "coordination.detach",
                         machine(),
-                        json!({"params":{"groupID":id,"sessionID":session_id}}),
+                        if stop {
+                            json!({"params":{"groupID":id,"sessionID":session_id,"stop":true}})
+                        } else {
+                            json!({"params":{"groupID":id,"sessionID":session_id}})
+                        },
                     )
                     .await?;
                 let data = field(&result, "data").map_err(not_confirmed)?;
@@ -12597,7 +13030,9 @@ impl Workspace {
                 .await?;
             }
         }
-        self.projects_at(&lease,json!({"limit":50})).await.map_err(|_| WorkspaceError::Read("The Project change was confirmed, but the Projects view could not be refreshed."))
+        self.projects_at(&lease, json!({"limit":50}))
+            .await
+            .map_err(|_| WorkspaceError::Read(PROJECT_CHANGE_UNREFRESHED))
     }
 
     async fn verify_project_roots(
@@ -14320,6 +14755,7 @@ mod workspace_page_tests {
             version: "test".into(),
             pid: 1,
         };
+        state.project_changes.failure = Some("Not confirmed: kept".into());
         state.connection.generation = 3;
         state.sessions = ui::Read::Ready(ui::AtRevision {
             revision: 1,
@@ -14452,7 +14888,9 @@ mod workspace_page_tests {
             session_id: "ses_selected".into(),
             revision: 1,
             generation: 3,
+            list: 0,
             notices: ui::Read::Ready(vec![]),
+            position: None,
         });
         let owner = companion::Owner::current(&state).unwrap();
         state.chat.captured_origins =
@@ -14574,6 +15012,274 @@ mod workspace_page_tests {
         assert!(matches!(state.chat.transcript, ui::Read::Unavailable));
         assert!(matches!(state.chat.captured_origins, ui::Read::Unavailable));
         assert!(state.companion.is_none());
+        assert_eq!(
+            state.project_changes.failure.as_deref(),
+            Some("Not confirmed: kept")
+        );
+    }
+
+    #[compio::test]
+    async fn a_partial_or_failed_reread_keeps_what_was_read_until_a_good_read() {
+        struct Reads(std::sync::Mutex<std::collections::VecDeque<Option<Vec<Value>>>>);
+        fn receipt(id: &str, created: u64) -> Value {
+            serde_json::json!({"type":"session.recall.recorded","id":id,"created":created,"data":{"key":id,"trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"facts/one","stage":"injected","method":"bm25","source":{"id":"seed","revision":"1"}}],"elapsedMs":3,"injectedTokens":12}})
+        }
+        impl crate::client::Client for Reads {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<
+                'a,
+                Result<crate::client::AttachmentAsset, crate::client::ClientError>,
+            > {
+                Box::pin(async { Err(crate::client::ClientError::Unavailable) })
+            }
+
+            fn request(
+                &self,
+                _: ycoding_protocol::v5::Request,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<
+                '_,
+                Result<ycoding_protocol::v5::Result, crate::client::ClientError>,
+            > {
+                Box::pin(async { Err(crate::client::ClientError::Unavailable) })
+            }
+
+            fn transcript_events<'a>(
+                &'a self,
+                _: &'a str,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<'a, Result<Vec<Value>, crate::client::ClientError>>
+            {
+                let next = self.0.lock().unwrap().pop_front().expect("unexpected read");
+                Box::pin(async { next.ok_or(crate::client::ClientError::Unavailable) })
+            }
+
+            fn next_event(
+                &self,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<
+                '_,
+                Result<Option<crate::client::ClientEvent>, crate::client::ClientError>,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn close(
+                &self,
+            ) -> crate::client::ClientFuture<'_, Result<(), crate::client::ClientError>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let gap = serde_json::json!({"type":"session.recall.gap"});
+        let client: Arc<dyn crate::client::Client> = Arc::new(Reads(std::sync::Mutex::new(
+            [
+                Some(vec![receipt("evt_1", 1), receipt("evt_2", 2)]),
+                Some(vec![receipt("evt_3", 3), gap]),
+                None,
+                Some(vec![
+                    receipt("evt_1", 1),
+                    receipt("evt_2", 2),
+                    receipt("evt_3", 3),
+                ]),
+            ]
+            .into(),
+        )));
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let mut state = ui::State {
+            page: ui::Page::Chat,
+            ..ui::State::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 2,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_1".into());
+        let snapshot = Snapshot::default();
+        *lock(&snapshot) = Arc::new(state);
+        let read = || {
+            refresh(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: super::Reads {
+                        transcript_history: true,
+                        ..super::Reads::default()
+                    },
+                    selected: Some("ses_1".into()),
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Chat,
+                },
+            )
+        };
+        let shown = || match lock(&snapshot).chat.transcript_history.as_ref() {
+            Some(ui::TranscriptHistory {
+                notices: ui::Read::Ready(rows),
+                ..
+            }) => rows
+                .iter()
+                .map(|row| match row {
+                    ui::TranscriptNotice::Recall(record) => record["id"]
+                        .as_str()
+                        .map_or_else(|| record.to_string(), str::to_owned),
+                    ui::TranscriptNotice::Lifecycle(step) => step.id.clone(),
+                })
+                .collect::<Vec<_>>(),
+            _ => vec!["no list".into()],
+        };
+        const GAP: &str = r#"{"incomplete":true}"#;
+
+        read().await;
+        assert_eq!(shown(), ["evt_1", "evt_2"]);
+        read().await;
+        assert_eq!(shown(), [GAP, "evt_1", "evt_2", "evt_3"]);
+        read().await;
+        assert_eq!(shown(), [GAP, "evt_1", "evt_2", "evt_3"]);
+        read().await;
+        assert_eq!(shown(), ["evt_1", "evt_2", "evt_3"]);
+    }
+
+    #[compio::test]
+    async fn the_newest_receipts_show_while_the_whole_history_is_still_being_read() {
+        struct SlowHistory {
+            entered: Arc<maitake_sync::WaitQueue>,
+            gate: Arc<maitake_sync::WaitQueue>,
+        }
+        fn receipt(id: &str, created: u64) -> Value {
+            serde_json::json!({"type":"session.recall.recorded","id":id,"created":created,"data":{"key":id,"trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"facts/one","stage":"injected","method":"bm25","source":{"id":"seed","revision":"1"}}],"elapsedMs":3,"injectedTokens":12}})
+        }
+        impl crate::client::Client for SlowHistory {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<
+                'a,
+                Result<crate::client::AttachmentAsset, crate::client::ClientError>,
+            > {
+                Box::pin(async { Err(crate::client::ClientError::Unavailable) })
+            }
+
+            fn request(
+                &self,
+                _: ycoding_protocol::v5::Request,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<
+                '_,
+                Result<ycoding_protocol::v5::Result, crate::client::ClientError>,
+            > {
+                Box::pin(async { Err(crate::client::ClientError::Unavailable) })
+            }
+
+            fn transcript_newest<'a>(
+                &'a self,
+                _: &'a str,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<'a, Result<Vec<Value>, crate::client::ClientError>>
+            {
+                Box::pin(async { Ok(vec![receipt("evt_new", 2)]) })
+            }
+
+            fn transcript_events<'a>(
+                &'a self,
+                _: &'a str,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<'a, Result<Vec<Value>, crate::client::ClientError>>
+            {
+                let entered = self.entered.clone();
+                let gate = self.gate.clone();
+                Box::pin(async move {
+                    entered.wake_all();
+                    let _ = gate.wait().await;
+                    Ok(vec![receipt("evt_old", 1), receipt("evt_new", 2)])
+                })
+            }
+
+            fn next_event(
+                &self,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<
+                '_,
+                Result<Option<crate::client::ClientEvent>, crate::client::ClientError>,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn close(
+                &self,
+            ) -> crate::client::ClientFuture<'_, Result<(), crate::client::ClientError>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let gate = Arc::new(maitake_sync::WaitQueue::new());
+        let entered = Arc::new(maitake_sync::WaitQueue::new());
+        let client: Arc<dyn crate::client::Client> = Arc::new(SlowHistory {
+            entered: entered.clone(),
+            gate: gate.clone(),
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let mut state = ui::State {
+            page: ui::Page::Chat,
+            ..ui::State::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 2,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_1".into());
+        let snapshot = Snapshot::default();
+        *lock(&snapshot) = Arc::new(state);
+
+        let task = crate::runtime::spawn(refresh(
+            workspace.clone(),
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    transcript_history: true,
+                    ..Reads::default()
+                },
+                selected: Some("ses_1".into()),
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            },
+        ));
+        let count = |state: &ui::State| match state.chat.transcript_history.as_ref() {
+            Some(ui::TranscriptHistory {
+                notices: ui::Read::Ready(rows),
+                ..
+            }) => rows.len(),
+            _ => 0,
+        };
+        let loading = |state: &ui::State| {
+            matches!(
+                state.chat.transcript_history.as_ref(),
+                Some(ui::TranscriptHistory { notices: ui::Read::Ready(rows), .. })
+                    if rows.iter().any(|row| matches!(row, ui::TranscriptNotice::Recall(record) if record["loading"] == true))
+            )
+        };
+        let _ = entered.wait().await;
+        assert_eq!(count(&lock(&snapshot)), 2);
+        assert!(loading(&lock(&snapshot)));
+        gate.wake_all();
+        let _ = task.await;
+        assert_eq!(count(&lock(&snapshot)), 2);
+        assert!(!loading(&lock(&snapshot)));
     }
 
     #[compio::test]
@@ -14698,7 +15404,9 @@ mod workspace_page_tests {
             session_id: "ses_1".into(),
             revision: 1,
             generation: 0,
+            list: 0,
             notices: ui::Read::Ready(vec![]),
+            position: None,
         });
         let snapshot = Snapshot::default();
         *lock(&snapshot) = Arc::new(state);
@@ -15940,8 +16648,13 @@ mod workspace_page_tests {
                     }
                     "keepAwake.get" => json!({"state":"on","manual":true}),
                     "integration.switches.get" => json!({"plugins":true,"mcpServers":true}),
+                    "agent.settings.get" => {
+                        json!({"defaultAgent":"god","skills":true,"memory":true,"runtime":"shared"})
+                    }
                     "telemetry.consent.get" => json!({"noticeVersion":1,
                         "consent":{"enabled":true,"noticeVersion":1,"decidedAt":1}}),
+                    "autonomyDefaults.get" => json!({"permissions":"manual",
+                        "guardrails":"manual","answers":"manual","execution":"sandboxed"}),
                     "permission.saved.list" => json!([]),
                     "monitoring.get" => {
                         assert_eq!(request.scope.target, Some(machine()));
@@ -15987,7 +16700,7 @@ mod workspace_page_tests {
         assert!(
             matches!(settings.quota_refresh, ui::Read::Ready(interval) if !interval.configured && interval.refresh_interval_seconds == 300)
         );
-        assert_eq!(client.calls().len(), 7);
+        assert_eq!(client.calls().len(), 9);
     }
 
     #[compio::test]
@@ -16065,6 +16778,15 @@ mod workspace_page_tests {
                     "integration.switches.get" => {
                         (json!({}), json!({"plugins":true,"mcpServers":true}))
                     }
+                    "agent.settings.get" => (
+                        json!({}),
+                        json!({"defaultAgent":"god","skills":true,"memory":true,"runtime":"shared"}),
+                    ),
+                    "autonomyDefaults.get" => (
+                        json!({"query":{"includeExecution":true}}),
+                        json!({"permissions":"manual","guardrails":"manual","answers":"manual",
+                            "execution":"sandboxed"}),
+                    ),
                     _ => panic!("unexpected Settings operation: {name}"),
                 };
                 let expected = ycoding_protocol::domain_json::encode(
@@ -16086,7 +16808,7 @@ mod workspace_page_tests {
             .value;
         assert!(matches!(initial.samples, ui::Read::Unavailable));
         assert!(matches!(initial.monitoring, ui::Read::Ready(_)));
-        assert_eq!(client.calls().len(), 6);
+        assert_eq!(client.calls().len(), 8);
         assert!(
             matches!(initial.quota_refresh, ui::Read::Ready(interval) if interval.configured && interval.refresh_interval_seconds == 600)
         );
@@ -16117,7 +16839,7 @@ mod workspace_page_tests {
         assert_eq!(updated.telemetry, ui::Read::Ready(Some(true)));
         assert_eq!(updated.samples, ui::Read::Ready(Vec::new()));
         assert_eq!(updated.saved_permissions, ui::Read::Ready(Vec::new()));
-        assert_eq!(client.calls().len(), 17);
+        assert_eq!(client.calls().len(), 21);
     }
 
     #[compio::test]
@@ -16260,6 +16982,69 @@ mod workspace_page_tests {
         assert_eq!(view.model_request, 1);
         assert_eq!(state.model_catalog_epoch, 1);
         assert!(matches!(state.models, ui::Read::Unavailable));
+    }
+
+    #[compio::test]
+    async fn a_refused_disconnect_reports_the_runtime_message_and_rereads_the_inventory() {
+        use workspace_support::{json_domain, operation, success};
+        use ycoding_protocol::{domain_json, v5};
+        let client = workspace_support::Script::new(move |request| {
+            Box::pin(async move {
+                let descriptor = operation(&request);
+                let response = match descriptor.diagnostic_name.as_str() {
+                    "credential.remove" => {
+                        let type_name = "ycoding.v5.InvalidRequestError".to_owned();
+                        let payload = domain_json::encode(
+                            &type_name,
+                            &json_domain(json!({
+                                "_tag":"InvalidRequestError","message":"The sign-in is in use."
+                            })),
+                            1024,
+                        )
+                        .unwrap();
+                        v5::Result {
+                            request_id: request.request_id,
+                            operation_id: descriptor.operation_id,
+                            settlement: descriptor.settlement,
+                            outcome: Some(v5::result::Outcome::Error(v5::TypedPayload {
+                                type_name,
+                                payload,
+                            })),
+                        }
+                    }
+                    "integration.list" => success(
+                        request,
+                        json!({"location":{"directory":"/synthetic","project":{"id":"global","directory":"/synthetic"}},
+                            "data":[{"id":"test_provider","name":"Test","methods":[],"connections":[{"type":"credential","id":"cred-1","label":"Work","active":true}]}]}),
+                    ),
+                    _ => panic!("unexpected service operation"),
+                };
+                Ok(response)
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let outcome = change_service(
+            &workspace,
+            2,
+            ui::ModelSource::Directory(Some("/synthetic".into())),
+            ui::ServiceChange::Credential {
+                id: "cred-1".into(),
+                action: ui::CredentialAction::Remove,
+                label: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let ServiceResult::Rejected(message, Ok(system)) = outcome else {
+            panic!("the refusal was not reported with a fresh inventory");
+        };
+        assert!(message.contains("The sign-in is in use."), "{message}");
+        assert_eq!(
+            crate::management::rows(system.sections.get("Providers")).len(),
+            1
+        );
     }
 
     #[compio::test]
@@ -18596,6 +19381,101 @@ mod workspace_page_tests {
         assert_eq!(client.calls().len(), 3);
     }
 
+    async fn session_file_list(
+        recorded: serde_json::Value,
+        pages: &'static [&'static str],
+    ) -> Vec<workspace::FileChange> {
+        use workspace_support::{operation, request_data, success};
+        let client = workspace_support::Script::new(move |request| {
+            let recorded = recorded.clone();
+            Box::pin(async move {
+                let result = match operation(&request).diagnostic_name.as_str() {
+                    "session.fileChange.list" => json!({ "data": recorded }),
+                    "session.capturedChanges.list" => {
+                        let data = request_data(&request);
+                        let index = (0..pages.len())
+                            .find(|index| {
+                                let payload = if *index == 0 {
+                                    json!({"payload":{}})
+                                } else {
+                                    json!({"payload":{"cursor":index.to_string()}})
+                                };
+                                data == workspace_support::json_domain(payload)
+                            })
+                            .unwrap();
+                        let mut result: serde_json::Value =
+                            serde_json::from_str(pages[index]).unwrap();
+                        if index + 1 < pages.len() {
+                            result["cursor"] = json!({"next":(index + 1).to_string()});
+                        }
+                        result
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                Ok(success(request, result))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        workspace
+            .file_changes("ses_origin", Some("/repo"))
+            .await
+            .unwrap()
+            .value
+            .data
+    }
+
+    const NO_CHANGES: &str = r#"{"data":[]}"#;
+    const FIRST_EDIT: &str = r#"{"data":[{"placementMessageID":"msg_1","path":"/repo/a.rs","status":"modified","additions":1,"deletions":1,"files":[{"path":"/repo/a.rs","diff":"-a\n+b\n"}]}]}"#;
+    const SECOND_EDIT: &str = r#"{"data":[{"placementMessageID":"msg_2","path":"a.rs","status":"modified","additions":2,"deletions":0,"files":[{"path":"a.rs","diff":"+c\n+d\n"}]}]}"#;
+    const OTHER_EDIT: &str = r#"{"data":[{"placementMessageID":"msg_3","path":"b.rs","status":"added","additions":1,"deletions":0,"files":[{"path":"b.rs","diff":"+e\n"}]}]}"#;
+
+    fn summary(files: &[workspace::FileChange]) -> Vec<(&str, &str, u64, u64)> {
+        files
+            .iter()
+            .map(|file| {
+                (
+                    file.path.as_str(),
+                    file.patch.as_str(),
+                    file.additions,
+                    file.deletions,
+                )
+            })
+            .collect()
+    }
+
+    #[compio::test]
+    async fn a_native_edit_is_a_session_change_although_nothing_was_recorded() {
+        let files = session_file_list(json!([]), &[FIRST_EDIT]).await;
+        assert_eq!(summary(&files), [("a.rs", "-a\n+b\n", 1, 1)]);
+    }
+
+    #[compio::test]
+    async fn two_edits_of_one_file_across_pages_are_one_entry_with_the_newest_state() {
+        let files = session_file_list(json!([]), &[FIRST_EDIT, SECOND_EDIT]).await;
+        assert_eq!(summary(&files), [("a.rs", "+c\n+d\n", 2, 0)]);
+    }
+
+    #[compio::test]
+    async fn a_recorded_acp_change_is_listed_beside_native_changes_from_every_page() {
+        let recorded = json!([{"path":"acp.rs","patch":"+x\n","additions":1,"deletions":0}]);
+        let files =
+            session_file_list(recorded, &[FIRST_EDIT, NO_CHANGES, NO_CHANGES, OTHER_EDIT]).await;
+        assert_eq!(
+            summary(&files),
+            [
+                ("acp.rs", "+x\n", 1, 0),
+                ("a.rs", "-a\n+b\n", 1, 1),
+                ("b.rs", "+e\n", 1, 0),
+            ]
+        );
+    }
+
+    #[compio::test]
+    async fn a_session_that_changed_nothing_has_an_empty_change_list() {
+        assert!(session_file_list(json!([]), &[NO_CHANGES]).await.is_empty());
+    }
+
     #[compio::test]
     async fn captured_origins_page_the_exact_session_and_use_runtime_group_counts() {
         use workspace_support::{operation, request_data, success};
@@ -19767,6 +20647,8 @@ mod workspace_page_tests {
                         source: ui::ModelSource::Session(id.into()),
                         current: None,
                         default: None,
+                        agents: Vec::new(),
+                        location_default: None,
                         items: vec![],
                         running: false,
                     },
@@ -22827,17 +23709,17 @@ mod workspace_page_tests {
         ));
     }
 
-    #[compio::test]
-    async fn dot_thread_conversation_lifecycle_send_interrupt_respond_and_return_to_session() {
+    mod scripted_app {
+        use super::*;
         use crate::client::{
             Acquisition, Cancellation, Client, ClientError, ClientEvent, ClientFuture, Endpoint,
             Health, ManagedRegistration,
         };
         use std::path::Path;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use ycoding_protocol::{domain_json, v5};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use ycoding_protocol::v5;
 
-        struct Backend;
+        pub(super) struct Backend;
         impl crate::backend::Backend for Backend {
             fn version(&self) -> &str {
                 APP_VERSION
@@ -22857,9 +23739,9 @@ mod workspace_page_tests {
                 panic!("unexpected backend spawn")
             }
         }
-        struct Transport {
-            script: Arc<workspace_support::Script>,
-            connected: AtomicBool,
+        pub(super) struct Transport {
+            pub(super) script: Arc<workspace_support::Script>,
+            pub(super) connected: AtomicBool,
         }
         impl Client for Transport {
             fn read_attachment<'a>(
@@ -22895,10 +23777,11 @@ mod workspace_page_tests {
                 })
             }
             fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                self.connected.store(false, Ordering::SeqCst);
                 Box::pin(async { Ok(()) })
             }
         }
-        struct Factory(Arc<Transport>);
+        pub(super) struct Factory(pub(super) Arc<Transport>);
         impl ClientFactory for Factory {
             fn acquire<'a>(
                 &'a self,
@@ -22932,6 +23815,362 @@ mod workspace_page_tests {
                 panic!("unexpected managed start")
             }
         }
+    }
+
+    #[compio::test]
+    async fn a_project_change_that_is_not_saved_says_so_and_the_next_one_succeeds() {
+        use super::PROJECT_CHANGE_UNREFRESHED;
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let counter = deletes.clone();
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh = refreshes.clone();
+        let script = workspace_support::Script::new(move |request| {
+            let counter = counter.clone();
+            let refresh = refresh.clone();
+            Box::pin(async move {
+                let operation = workspace_support::operation(&request);
+                let value = match operation.diagnostic_name.as_str() {
+                    "session.list" => json!({"data":{"data":[],"cursor":{}}}),
+                    "session.outstanding" => {
+                        json!({"data":[],"running":[],"failed":[],"lost":[]})
+                    }
+                    "coordination.list" | "decision.list" | "project.list" => json!({"data":[]}),
+                    "project.inventory" => json!({"data":{"data":[],"cursor":{}}}),
+                    "coordination.settings" => {
+                        if refresh.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return Err(crate::client::ClientError::Unavailable);
+                        }
+                        json!({"data":{"enabled":true,"categories":[]}})
+                    }
+                    "coordination.delete" => {
+                        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return Err(crate::client::ClientError::Unavailable);
+                        }
+                        json!({"data":{}})
+                    }
+                    _ => return Err(crate::client::ClientError::Unavailable),
+                };
+                Ok(workspace_support::success(request, value))
+            })
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-project-change-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(Transport {
+                script,
+                connected: AtomicBool::new(false),
+            }))),
+            directory.join("preferences.json"),
+            Some("/work".into()),
+        )
+        .unwrap();
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+        let wait = |step: &'static str, predicate: Box<dyn Fn(&ui::State) -> bool>| {
+            let app = &app;
+            async move {
+                crate::runtime::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let state = app.snapshot();
+                        if predicate(&state) {
+                            break state;
+                        }
+                        crate::runtime::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    let state = app.snapshot();
+                    panic!(
+                        "{step}: {:?} busy={} settled={:?} failure={:?}",
+                        state.connection.phase,
+                        state.project_busy,
+                        state.project_changes.settled,
+                        state.project_changes.failure
+                    )
+                })
+            }
+        };
+        let revision = wait(
+            "connect",
+            Box::new(|state| state.connection.revision().is_some()),
+        )
+        .await
+        .connection
+        .revision()
+        .unwrap();
+        let delete = |revision| Intent::DeleteProject {
+            revision,
+            project: "cgrp_x".into(),
+            name: "Project X".into(),
+        };
+
+        app.submit(delete(revision + 1)).unwrap();
+        let refused = wait(
+            "stale",
+            Box::new(|state| state.project_changes.failure.is_some()),
+        )
+        .await;
+        assert!(
+            refused
+                .project_changes
+                .failure
+                .as_deref()
+                .is_some_and(|text| text.contains("the Project list changed"))
+        );
+        assert_eq!(deletes.load(Ordering::SeqCst), 0);
+
+        app.submit(delete(revision)).unwrap();
+        let rejected = wait(
+            "rejected",
+            Box::new(|state| {
+                !state.project_busy
+                    && state
+                        .project_changes
+                        .failure
+                        .as_deref()
+                        .is_some_and(|text| !text.contains("the Project list changed"))
+            }),
+        )
+        .await;
+        let removal = ui::ProjectRequest::Delete("cgrp_x".into());
+        assert_eq!(rejected.project_changes.of(&removal).saved, 0);
+        assert_eq!(rejected.project_changes.of(&removal).failed, 2);
+
+        app.submit(delete(revision)).unwrap();
+        let unrefreshed = wait(
+            "unrefreshed",
+            Box::new(|state| {
+                let removal = ui::ProjectRequest::Delete("cgrp_x".into());
+                !state.project_busy && state.project_changes.of(&removal).saved == 1
+            }),
+        )
+        .await;
+        assert_eq!(
+            unrefreshed.project_changes.failure.as_deref(),
+            Some(PROJECT_CHANGE_UNREFRESHED)
+        );
+
+        app.submit(delete(revision)).unwrap();
+        let saved = wait(
+            "saved",
+            Box::new(|state| {
+                let removal = ui::ProjectRequest::Delete("cgrp_x".into());
+                !state.project_busy && state.project_changes.of(&removal).saved == 2
+            }),
+        )
+        .await;
+        assert_eq!(saved.project_changes.failure, None);
+        assert_eq!(deletes.load(Ordering::SeqCst), 3);
+
+        app.submit(delete(revision + 1)).unwrap();
+        wait(
+            "stale again",
+            Box::new(|state| state.project_changes.failure.is_some()),
+        )
+        .await;
+        app.submit(Intent::Disconnect).unwrap();
+        wait(
+            "machine left",
+            Box::new(|state| {
+                state.connection.revision().is_none() && state.project_changes.failure.is_none()
+            }),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[compio::test]
+    async fn a_project_message_stays_until_a_new_change_or_another_machine() {
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::AtomicBool;
+
+        let (release, held) = async_channel::unbounded::<bool>();
+        let (entered, arrived) = async_channel::unbounded::<()>();
+        let script = workspace_support::Script::new(move |request| {
+            let held = held.clone();
+            let entered = entered.clone();
+            Box::pin(async move {
+                let operation = workspace_support::operation(&request);
+                let value = match operation.diagnostic_name.as_str() {
+                    "session.list" => json!({"data":{"data":[],"cursor":{}}}),
+                    "session.outstanding" => {
+                        json!({"data":[],"running":[],"failed":[],"lost":[]})
+                    }
+                    "coordination.list" | "decision.list" | "project.list" => json!({"data":[]}),
+                    "project.inventory" => json!({"data":{"data":[],"cursor":{}}}),
+                    "coordination.settings" => json!({"data":{"enabled":true,"categories":[]}}),
+                    "coordination.delete" => {
+                        let _ = entered.send(()).await;
+                        if !held.recv().await.unwrap_or(false) {
+                            return Err(crate::client::ClientError::Unavailable);
+                        }
+                        json!({"data":{}})
+                    }
+                    _ => return Err(crate::client::ClientError::Unavailable),
+                };
+                Ok(workspace_support::success(request, value))
+            })
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-project-message-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(Transport {
+                script,
+                connected: AtomicBool::new(false),
+            }))),
+            directory.join("preferences.json"),
+            Some("/work".into()),
+        )
+        .unwrap();
+        let machine = |endpoint: &str| {
+            Intent::Connect(ui::Selection::Shared {
+                endpoint: Some(endpoint.into()),
+            })
+        };
+        let wait = |step: &'static str, predicate: Box<dyn Fn(&ui::State) -> bool>| {
+            let app = &app;
+            async move {
+                crate::runtime::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let state = app.snapshot();
+                        if predicate(&state) {
+                            break state;
+                        }
+                        crate::runtime::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    let state = app.snapshot();
+                    panic!(
+                        "{step}: {:?} busy={} failure={:?}",
+                        state.connection.phase, state.project_busy, state.project_changes.failure
+                    )
+                })
+            }
+        };
+        let delete = |revision| Intent::DeleteProject {
+            revision,
+            project: "cgrp_x".into(),
+            name: "Project X".into(),
+        };
+        let says = |state: &ui::State, part: &str| {
+            state
+                .project_changes
+                .failure
+                .as_deref()
+                .is_some_and(|text| text.contains(part))
+        };
+        let connected = |state: &ui::State| state.connection.revision();
+
+        app.submit(machine("https://one.example.test")).unwrap();
+        let first = wait("connect", Box::new(move |state| connected(state).is_some()))
+            .await
+            .connection
+            .revision()
+            .unwrap();
+
+        app.submit(delete(first)).unwrap();
+        app.submit(delete(first)).unwrap();
+        wait(
+            "second refused",
+            Box::new(move |state| state.project_busy && says(state, "another Project change")),
+        )
+        .await;
+        release.send(true).await.unwrap();
+        let done = wait("first saved", Box::new(|state| !state.project_busy)).await;
+        assert!(
+            says(&done, "another Project change"),
+            "{done:?}",
+            done = done.project_changes
+        );
+
+        while arrived.try_recv().is_ok() {}
+        app.submit(delete(first)).unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), arrived.recv())
+            .await
+            .expect("the cut off change reached the backend")
+            .unwrap();
+        app.submit(Intent::RetryConnection).unwrap();
+        let second = wait(
+            "same machine again",
+            Box::new(move |state| connected(state).is_some_and(|revision| revision != first)),
+        )
+        .await;
+        let again = second.connection.revision().unwrap();
+        if second.project_busy {
+            release.send(false).await.unwrap();
+        }
+        wait(
+            "cut off reported",
+            Box::new(move |state| !state.project_busy && says(state, "confirmed")),
+        )
+        .await;
+
+        app.submit(Intent::ControlProjectTasks {
+            revision: again,
+            group_id: "cgrp_x".into(),
+            group_revision: 1,
+            action: crate::project_home::controls::ProjectTaskAction::Stop,
+        })
+        .unwrap();
+        wait(
+            "task control is a new request",
+            Box::new(|state| state.project_changes.failure.is_none()),
+        )
+        .await;
+
+        app.submit(delete(again)).unwrap();
+        wait("held again", Box::new(|state| state.project_busy)).await;
+        app.submit(machine("https://two.example.test")).unwrap();
+        let other = wait(
+            "other machine",
+            Box::new(move |state| connected(state).is_some_and(|revision| revision != again)),
+        )
+        .await;
+        if other.project_busy {
+            release.send(false).await.unwrap();
+        }
+        let settled = wait("old change settled", Box::new(|state| !state.project_busy)).await;
+        assert_eq!(settled.project_changes.failure, None);
+
+        app.submit(delete(again)).unwrap();
+        wait(
+            "refused here",
+            Box::new(|state| state.project_changes.failure.is_some()),
+        )
+        .await;
+        app.submit(machine("https://one.example.test")).unwrap();
+        wait(
+            "left that machine",
+            Box::new(|state| state.project_changes.failure.is_none()),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[compio::test]
+    async fn dot_thread_conversation_lifecycle_send_interrupt_respond_and_return_to_session() {
+        use crate::client::ClientError;
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use ycoding_protocol::{domain_json, v5};
 
         let send_calls = Arc::new(AtomicUsize::new(0));
         let respond_calls = Arc::new(AtomicUsize::new(0));
@@ -24835,6 +26074,22 @@ mod workspace_page_tests {
                             json!({"data":[]})
                         },
                     )),
+                    "session.autonomy.get" if sid == "ses_bg" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":{
+                            "mode":"normal","permissions":"manual","guardrails":"manual","answers":"manual",
+                            "effective":{"permissions":"manual","guardrails":"manual","answers":"manual",
+                                "inherited":{},"deferred":false,"guardrailsEnabled":true,"execution":"sandboxed"}
+                        }}),
+                    )),
+                    "session.subagent.list" if sid == "ses_bg" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":{"data":[],"summary":{"total":0,"active":0,"running":0,"waiting":0},"cursor":{}}}),
+                    )),
+                    "session.team.shell.list" if sid == "ses_bg" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":[],"truncated":false}),
+                    )),
                     _ => Err(ClientError::Unavailable),
                 }
             })
@@ -24965,6 +26220,40 @@ mod workspace_page_tests {
         .await
         .unwrap();
         assert_eq!(live_sessions.lock().unwrap().last(), Some(&Vec::new()));
+
+        app.drain_attention();
+        event_tx
+            .try_send(ClientEvent::Event(
+                json!({
+                    "kind": "INDEX_NOTICE_SESSION_STATE",
+                    "session_id": "ses_bg",
+                    "state": "INDEX_SESSION_STATE_IDLE",
+                    "event_type": "session.execution.succeeded.1",
+                    "durable_seq": 7
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let finished = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, events) = app.drain_attention();
+                if !events.is_empty() {
+                    break events;
+                }
+                crate::runtime::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a finished run with nothing left running is announced");
+        assert_eq!(
+            finished,
+            vec![json!({
+                "kind": "INDEX_NOTICE_SESSION_STATE",
+                "session_id": "ses_bg",
+                "state": "INDEX_SESSION_STATE_COMPLETED",
+                "durable_seq": 7
+            })]
+        );
 
         app.submit(Intent::SelectSession {
             revision,
@@ -25204,6 +26493,1062 @@ mod workspace_page_tests {
         snapshot["data"]["session"]["location"]["directory"] = json!("/runtime-only/workspace");
         snapshot["data"]["watermark"]["aggregateID"] = json!("ses_owner");
         snapshot
+    }
+
+    #[compio::test]
+    async fn an_open_session_stays_usable_while_its_receipt_history_is_still_being_read() {
+        use crate::client::{
+            Acquisition, Cancellation, Client, ClientError, ClientEvent, ClientFactory,
+            ClientFuture, Endpoint, Health, ManagedRegistration,
+        };
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use ycoding_protocol::v5;
+
+        struct Backend;
+        impl crate::backend::Backend for Backend {
+            fn version(&self) -> &str {
+                APP_VERSION
+            }
+            fn prepare(
+                &self,
+            ) -> ClientFuture<
+                '_,
+                Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
+            > {
+                panic!("unexpected backend prepare")
+            }
+            fn spawn(
+                &self,
+                _: &crate::resources::VerifiedRuntime,
+            ) -> Result<crate::backend::Spawned, crate::backend::BackendError> {
+                panic!("unexpected backend spawn")
+            }
+        }
+
+        struct EventTransport {
+            script: Arc<workspace_support::Script>,
+            events: Arc<maitake_sync::Mutex<async_channel::Receiver<ClientEvent>>>,
+            live_sessions: Arc<Mutex<Vec<Vec<String>>>>,
+            full_reads: Arc<Mutex<Vec<String>>>,
+            history_release: async_channel::Receiver<()>,
+            background_reads: Arc<Mutex<Vec<u64>>>,
+        }
+        fn read_through(seq: u64) -> Value {
+            json!({"type":"session.recall.read_through","seq":seq})
+        }
+        fn receipt(id: &str, seq: u64) -> Value {
+            json!({"type":"session.recall.recorded","id":id,"created":seq,"durable":{"seq":seq},"data":{"key":id,"trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"facts/one","stage":"injected","method":"bm25","source":{"id":"seed","revision":"1"}}],"elapsedMs":3,"injectedTokens":12}})
+        }
+        impl Client for EventTransport {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<crate::client::AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment")
+            }
+            fn request(
+                &self,
+                request: v5::Request,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                self.script.request(request, cancel)
+            }
+            fn transcript_events<'a>(
+                &'a self,
+                session: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<Vec<Value>, ClientError>> {
+                self.full_reads.lock().unwrap().push(session.to_owned());
+                let release = self.history_release.clone();
+                Box::pin(async move {
+                    if session == "ses_a" {
+                        let _ = release.recv().await;
+                        return Ok(vec![receipt("evt_a", 1), read_through(3)]);
+                    }
+                    if session == "ses_bg" {
+                        return Ok(vec![read_through(7)]);
+                    }
+                    Ok(vec![receipt("evt_b", 1), read_through(3)])
+                })
+            }
+            fn transcript_since<'a>(
+                &'a self,
+                session: &'a str,
+                after: u64,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<Vec<Value>, ClientError>> {
+                Box::pin(async move {
+                    if session != "ses_bg" {
+                        assert_eq!(after, 3);
+                        return Ok(vec![receipt("evt_added", 5), read_through(5)]);
+                    }
+                    self.background_reads.lock().unwrap().push(after);
+                    Ok(match after {
+                        7 => vec![
+                            json!({"type":"session.cue.detected","id":"evt_cue","durable":{"seq":8},"data":{"cueID":"cue_1","kind":"command","subject":"cargo build"}}),
+                            read_through(9),
+                        ],
+                        9 => {
+                            let mut added = receipt("evt_cued", 10);
+                            added["data"]["cueID"] = json!("cue_1");
+                            vec![added, read_through(11)]
+                        }
+                        seq => vec![read_through(seq)],
+                    })
+                })
+            }
+            fn next_event(
+                &self,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                let events = self.events.clone();
+                Box::pin(async move {
+                    let rx = events.lock().await;
+                    let mut cancelled = std::pin::pin!(cancel.cancelled().fuse());
+                    let mut received = std::pin::pin!(rx.recv().fuse());
+                    futures_util::select_biased! {
+                        _ = cancelled => Err(ClientError::Cancelled),
+                        item = received => Ok(item.ok()),
+                    }
+                })
+            }
+            fn set_live_sessions(&self, sessions: Vec<String>) {
+                self.live_sessions.lock().unwrap().push(sessions);
+            }
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct Factory(Arc<EventTransport>);
+        impl ClientFactory for Factory {
+            fn acquire<'a>(
+                &'a self,
+                _: &'a Endpoint,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<Acquisition, ClientError>> {
+                let client = self.0.clone();
+                Box::pin(async move {
+                    Ok(Acquisition {
+                        health: Health {
+                            version: APP_VERSION.into(),
+                            pid: 73,
+                            source_epoch: "source".into(),
+                        },
+                        client,
+                    })
+                })
+            }
+            fn discover_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<ManagedRegistration, ClientError>> {
+                panic!("unexpected discovery")
+            }
+            fn ensure_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: &'a Path,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<(), ClientError>> {
+                panic!("unexpected managed start")
+            }
+        }
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let list_counter = list_calls.clone();
+        let usage_calls = Arc::new(AtomicUsize::new(0));
+        let usage_counter = usage_calls.clone();
+        let usage_refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh_counter = usage_refreshes.clone();
+        let messages: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let shown = messages.clone();
+        let script = workspace_support::Script::new(move |request| {
+            let shown = shown.clone();
+            let list_counter = list_counter.clone();
+            let usage_counter = usage_counter.clone();
+            let refresh_counter = refresh_counter.clone();
+            Box::pin(async move {
+                let op = workspace_support::operation(&request);
+                let sid = match &request.scope.target {
+                    Some(v5::scope::Target::Session(id)) => id.clone(),
+                    _ => "ses_a".to_owned(),
+                };
+                match op.diagnostic_name.as_str() {
+                    "project.inventory" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":{"data":[{"projectID":"prj_1","projectWorktree":"/work","directory":"/work","sessions":3,"timeActive":0,"available":true}],"cursor":{}}}),
+                    )),
+                    "meeting.start" | "meeting.join" => {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(workspace::location_scope("/work"))
+                        );
+                        let data = workspace_support::request_data(&request);
+                        let ycoding_protocol::domain_json::Domain::Text(id) =
+                            workspace_support::get(&data, "request_id")
+                        else {
+                            panic!("missing meeting request ID")
+                        };
+                        let mut expected = json!({"query":{"location":{"directory":"/work"}},"request_id":String::from_utf16(id).unwrap()});
+                        let (phase, revision) = if op.diagnostic_name == "meeting.join" {
+                            expected["meeting_id"] = json!("meet_2");
+                            expected["meet"] = json!("https://meet.google.com/abc-defg-hij");
+                            expected["mode"] = json!("when-addressed");
+                            expected["speaking_enabled"] = json!(false);
+                            ("denied", 2)
+                        } else {
+                            ("ready", 1)
+                        };
+                        workspace_support::assert_request_data(&request, expected);
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"meeting_id":"meet_2","session_id":"ses_bg","phase":phase,"mode":"when-addressed","muted":false,"revision":revision,"speaking":false,"speaking_enabled":false,"dropped_audio_ms":0}),
+                        ))
+                    }
+                    "meeting.list" => {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(workspace::location_scope("/work"))
+                        );
+                        workspace_support::assert_request_data(
+                            &request,
+                            json!({"query":{"location":{"directory":"/work"}},"limit":50}),
+                        );
+                        Ok(workspace_support::success(
+                            request,
+                            json!([{"meeting_id":"meet_0","session_id":"ses_m","title":"Design handoff","status":"stopped","created_at":"2026-12-19T10:00:00Z","updated_at":"2026-12-19T11:00:00Z"}]),
+                        ))
+                    }
+                    "meeting.capabilities" | "meeting.snapshot" | "meeting.intelligence" => {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(workspace::location_scope("/work"))
+                        );
+                        let mut expected = json!({"query":{"location":{"directory":"/work"}}});
+                        let data = match op.diagnostic_name.as_str() {
+                            "meeting.capabilities" => {
+                                json!({"enabled":true,"configured":true,"providers":["google"]})
+                            }
+                            "meeting.snapshot" => {
+                                json!({"meeting_id":"meet_1","session_id":"ses_b","phase":"left","mode":"when-addressed","muted":false,"revision":1,"speaking":false,"speaking_enabled":false,"dropped_audio_ms":0})
+                            }
+                            _ => {
+                                expected["meeting_id"] = json!("meet_1");
+                                json!({"meeting_id":"meet_1","segments":[],"findings":[],"proposals":[]})
+                            }
+                        };
+                        workspace_support::assert_request_data(&request, expected);
+                        Ok(workspace_support::success(request, data))
+                    }
+                    "usage.dashboard" => {
+                        usage_counter.fetch_add(1, Ordering::SeqCst);
+                        let data = dashboard_response(&request);
+                        if data["status"] == "preparing" {
+                            refresh_counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(workspace_support::success(request, json!({"data":data})))
+                    }
+                    "session.list" => {
+                        list_counter.fetch_add(1, Ordering::SeqCst);
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"data":{"data":[
+                                {
+                                    "id":"ses_a","projectID":"prj_1","scope":"bound","cost":0,
+                                    "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                                    "time":{"created":1,"updated":2},"title":"A",
+                                    "location":{"directory":"/work"}
+                                },
+                                {
+                                    "id":"ses_b","projectID":"prj_1","scope":"bound","cost":0,
+                                    "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                                    "time":{"created":1,"updated":3},"title":"B",
+                                    "location":{"directory":"/work"}
+                                },
+                                {
+                                    "id":"ses_bg","projectID":"prj_1","scope":"bound","cost":0,
+                                    "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                                    "time":{"created":1,"updated":4},"title":"Background",
+                                    "location":{"directory":"/work"}
+                                }
+                            ],"cursor":{}}}),
+                        ))
+                    }
+                    "session.outstanding" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":[],"running":[],"failed":[],"lost":[]}),
+                    )),
+                    "session.get" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":{
+                            "id":sid,"projectID":"prj_1","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":2},"title":sid,
+                            "location":{"directory":"/work"}
+                        }}),
+                    )),
+                    "session.snapshot" => {
+                        let rows = Value::Array(shown.lock().unwrap().clone());
+                        let mut data = transcript_snapshot(rows, None);
+                        data["data"]["session"]["id"] = json!(sid);
+                        data["data"]["watermark"]["aggregateID"] = json!(sid);
+                        Ok(workspace_support::success(request, data))
+                    }
+                    "session.prompt" => {
+                        let input = workspace_support::request_data(&request);
+                        let payload = workspace_support::get(&input, "payload");
+                        let id = match workspace_support::get(payload, "id") {
+                            ycoding_protocol::domain_json::Domain::Text(units) => {
+                                String::from_utf16_lossy(units)
+                            }
+                            _ => panic!("expected message id"),
+                        };
+                        shown.lock().unwrap().push(
+                            json!({"id":id,"type":"user","text":"Sent during the read","time":{"created":1}}),
+                        );
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"data":{"id":id,"sessionID":"ses_a","admittedSeq":1,"timeCreated":1,"type":"user","delivery":"steer"}}),
+                        ))
+                    }
+                    "session.active" => Ok(workspace_support::success(request, json!({"data":{}}))),
+                    "model.list" | "model.default" | "command.list" => {
+                        let mut model = json!({"id":"code","modelID":"api-code","providerID":"fixture","name":"Code","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[{"id":"high"}],"time":{"released":1},"cost":[],"status":"active","enabled":true,"limit":{"context":4096,"output":96}});
+                        let data = match op.diagnostic_name.as_str() {
+                            "command.list" => json!([]),
+                            "model.list" => json!([model]),
+                            _ => {
+                                model["selection"] = json!({"id":"code","providerID":"fixture"});
+                                model
+                            }
+                        };
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"location":{"directory":"/work","project":{"id":"prj_1","directory":"/work"}},"data":data}),
+                        ))
+                    }
+                    "session.pending.list"
+                    | "permission.list"
+                    | "form.list"
+                    | "question.list"
+                    | "session.review.list"
+                    | "guardrail.request.list"
+                    | "decision.list"
+                    | "session.diff"
+                    | "project.list"
+                    | "dots.threads" => Ok(workspace_support::success(
+                        request,
+                        if op.diagnostic_name == "dots.threads" {
+                            json!({"data":{"dotID":"dot_1","rootThreadID":"thr_root","threads":[],"tasks":[]}})
+                        } else {
+                            json!({"data":[]})
+                        },
+                    )),
+                    _ => Err(ClientError::Unavailable),
+                }
+            })
+        });
+
+        let (event_tx, event_rx) = async_channel::unbounded();
+        event_tx
+            .try_send(ClientEvent::Connected {
+                connection_epoch: "tracks".into(),
+                source_epoch: "source".into(),
+            })
+            .unwrap();
+        let live_sessions = Arc::new(Mutex::new(Vec::new()));
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-live-sessions-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(directory);
+        let full_reads: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (release_history, history_release) = async_channel::unbounded::<()>();
+        let background_reads: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(EventTransport {
+                script: script.clone(),
+                events: Arc::new(maitake_sync::Mutex::new(event_rx)),
+                live_sessions: live_sessions.clone(),
+                full_reads: full_reads.clone(),
+                history_release,
+                background_reads: background_reads.clone(),
+            }))),
+            fixture.0.join("preferences.json"),
+            Some("/work".into()),
+        )
+        .unwrap();
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+
+        let wait = |label: &'static str, done: Box<dyn Fn(&ui::State) -> bool>| {
+            let app = &app;
+            async move {
+                crate::runtime::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let state = app.snapshot();
+                        if done(&state) {
+                            break state;
+                        }
+                        crate::runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+            }
+        };
+        fn says(state: &ui::State, text: &str) -> bool {
+            matches!(&state.chat.transcript, ui::Read::Ready(messages) if messages.value.iter().any(|message| message.text == text))
+        }
+        fn receipts(state: &ui::State) -> Vec<(String, String)> {
+            match &state.chat.transcript_history {
+                Some(ui::TranscriptHistory {
+                    session_id,
+                    notices: ui::Read::Ready(rows),
+                    ..
+                }) => rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        ui::TranscriptNotice::Recall(record) => record["id"]
+                            .as_str()
+                            .map(|id| (session_id.clone(), id.to_owned())),
+                        ui::TranscriptNotice::Lifecycle(_) => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+        fn row(session: &str, id: &str) -> (String, String) {
+            (session.into(), id.into())
+        }
+
+        let ready = wait(
+            "the Session list",
+            Box::new(|state| {
+                state.connection.revision().is_some()
+                    && matches!(&state.sessions, ui::Read::Ready(_))
+            }),
+        )
+        .await;
+        let revision = ready.connection.revision().unwrap();
+        let select = |session: &str| {
+            app.submit(Intent::SelectSession {
+                revision,
+                session_id: session.into(),
+            })
+            .unwrap();
+        };
+        select("ses_a");
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while full_reads.lock().unwrap().is_empty() {
+                crate::runtime::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the opened Session reads its receipt history");
+
+        app.submit(Intent::Send(ui::Draft {
+            revision: 0,
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_a".into(),
+                message_id: "msg_11111111-1111-4111-8111-111111111111".into(),
+            },
+            target: ui::DraftTarget::Existing,
+            text: "Sent during the read".into(),
+            picks: Vec::new(),
+            images: Default::default(),
+            pastes: Default::default(),
+            restored: None,
+            editor: None,
+            answer_targets: Vec::new(),
+            revert: None,
+        }))
+        .unwrap();
+        wait(
+            "the sent message",
+            Box::new(|state| says(state, "Sent during the read")),
+        )
+        .await;
+        messages.lock().unwrap().push(
+            json!({"id":"msg_22222222-2222-4222-8222-222222222222","type":"user","text":"The answer","time":{"created":2}}),
+        );
+        let event = |kind: &str| {
+            event_tx
+                .try_send(ClientEvent::Event(
+                    json!({"type":kind,"data":{"sessionID":"ses_a"}}).to_string(),
+                ))
+                .unwrap();
+        };
+        event("session.step.ended.1");
+        wait("the answer", Box::new(|state| says(state, "The answer"))).await;
+
+        select("ses_b");
+        wait(
+            "the other Session's receipts",
+            Box::new(|state| receipts(state) == vec![row("ses_b", "evt_b")]),
+        )
+        .await;
+        release_history.close();
+        crate::runtime::sleep(Duration::from_millis(300)).await;
+        assert_eq!(receipts(&app.snapshot()), vec![row("ses_b", "evt_b")]);
+
+        select("ses_a");
+        wait(
+            "the reopened Session's receipts",
+            Box::new(|state| receipts(state) == vec![row("ses_a", "evt_a")]),
+        )
+        .await;
+        crate::runtime::sleep(Duration::from_millis(300)).await;
+        let read_before = full_reads.lock().unwrap().len();
+        event("session.recall.recorded.1");
+        wait(
+            "the new receipt",
+            Box::new(|state| {
+                receipts(state) == vec![row("ses_a", "evt_a"), row("ses_a", "evt_added")]
+            }),
+        )
+        .await;
+        assert_eq!(full_reads.lock().unwrap().len(), read_before);
+
+        select("ses_bg");
+        wait(
+            "the empty history",
+            Box::new(|state| {
+                matches!(&state.chat.transcript_history, Some(history) if history.session_id == "ses_bg" && matches!(history.notices, ui::Read::Ready(_)) && history.position.is_some())
+            }),
+        )
+        .await;
+        let read_before = full_reads.lock().unwrap().len();
+        let background_event = |kind: &str| {
+            event_tx
+                .try_send(ClientEvent::Event(
+                    json!({"type":kind,"data":{"sessionID":"ses_bg"}}).to_string(),
+                ))
+                .unwrap();
+        };
+        background_event("session.cue.detected.1");
+        wait(
+            "the position past the cue",
+            Box::new(|state| {
+                matches!(&state.chat.transcript_history, Some(history) if history.position.as_ref().is_some_and(|position| position.after == 9))
+            }),
+        )
+        .await;
+        background_event("session.recall.recorded.1");
+        wait(
+            "the cued receipt",
+            Box::new(|state| receipts(state) == vec![row("ses_bg", "evt_cued")]),
+        )
+        .await;
+        assert_eq!(background_reads.lock().unwrap()[..2], [7, 9]);
+        assert_eq!(full_reads.lock().unwrap().len(), read_before);
+        assert!(matches!(
+            &app.snapshot().chat.transcript_history,
+            Some(history) if matches!(&history.notices, ui::Read::Ready(rows) if rows.iter().any(|row| matches!(row, ui::TranscriptNotice::Recall(record) if record["cue"]["kind"] == "command")))
+        ));
+    }
+
+    #[compio::test]
+    async fn the_open_session_names_the_model_its_next_message_uses() {
+        use crate::client::{
+            Acquisition, Cancellation, Client, ClientError, ClientEvent, ClientFactory,
+            ClientFuture, Endpoint, Health, ManagedRegistration,
+        };
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use ycoding_protocol::v5;
+
+        struct Backend;
+        impl crate::backend::Backend for Backend {
+            fn version(&self) -> &str {
+                APP_VERSION
+            }
+            fn prepare(
+                &self,
+            ) -> ClientFuture<
+                '_,
+                Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
+            > {
+                panic!("unexpected backend prepare")
+            }
+            fn spawn(
+                &self,
+                _: &crate::resources::VerifiedRuntime,
+            ) -> Result<crate::backend::Spawned, crate::backend::BackendError> {
+                panic!("unexpected backend spawn")
+            }
+        }
+
+        struct EventTransport {
+            script: Arc<workspace_support::Script>,
+            events: Arc<maitake_sync::Mutex<async_channel::Receiver<ClientEvent>>>,
+            live_sessions: Arc<Mutex<Vec<Vec<String>>>>,
+            full_reads: Arc<Mutex<Vec<String>>>,
+            history_release: async_channel::Receiver<()>,
+            background_reads: Arc<Mutex<Vec<u64>>>,
+        }
+        fn read_through(seq: u64) -> Value {
+            json!({"type":"session.recall.read_through","seq":seq})
+        }
+        fn receipt(id: &str, seq: u64) -> Value {
+            json!({"type":"session.recall.recorded","id":id,"created":seq,"durable":{"seq":seq},"data":{"key":id,"trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"facts/one","stage":"injected","method":"bm25","source":{"id":"seed","revision":"1"}}],"elapsedMs":3,"injectedTokens":12}})
+        }
+        impl Client for EventTransport {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<crate::client::AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment")
+            }
+            fn request(
+                &self,
+                request: v5::Request,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                self.script.request(request, cancel)
+            }
+            fn transcript_events<'a>(
+                &'a self,
+                session: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<Vec<Value>, ClientError>> {
+                self.full_reads.lock().unwrap().push(session.to_owned());
+                let release = self.history_release.clone();
+                Box::pin(async move {
+                    if session == "ses_a" {
+                        let _ = release.recv().await;
+                        return Ok(vec![receipt("evt_a", 1), read_through(3)]);
+                    }
+                    if session == "ses_bg" {
+                        return Ok(vec![read_through(7)]);
+                    }
+                    Ok(vec![receipt("evt_b", 1), read_through(3)])
+                })
+            }
+            fn transcript_since<'a>(
+                &'a self,
+                session: &'a str,
+                after: u64,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<Vec<Value>, ClientError>> {
+                Box::pin(async move {
+                    if session != "ses_bg" {
+                        assert_eq!(after, 3);
+                        return Ok(vec![receipt("evt_added", 5), read_through(5)]);
+                    }
+                    self.background_reads.lock().unwrap().push(after);
+                    Ok(match after {
+                        7 => vec![
+                            json!({"type":"session.cue.detected","id":"evt_cue","durable":{"seq":8},"data":{"cueID":"cue_1","kind":"command","subject":"cargo build"}}),
+                            read_through(9),
+                        ],
+                        9 => {
+                            let mut added = receipt("evt_cued", 10);
+                            added["data"]["cueID"] = json!("cue_1");
+                            vec![added, read_through(11)]
+                        }
+                        seq => vec![read_through(seq)],
+                    })
+                })
+            }
+            fn next_event(
+                &self,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                let events = self.events.clone();
+                Box::pin(async move {
+                    let rx = events.lock().await;
+                    let mut cancelled = std::pin::pin!(cancel.cancelled().fuse());
+                    let mut received = std::pin::pin!(rx.recv().fuse());
+                    futures_util::select_biased! {
+                        _ = cancelled => Err(ClientError::Cancelled),
+                        item = received => Ok(item.ok()),
+                    }
+                })
+            }
+            fn set_live_sessions(&self, sessions: Vec<String>) {
+                self.live_sessions.lock().unwrap().push(sessions);
+            }
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct Factory(Arc<EventTransport>);
+        impl ClientFactory for Factory {
+            fn acquire<'a>(
+                &'a self,
+                _: &'a Endpoint,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<Acquisition, ClientError>> {
+                let client = self.0.clone();
+                Box::pin(async move {
+                    Ok(Acquisition {
+                        health: Health {
+                            version: APP_VERSION.into(),
+                            pid: 73,
+                            source_epoch: "source".into(),
+                        },
+                        client,
+                    })
+                })
+            }
+            fn discover_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<ManagedRegistration, ClientError>> {
+                panic!("unexpected discovery")
+            }
+            fn ensure_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: &'a Path,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<(), ClientError>> {
+                panic!("unexpected managed start")
+            }
+        }
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let list_counter = list_calls.clone();
+        let usage_calls = Arc::new(AtomicUsize::new(0));
+        let usage_counter = usage_calls.clone();
+        let usage_refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh_counter = usage_refreshes.clone();
+        let chosen: Arc<Mutex<(&'static str, Option<&'static str>)>> =
+            Arc::new(Mutex::new(("build", None)));
+        let served = chosen.clone();
+        let messages: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let shown = messages.clone();
+        let script = workspace_support::Script::new(move |request| {
+            let shown = shown.clone();
+            let served = served.clone();
+            let list_counter = list_counter.clone();
+            let usage_counter = usage_counter.clone();
+            let refresh_counter = refresh_counter.clone();
+            Box::pin(async move {
+                let op = workspace_support::operation(&request);
+                let sid = match &request.scope.target {
+                    Some(v5::scope::Target::Session(id)) => id.clone(),
+                    _ => "ses_a".to_owned(),
+                };
+                match op.diagnostic_name.as_str() {
+                    "project.inventory" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":{"data":[{"projectID":"prj_1","projectWorktree":"/work","directory":"/work","sessions":3,"timeActive":0,"available":true}],"cursor":{}}}),
+                    )),
+                    "meeting.start" | "meeting.join" => {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(workspace::location_scope("/work"))
+                        );
+                        let data = workspace_support::request_data(&request);
+                        let ycoding_protocol::domain_json::Domain::Text(id) =
+                            workspace_support::get(&data, "request_id")
+                        else {
+                            panic!("missing meeting request ID")
+                        };
+                        let mut expected = json!({"query":{"location":{"directory":"/work"}},"request_id":String::from_utf16(id).unwrap()});
+                        let (phase, revision) = if op.diagnostic_name == "meeting.join" {
+                            expected["meeting_id"] = json!("meet_2");
+                            expected["meet"] = json!("https://meet.google.com/abc-defg-hij");
+                            expected["mode"] = json!("when-addressed");
+                            expected["speaking_enabled"] = json!(false);
+                            ("denied", 2)
+                        } else {
+                            ("ready", 1)
+                        };
+                        workspace_support::assert_request_data(&request, expected);
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"meeting_id":"meet_2","session_id":"ses_bg","phase":phase,"mode":"when-addressed","muted":false,"revision":revision,"speaking":false,"speaking_enabled":false,"dropped_audio_ms":0}),
+                        ))
+                    }
+                    "meeting.list" => {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(workspace::location_scope("/work"))
+                        );
+                        workspace_support::assert_request_data(
+                            &request,
+                            json!({"query":{"location":{"directory":"/work"}},"limit":50}),
+                        );
+                        Ok(workspace_support::success(
+                            request,
+                            json!([{"meeting_id":"meet_0","session_id":"ses_m","title":"Design handoff","status":"stopped","created_at":"2026-12-19T10:00:00Z","updated_at":"2026-12-19T11:00:00Z"}]),
+                        ))
+                    }
+                    "meeting.capabilities" | "meeting.snapshot" | "meeting.intelligence" => {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(workspace::location_scope("/work"))
+                        );
+                        let mut expected = json!({"query":{"location":{"directory":"/work"}}});
+                        let data = match op.diagnostic_name.as_str() {
+                            "meeting.capabilities" => {
+                                json!({"enabled":true,"configured":true,"providers":["google"]})
+                            }
+                            "meeting.snapshot" => {
+                                json!({"meeting_id":"meet_1","session_id":"ses_b","phase":"left","mode":"when-addressed","muted":false,"revision":1,"speaking":false,"speaking_enabled":false,"dropped_audio_ms":0})
+                            }
+                            _ => {
+                                expected["meeting_id"] = json!("meet_1");
+                                json!({"meeting_id":"meet_1","segments":[],"findings":[],"proposals":[]})
+                            }
+                        };
+                        workspace_support::assert_request_data(&request, expected);
+                        Ok(workspace_support::success(request, data))
+                    }
+                    "usage.dashboard" => {
+                        usage_counter.fetch_add(1, Ordering::SeqCst);
+                        let data = dashboard_response(&request);
+                        if data["status"] == "preparing" {
+                            refresh_counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(workspace_support::success(request, json!({"data":data})))
+                    }
+                    "session.list" => {
+                        list_counter.fetch_add(1, Ordering::SeqCst);
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"data":{"data":[
+                                {
+                                    "id":"ses_a","projectID":"prj_1","scope":"bound","cost":0,
+                                    "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                                    "time":{"created":1,"updated":2},"title":"A",
+                                    "location":{"directory":"/work"}
+                                },
+                                {
+                                    "id":"ses_b","projectID":"prj_1","scope":"bound","cost":0,
+                                    "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                                    "time":{"created":1,"updated":3},"title":"B",
+                                    "location":{"directory":"/work"}
+                                },
+                                {
+                                    "id":"ses_bg","projectID":"prj_1","scope":"bound","cost":0,
+                                    "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                                    "time":{"created":1,"updated":4},"title":"Background",
+                                    "location":{"directory":"/work"}
+                                }
+                            ],"cursor":{}}}),
+                        ))
+                    }
+                    "session.outstanding" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":[],"running":[],"failed":[],"lost":[]}),
+                    )),
+                    "session.get" => {
+                        let (agent, model) = *served.lock().unwrap();
+                        let mut info = json!({
+                            "id":sid,"projectID":"prj_1","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":2},"title":sid,"agent":agent,
+                            "location":{"directory":"/work"}
+                        });
+                        if let Some(model) = model {
+                            info["model"] = json!({"id":model,"providerID":"fixture"});
+                        }
+                        Ok(workspace_support::success(request, json!({"data":info})))
+                    }
+                    "agent.list" => Ok(workspace_support::success(
+                        request,
+                        json!({"location":{"directory":"/work","project":{"id":"prj_1","directory":"/work"}},"data":[
+                            {"id":"build","mode":"primary","hidden":false,"model":{"id":"build-model","providerID":"fixture"}},
+                            {"id":"plain","mode":"primary","hidden":false}
+                        ]}),
+                    )),
+                    "session.snapshot" => {
+                        let rows = Value::Array(shown.lock().unwrap().clone());
+                        let mut data = transcript_snapshot(rows, None);
+                        data["data"]["session"]["id"] = json!(sid);
+                        data["data"]["watermark"]["aggregateID"] = json!(sid);
+                        Ok(workspace_support::success(request, data))
+                    }
+                    "session.prompt" => {
+                        let input = workspace_support::request_data(&request);
+                        let payload = workspace_support::get(&input, "payload");
+                        let id = match workspace_support::get(payload, "id") {
+                            ycoding_protocol::domain_json::Domain::Text(units) => {
+                                String::from_utf16_lossy(units)
+                            }
+                            _ => panic!("expected message id"),
+                        };
+                        shown.lock().unwrap().push(
+                            json!({"id":id,"type":"user","text":"Sent during the read","time":{"created":1}}),
+                        );
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"data":{"id":id,"sessionID":"ses_a","admittedSeq":1,"timeCreated":1,"type":"user","delivery":"steer"}}),
+                        ))
+                    }
+                    "session.active" => Ok(workspace_support::success(request, json!({"data":{}}))),
+                    "model.list" | "model.default" | "command.list" => {
+                        let mut model = json!({"id":"code","modelID":"api-code","providerID":"fixture","name":"Code","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[{"id":"high"}],"time":{"released":1},"cost":[],"status":"active","enabled":true,"limit":{"context":4096,"output":96}});
+                        let data = match op.diagnostic_name.as_str() {
+                            "command.list" => json!([]),
+                            "model.list" => json!([model]),
+                            _ => {
+                                model["selection"] = json!({"id":"code","providerID":"fixture"});
+                                model
+                            }
+                        };
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"location":{"directory":"/work","project":{"id":"prj_1","directory":"/work"}},"data":data}),
+                        ))
+                    }
+                    "session.pending.list"
+                    | "permission.list"
+                    | "form.list"
+                    | "question.list"
+                    | "session.review.list"
+                    | "guardrail.request.list"
+                    | "decision.list"
+                    | "session.diff"
+                    | "project.list"
+                    | "dots.threads" => Ok(workspace_support::success(
+                        request,
+                        if op.diagnostic_name == "dots.threads" {
+                            json!({"data":{"dotID":"dot_1","rootThreadID":"thr_root","threads":[],"tasks":[]}})
+                        } else {
+                            json!({"data":[]})
+                        },
+                    )),
+                    _ => Err(ClientError::Unavailable),
+                }
+            })
+        });
+
+        let (event_tx, event_rx) = async_channel::unbounded();
+        event_tx
+            .try_send(ClientEvent::Connected {
+                connection_epoch: "tracks".into(),
+                source_epoch: "source".into(),
+            })
+            .unwrap();
+        let live_sessions = Arc::new(Mutex::new(Vec::new()));
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-live-sessions-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(directory);
+        let full_reads: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (release_history, history_release) = async_channel::unbounded::<()>();
+        let background_reads: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(EventTransport {
+                script: script.clone(),
+                events: Arc::new(maitake_sync::Mutex::new(event_rx)),
+                live_sessions: live_sessions.clone(),
+                full_reads: full_reads.clone(),
+                history_release,
+                background_reads: background_reads.clone(),
+            }))),
+            fixture.0.join("preferences.json"),
+            Some("/work".into()),
+        )
+        .unwrap();
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+
+        let wait = |label: &'static str, done: Box<dyn Fn(&ui::State) -> bool>| {
+            let app = &app;
+            async move {
+                crate::runtime::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let state = app.snapshot();
+                        if done(&state) {
+                            break state;
+                        }
+                        crate::runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+            }
+        };
+        let ready = wait(
+            "the Session list",
+            Box::new(|state| {
+                state.connection.revision().is_some()
+                    && matches!(&state.sessions, ui::Read::Ready(_))
+            }),
+        )
+        .await;
+        let revision = ready.connection.revision().unwrap();
+        let select = |session: &str| {
+            app.submit(Intent::SelectSession {
+                revision,
+                session_id: session.into(),
+            })
+            .unwrap();
+        };
+        select("ses_a");
+        let named = |state: &ui::State| match &state.models {
+            ui::Read::Ready(catalog) => catalog
+                .value
+                .next_choice()
+                .map(|choice| choice.identity.id.clone()),
+            _ => None,
+        };
+        app.submit(Intent::ReadModels {
+            revision,
+            source: ui::ModelSource::Session("ses_a".into()),
+        })
+        .unwrap();
+        wait(
+            "the agent's model",
+            Box::new(move |state| named(state).as_deref() == Some("build-model")),
+        )
+        .await;
+        for (agent, model, expected) in [
+            ("plain", None, "code"),
+            ("build", Some("own-model"), "own-model"),
+            ("build", None, "build-model"),
+        ] {
+            *chosen.lock().unwrap() = (agent, model);
+            event_tx
+                .try_send(ClientEvent::Event(
+                    json!({"type":"session.step.ended.1","data":{"sessionID":"ses_a"}}).to_string(),
+                ))
+                .unwrap();
+            wait(
+                expected,
+                Box::new(move |state| named(state).as_deref() == Some(expected)),
+            )
+            .await;
+        }
     }
 
     #[compio::test]
@@ -26494,6 +28839,7 @@ mod live_voice_tests {
             live: None,
             report: None,
             pill_action: None,
+            last_engaged: None,
         });
         let snapshot = Snapshot::default();
         *lock(&snapshot) = Arc::new(state);
@@ -26603,6 +28949,59 @@ mod live_voice_tests {
             payloads[1], payloads[2],
             "a confirmed command must not suppress a new correction"
         );
+    }
+
+    #[compio::test]
+    async fn a_reconnect_rebuilds_the_control_flow_with_the_grant_still_stoppable() {
+        let (snapshot, owner) = controlled("ses_live");
+        Arc::make_mut(&mut lock(&snapshot)).chat.tool_session = Some(owner.session);
+        let (_, script) = backend();
+        let workspace = Workspace::default();
+        workspace.connect(4, script.clone()).unwrap();
+        let (safety, _woken) = crate::live_control::Safety::new();
+        let mut view = super::View::default();
+        let mut jobs = JoinSet::new();
+        sync_interaction(&workspace, &snapshot, &mut view, &mut jobs, &safety);
+        let flow = view.interaction.as_mut().unwrap();
+        flow.view.last_engaged = Some(Generation(LIVE.into()));
+        let open = lock(&snapshot).clone();
+        *lock(&snapshot) = Arc::default();
+        sync_interaction(&workspace, &snapshot, &mut view, &mut jobs, &safety);
+        assert!(view.interaction.is_none());
+        let mut again = (*open).clone();
+        again.interaction = None;
+        *lock(&snapshot) = Arc::new(again);
+        sync_interaction(&workspace, &snapshot, &mut view, &mut jobs, &safety);
+        assert_eq!(
+            view.interaction.as_ref().unwrap().view.stoppable(),
+            Some(&Generation(LIVE.into()))
+        );
+    }
+
+    #[compio::test]
+    async fn spoken_stop_is_sent_while_the_control_status_is_being_read_again() {
+        let (snapshot, _) = controlled("ses_live");
+        {
+            let mut state = lock(&snapshot);
+            let view = Arc::make_mut(&mut state).interaction.as_mut().unwrap();
+            view.status = ui::Read::Loading;
+            view.last_engaged = Some(Generation(LIVE.into()));
+        }
+        let scope = crate::voice::Scope::current(&lock(&snapshot)).unwrap();
+        let (commands, received) = async_channel::bounded(4);
+        let (safety, _woken) = crate::live_control::Safety::new();
+        let control = LiveSessionControl {
+            grant: Mutex::new(Some(Generation(LIVE.into()))),
+            scope,
+            snapshot: snapshot.clone(),
+            commands,
+            safety,
+        };
+        control.stop_control();
+        assert!(matches!(
+            received.try_recv(),
+            Ok(Intent::Interaction(_, interaction::Command::Stop(sent))) if sent == Generation(LIVE.into())
+        ));
     }
 
     #[compio::test]

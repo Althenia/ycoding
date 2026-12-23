@@ -19,6 +19,7 @@ pub fn macos_inhibitor(pid: u32) -> Command {
         [
             "-d".to_string(),
             "-i".to_string(),
+            "-s".to_string(),
             "-w".to_string(),
             pid.to_string(),
         ],
@@ -41,8 +42,36 @@ struct Inner {
     lid: Mutex<Option<lid::Controller>>,
     preference: Option<PathBuf>,
     reapply: Duration,
+    events: async_channel::Receiver<()>,
+    observe: Observe,
     closed: std::sync::atomic::AtomicBool,
 }
+pub const LID_GUARD_ARGUMENT: &str = lid::GUARD_ARGUMENT;
+
+pub fn run_lid_guard(file: &std::path::Path) {
+    if !lid::owns_machine(file) {
+        return;
+    }
+    lid::guard(
+        file,
+        std::path::Path::new(lid::MACHINE_LOCK),
+        lid::native(),
+        lid::GUARD_GRACE,
+    );
+}
+
+const NOT_CONFIRMED: &str = "Lid protection is on; macOS has not confirmed it yet";
+const ON_BATTERY: &str = "On battery, macOS may still sleep when you close the lid.";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mac {
+    pub record: u64,
+    pub causes_sleep: Option<bool>,
+    pub on_battery: bool,
+}
+
+pub type Observe = Arc<dyn Fn() -> Mac + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Service(Arc<Inner>);
 enum Request {
@@ -69,13 +98,22 @@ impl Service {
         )
     }
     pub async fn open(file: PathBuf) -> Self {
-        let service = Self::with_lid(
-            cfg!(target_os = "macos"),
+        let supported = cfg!(target_os = "macos");
+        let service = Self::make(
+            supported,
             Arc::new(|| macos_inhibitor(std::process::id())),
-            file,
-            lid::native(),
-            Duration::from_secs(30),
-        );
+            if supported && lid::owns_machine(&file) {
+                lid::Controller::new(file.clone(), lid::native())
+                    .guarded_by(lid::spawn_guard())
+                    .sharing(PathBuf::from(lid::MACHINE_LOCK))
+            } else {
+                lid::Controller::unsupported()
+            },
+            supported.then(|| file.with_file_name(manual::FILE)),
+            Duration::from_secs(1),
+            lid::events(),
+        )
+        .observing(Arc::new(lid::observe));
         service.recover().await;
         service
     }
@@ -86,6 +124,7 @@ impl Service {
             lid::Controller::unsupported(),
             None,
             Duration::from_secs(30),
+            async_channel::bounded(1).1,
         )
     }
     pub fn with_lid(
@@ -94,6 +133,23 @@ impl Service {
         file: PathBuf,
         native: Box<dyn FnMut(bool) -> LidState + Send>,
         reapply: Duration,
+    ) -> Self {
+        Self::with_events(
+            supported,
+            command,
+            file,
+            native,
+            reapply,
+            async_channel::bounded(1).1,
+        )
+    }
+    pub fn with_events(
+        supported: bool,
+        command: Arc<dyn Fn() -> Command + Send + Sync>,
+        file: PathBuf,
+        native: Box<dyn FnMut(bool) -> LidState + Send>,
+        reapply: Duration,
+        events: async_channel::Receiver<()>,
     ) -> Self {
         let preference = supported.then(|| file.with_file_name(manual::FILE));
         Self::make(
@@ -106,6 +162,7 @@ impl Service {
             },
             preference,
             reapply,
+            events,
         )
     }
     fn make(
@@ -114,6 +171,7 @@ impl Service {
         lid: lid::Controller,
         preference: Option<PathBuf>,
         reapply: Duration,
+        events: async_channel::Receiver<()>,
     ) -> Self {
         let mut status = initial(supported);
         status.lid = Some(if supported {
@@ -129,11 +187,37 @@ impl Service {
             lid: Mutex::new(Some(lid)),
             preference,
             reapply,
+            events,
+            observe: Arc::new(Mac::default),
             closed: std::sync::atomic::AtomicBool::new(false),
         }))
     }
+    pub fn observing(mut self, observe: Observe) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.observe = observe;
+        }
+        self
+    }
     pub fn get(&self) -> Status {
-        self.0.status.borrow().clone()
+        let status = self.0.status.borrow().clone();
+        self.with_power(status)
+    }
+    fn with_power(&self, mut status: Status) -> Status {
+        if !self.0.supported || !(self.0.observe)().on_battery {
+            return status;
+        }
+        let message = match status.message.as_ref().and_then(|message| message.as_str()) {
+            Some(text) => format!(
+                "{}{} {ON_BATTERY}",
+                text,
+                if text.ends_with('.') { "" } else { "." }
+            ),
+            None => ON_BATTERY.to_owned(),
+        };
+        if message.len() <= ycoding_schema::keep_awake::MAX_MESSAGE_LENGTH {
+            status.message = Some(message.into());
+        }
+        status
     }
     pub async fn set(&self, enabled: bool) -> Status {
         self.update(Change::Manual(enabled)).await
@@ -171,6 +255,8 @@ impl Service {
                                 .expect("keep-awake worker owns lid controller"),
                             self.0.preference.clone(),
                             self.0.reapply,
+                            self.0.events.clone(),
+                            self.0.observe.clone(),
                         )),
                     }
                 })
@@ -181,7 +267,10 @@ impl Service {
         if sender.send(Request::Update(change, reply)).await.is_err() {
             return self.get();
         }
-        receive.await.unwrap_or_else(|_| self.get())
+        match receive.await {
+            Ok(status) => self.with_power(status),
+            Err(_) => self.get(),
+        }
     }
     pub async fn close(&self) {
         let worker = {
@@ -191,11 +280,17 @@ impl Service {
                 .store(true, std::sync::atomic::Ordering::Release);
             worker.take()
         };
-        if let Some(worker) = worker {
-            let (reply, receive) = oneshot::channel();
-            let _ = worker.sender.send(Request::Close(reply)).await;
-            let _ = receive.await;
-            let _ = worker.task.await;
+        if let Some(Worker { sender, task }) = worker {
+            let (done, finished) = oneshot::channel();
+            crate::exec::spawn(async move {
+                let (reply, receive) = oneshot::channel();
+                let _ = sender.send(Request::Close(reply)).await;
+                let _ = receive.await;
+                let _ = task.await;
+                let _ = done.send(());
+            })
+            .detach();
+            let _ = finished.await;
         }
     }
 }
@@ -244,6 +339,7 @@ async fn stop(active: &mut Option<Process>) -> Status {
     }
     initial(true)
 }
+#[allow(clippy::too_many_arguments)]
 async fn run(
     requests: async_channel::Receiver<Request>,
     status: watch::Sender<Status>,
@@ -252,7 +348,10 @@ async fn run(
     mut lid: lid::Controller,
     preference: Option<PathBuf>,
     reapply: Duration,
+    events: async_channel::Receiver<()>,
+    observe: Observe,
 ) {
+    let armed_at = Mutex::new(None);
     let mut active: Option<Process> = None;
     let mut manual = false;
     let mut preference_error = None;
@@ -261,12 +360,17 @@ async fn run(
     let mut interval = crate::exec::interval_at(Instant::now() + reapply, reapply);
     interval.set_missed_tick_behavior(crate::exec::MissedTickBehavior::Delay);
     let publish = |base: &Status, manual, holds: &BTreeSet<String>, lid, error: Option<&str>| {
+        let (lid, unconfirmed) = confirm(
+            lid,
+            observe(),
+            &mut armed_at.lock().unwrap_or_else(PoisonError::into_inner),
+        );
         publish(
             &status,
             base,
             (preference.is_some() || !holds.is_empty()).then_some(manual),
             !holds.is_empty(),
-            lid,
+            (lid, unconfirmed),
             error,
         );
     };
@@ -276,15 +380,25 @@ async fn run(
                 Request(Result<Request, async_channel::RecvError>),
                 Exit(std::io::Result<process::Exit>),
                 Tick,
+                Changed,
             }
             let event = {
                 let mut req = pin!(requests.recv().fuse());
                 let mut wait = pin!(process.wait().fuse());
                 let mut tick = pin!(interval.tick().fuse());
+                let mut changed = pin!(
+                    async {
+                        if events.recv().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    .fuse()
+                );
                 futures_util::select! {
                     request = req => LoopEvent::Request(request),
                     exit = wait => LoopEvent::Exit(exit),
                     _ = tick => LoopEvent::Tick,
+                    _ = changed => LoopEvent::Changed,
                 }
             };
             match event {
@@ -296,7 +410,7 @@ async fn run(
                     publish(&base, manual, &holds, lid.state, preference_error);
                     continue;
                 }
-                LoopEvent::Tick => {
+                LoopEvent::Tick | LoopEvent::Changed => {
                     lid.apply(true);
                     publish(&base, manual, &holds, lid.state, preference_error);
                     continue;
@@ -307,7 +421,7 @@ async fn run(
         };
         let Ok(request) = request else {
             stop(&mut active).await;
-            lid.apply(false);
+            lid.close();
             return;
         };
         let (change, mut reply) = match request {
@@ -317,7 +431,7 @@ async fn run(
                 } else {
                     initial(false)
                 };
-                lid.apply(false);
+                lid.close();
                 holds.clear();
                 publish(&base, manual, &holds, lid.state, None);
                 let _ = reply.send(status.borrow().clone());
@@ -343,7 +457,7 @@ async fn run(
             }
             Change::Recover => {
                 if active.is_none() && supported {
-                    lid.apply(false);
+                    lid.recover();
                 }
                 if let Some(path) = &preference {
                     match manual::read(path) {
@@ -453,12 +567,26 @@ async fn run(
     }
 }
 
+fn confirm(lid: LidState, mac: Mac, armed_at: &mut Option<u64>) -> (LidState, bool) {
+    if lid != LidState::On {
+        *armed_at = None;
+        return (lid, false);
+    }
+    let since = *armed_at.get_or_insert(mac.record);
+    match mac.causes_sleep {
+        None => (lid, false),
+        Some(_) if mac.record == since => (lid, true),
+        Some(true) => (LidState::Error, false),
+        Some(false) => (lid, false),
+    }
+}
+
 fn publish(
     status: &watch::Sender<Status>,
     base: &Status,
     manual: Option<bool>,
     deferred: bool,
-    lid: LidState,
+    (lid, unconfirmed): (LidState, bool),
     preference_error: Option<&str>,
 ) {
     let mut next = base.clone();
@@ -473,12 +601,13 @@ fn publish(
         next.message = match lid {
             LidState::Held => Some("Lid control is held by another YCoding process.".into()),
             LidState::Error if next.state == State::On => Some(
-                "Lid-closed keep-awake could not be armed; closing the lid may sleep this machine."
+                "macOS does not confirm lid-closed keep-awake; closing the lid may sleep this machine."
                     .into(),
             ),
             LidState::Error => Some(
                 "Normal lid sleep could not be restored; check this machine's power state.".into(),
             ),
+            LidState::On if unconfirmed && next.state == State::On => Some(NOT_CONFIRMED.into()),
             _ => None,
         };
     }
@@ -496,6 +625,20 @@ mod tests {
         command.stdout = Output::Ignore;
         command.stderr = Output::Ignore;
         command
+    }
+
+    #[cfg(target_os = "macos")]
+    #[compio::test]
+    async fn a_service_with_a_private_state_folder_never_takes_the_machine_flag() {
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-keep-awake-private-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let service = Service::open(directory.join("keep-awake-lid.json")).await;
+        assert_eq!(service.get().lid, Some(LidState::Unsupported));
+        service.close().await;
     }
 
     #[compio::test]
@@ -549,6 +692,109 @@ mod tests {
             Some("The sleep inhibitor stopped unexpectedly (exit code 3).")
         );
         recovered_service.close().await;
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[compio::test]
+    async fn a_power_event_sets_the_lid_flag_again_at_once() {
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-keep-awake-event-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let armed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = armed.clone();
+        let (changed, events) = async_channel::bounded(1);
+        let service = Service::with_events(
+            true,
+            Arc::new(sleep_command),
+            directory.join("lid.json"),
+            Box::new(move |enabled| {
+                if !enabled {
+                    LidState::Off
+                } else if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    LidState::On
+                } else {
+                    LidState::Error
+                }
+            }),
+            Duration::from_secs(3600),
+            events,
+        );
+        assert_eq!(service.hold("ses_event").await.lid, Some(LidState::On));
+        assert_eq!(armed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        changed.send(()).await.unwrap();
+        crate::exec::timeout(Duration::from_secs(5), async {
+            while service.get().lid != Some(LidState::Error) {
+                crate::exec::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        service.close().await;
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_inhibitor_also_holds_system_sleep_on_external_power() {
+        let command = macos_inhibitor(7);
+        assert_eq!(command.args, ["-d", "-i", "-s", "-w", "7"]);
+    }
+
+    #[compio::test]
+    async fn an_old_record_is_unconfirmed_and_a_fresh_one_can_contradict() {
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-keep-awake-record-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let record = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let battery = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (changed, events) = async_channel::bounded(1);
+        let service = Service::with_events(
+            true,
+            Arc::new(sleep_command),
+            directory.join("lid.json"),
+            Box::new(|enabled| if enabled { LidState::On } else { LidState::Off }),
+            Duration::from_secs(3600),
+            events,
+        )
+        .observing({
+            let record = record.clone();
+            let battery = battery.clone();
+            Arc::new(move || Mac {
+                record: record.load(std::sync::atomic::Ordering::SeqCst),
+                causes_sleep: Some(true),
+                on_battery: battery.load(std::sync::atomic::Ordering::SeqCst),
+            })
+        });
+        let held = service.hold("ses_record").await;
+        assert_eq!(held.lid, Some(LidState::On));
+        assert_eq!(held.message.unwrap().as_str(), Some(NOT_CONFIRMED));
+        battery.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            service
+                .get()
+                .message
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .ends_with(ON_BATTERY)
+        );
+        battery.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(service.get().message.unwrap().as_str(), Some(NOT_CONFIRMED));
+        record.store(1, std::sync::atomic::Ordering::SeqCst);
+        changed.send(()).await.unwrap();
+        crate::exec::timeout(Duration::from_secs(5), async {
+            while service.get().lid != Some(LidState::Error) {
+                crate::exec::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        service.close().await;
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

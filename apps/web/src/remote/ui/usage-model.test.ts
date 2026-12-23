@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { usageOfflineStatus, usageReadFailure, usageStatus, breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, providerLimitStatus, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageStatsInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
+import { usageOfflineStatus, usageReadFailure, usageStatus, breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, providerLimitStatus, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageStatsInputs, usageScopeLabel, visibleProviders, reportingProviders, type UsageProvider } from "./usage-model"
 
 const tokens = { input: 900, output: 100, reasoning: 20, cache: { read: 300, write: 40 } }
 const row = (label: string, cost?: number, costProvenance?: "recorded" | "current_catalog") => ({
@@ -350,7 +350,7 @@ test("breakdown scope names own versus recursive aggregation and row notes say w
   expect(usageScopeLabel(undefined)).toBeUndefined()
   expect(breakdownRowNote("session")).toContain("own requests")
   expect(breakdownRowNote("prompt")).toContain("descendant work")
-  expect(breakdownRowNote("task")).toBe("Inclusive task rows overlap; do not add them for a family total.")
+  expect(breakdownRowNote("task")).toBe("Inclusive task rows overlap; do not add them for a family total. Duration runs from first start to last end and includes idle time.")
   expect(breakdownRowNote("model")).toBeUndefined()
 })
 
@@ -412,4 +412,10 @@ test("a section failure is named before unrelated stale limits and a preparing r
   expect(usageStatus({ ...base, connected: false, phases: ready })).toBe("Offline · showing usage from 07:09 GMT+7")
   expect(usageStatus({ ...base, phases: ready })).toBe("Updated 07:09 GMT+7")
   expect(usageStatus({ ...base, retained: false, time: undefined, phases: ready })).toBe("No usage report is available yet. Refresh to read it again.")
+})
+
+test("the provider limits page counts and lists only providers that can report a limit", () => {
+  const entry = (providerID: string, status: string, windows: number) => ({ providerID, status, windows: Array.from({ length: windows }, () => ({})) }) as unknown as UsageProvider
+  const listed = reportingProviders([entry("codex", "available", 2), entry("catalogue", "unsupported", 0), entry("google", "stale", 0), entry("local", "unsupported", 1)])
+  expect(listed.map((provider) => provider.providerID)).toEqual(["codex", "google", "local"])
 })

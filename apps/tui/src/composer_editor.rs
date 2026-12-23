@@ -595,8 +595,10 @@ impl Editor {
                 "PDF"
             } else if file.mime.contains("excel") || file.mime.contains("spreadsheet") {
                 "Excel"
-            } else {
+            } else if file.mime.starts_with("image/") {
                 "Image"
+            } else {
+                "File"
             };
             let count = self
                 .buffer
@@ -606,12 +608,17 @@ impl Editor {
                     token.file.as_ref().is_some_and(|file| match kind {
                         "PDF" => file.mime == "application/pdf",
                         "Excel" => file.mime.contains("excel") || file.mime.contains("spreadsheet"),
-                        _ => file.mime.starts_with("image/"),
+                        "Image" => file.mime.starts_with("image/"),
+                        _ => true,
                     })
                 })
                 .count()
                 + 1;
-            let label = format!("[{kind} {count}]");
+            let label = if kind == "File" {
+                format!("[{}]", file.name)
+            } else {
+                format!("[{kind} {count}]")
+            };
             let at = self.buffer.visible_cursor();
             self.insert_token_range(at, &label, &label, false);
             self.buffer

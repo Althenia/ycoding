@@ -67,6 +67,7 @@ export function CommandPalette(props: {
   readonly workspaceID?: string
   readonly modelBinding?: PaletteModelBinding
   readonly handlers: PaletteHandlers
+  readonly pageHost?: HTMLElement
 }): JSX.Element {
   const remote = useRemote()
   const theme = useTheme()
@@ -222,8 +223,9 @@ export function CommandPalette(props: {
   })
 
   const run = (action: PaletteAction) => {
-    if (!open() || openedScope !== actionScope() || !actions().includes(action)) return
+    if (props.pageHost === undefined && (!open() || openedScope !== actionScope()) || !actions().includes(action)) return
     const intent = action.intent
+    if (intent.type === "model" && !open()) openPalette()
     if (intent.type !== "model") requestClose?.()
     switch (intent.type) {
       case "compact": void remote.store.compactSession(); return
@@ -278,6 +280,9 @@ export function CommandPalette(props: {
 
   return (
     <>
+      <Show when={props.pageHost} keyed>{(host) => <Portal mount={host}>
+        <PaletteBody view={props.view} actions={actions()} catalog onBack={() => props.handlers.onReturnToIndex?.()} onClose={() => {}} onRun={run} />
+      </Portal>}</Show>
       <Show when={open() || closing()}>
         <Show when={generation()} keyed>{(current) => (
           <Portal>

@@ -249,9 +249,9 @@ impl Copies {
         crate::exec::spawn_blocking(move || remove(&git, &target, force))
             .await
             .map_err(|cause| error("remove", &directory, cause.to_string()))??;
-        if let Some(retire) = &self.retire {
-            retire(&directory).map_err(|cause| error("remove", &directory, cause))?;
-        }
+        self.retire(vec![directory.clone()])
+            .await
+            .map_err(|(path, cause)| error("remove", &path, cause))?;
         let removed = self
             .store
             .submit(move |tx| {
@@ -266,16 +266,33 @@ impl Copies {
         self.changed(&project, removed)
     }
 
+    async fn retire(&self, directories: Vec<PathBuf>) -> Result<(), (PathBuf, String)> {
+        let Some(retire) = &self.retire else {
+            return Ok(());
+        };
+        for directory in directories {
+            let retire = retire.clone();
+            let target = directory.clone();
+            crate::exec::spawn_blocking(move || retire(&target))
+                .await
+                .map_err(|cause| (directory.clone(), cause.to_string()))?
+                .map_err(|cause| (directory, cause))?;
+        }
+        Ok(())
+    }
+
     pub async fn refresh(&self, project: LosslessString) -> Result<(), Error> {
         let _mutation = self.mutation.lock().await;
         let rows = self.rows(&project)?;
         let mut discovered = BTreeMap::new();
         let mut missing = Vec::new();
+        let mut retired = Vec::new();
         for row in rows {
             let path = PathBuf::from(row.directory.to_utf8().map_err(|cause| {
                 error("refresh", self.directory.directory(), cause.to_string())
             })?);
             if !path.is_dir() {
+                retired.push(path);
                 missing.push(row);
                 continue;
             }
@@ -299,18 +316,9 @@ impl Copies {
         if discovered.is_empty() && missing.is_empty() {
             return Ok(());
         }
-        if let Some(retire) = &self.retire {
-            for row in &missing {
-                let directory = PathBuf::from(row.directory.to_utf8().map_err(|_| {
-                    error(
-                        "refresh",
-                        self.directory.directory(),
-                        "Invalid recorded directory",
-                    )
-                })?);
-                retire(&directory).map_err(|cause| error("refresh", &directory, cause))?;
-            }
-        }
+        self.retire(retired)
+            .await
+            .map_err(|(path, cause)| error("refresh", &path, cause))?;
         let changed = self
             .store
             .submit(move |tx| {

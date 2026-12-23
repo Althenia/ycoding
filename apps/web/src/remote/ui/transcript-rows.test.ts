@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { applySessionEvent, createSessionView, type RemoteMessageView } from "../projection"
 import type { GuardrailDecisionView } from "../decision-grades"
 import { foldRecallEvents } from "../presentation/cue-recall"
-import { transcriptRows, type TranscriptRow } from "./transcript-rows"
+import { transcriptRows, unansweredID, type TranscriptRow } from "./transcript-rows"
 
 const decision = (requestID: string, created: number, reply: GuardrailDecisionView["reply"] = "reject"): GuardrailDecisionView => ({ sessionID: "ses_a", requestID, created, reply })
 const user = (id: string, created: number): Extract<RemoteMessageView, { kind: "user" }> => ({ kind: "user", id, created, text: id, state: "consumed" })
@@ -88,4 +88,15 @@ test("a recall entry keeps its chronological place between the prompt and the re
   const entry = foldRecallEvents([{ type: "session.recall.recorded", id: "recall_1", created: 2, data: { sessionID: "ses_a", key: "k", trigger: "prompt", methods: ["bm25"], outcome: "injected", elapsedMs: 1, injectedTokens: 5, items: [{ kind: "memory", id: "build/linker", stage: "injected", method: "bm25", reason: "", source: { id: "memory:repository/build/linker", revision: "r1" } }] } }]).entries[0]!
   const assistant: RemoteMessageView = { kind: "assistant", id: "reply", created: 3, parts: [{ kind: "text", ordinal: 0, text: "Done" }] }
   expect(keys([user("prompt", 1), { kind: "recall", id: "recall_1", entry, created: 2 }, assistant], [])).toEqual(["prompt", "recall_1", "reply"])
+})
+
+test("a silent step draws no row while work runs and is named once nothing is left", () => {
+  const silent = { kind: "assistant", id: "silent", created: 2, completed: 3, finish: "stop", parts: [] } as const
+  const messages = [user("ask", 1), silent]
+  expect(transcriptRows(messages, [], [], true).map((row) => row.id)).toEqual(["ask"])
+  expect(unansweredID(messages, true)).toBeUndefined()
+  expect(transcriptRows(messages, [], [], false).map((row) => row.id)).toEqual(["ask", "silent"])
+  expect(unansweredID(messages, false)).toBe("silent")
+  const answered = [...messages, { kind: "assistant", id: "answer", created: 4, completed: 5, finish: "stop", parts: [{ kind: "text", ordinal: 0, text: "Done" }] }] as const
+  expect(transcriptRows(answered, []).map((row) => row.id)).toEqual(["ask", "answer"])
 })

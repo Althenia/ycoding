@@ -50,6 +50,16 @@ fn raise_run(tx: &mut Write<'_>, child: &LosslessString, now: i64) -> Result<(),
     )
 }
 
+pub fn end_task_goal(tx: &mut Write<'_>, event: &Event) -> Result<(), Error> {
+    let terminal = tx
+        .get::<TaskTable>(&key(&event.aggregate_id))?
+        .is_some_and(|task| TERMINAL.contains(&task.state.as_str().unwrap_or_default()));
+    if terminal {
+        crate::session::autonomy::end_task_goal_in(tx, &event.aggregate_id, event.created)?;
+    }
+    Ok(())
+}
+
 pub fn apply(
     tx: &mut Write<'_>,
     event: &Event,

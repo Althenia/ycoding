@@ -6,7 +6,10 @@ use super::{
 };
 use crate::{
     coordination::{decisions::Source, runtime::DecisionOutcome},
-    session::prompt_cache::sha256,
+    session::{
+        autonomy::{self, DecisionMode},
+        prompt_cache::sha256,
+    },
     tools::policy::{forms::requires_external_ack, wildcard},
 };
 use std::{collections::BTreeSet, sync::Arc};
@@ -284,6 +287,27 @@ impl GoalDecisions {
             .await;
             return false;
         }
+        let manual = match reference.kind {
+            Kind::Permission => effective.permissions,
+            Kind::Guardrail => effective.guardrails,
+            Kind::Form | Kind::Question | Kind::ChildQuestion => effective.answers,
+        } == DecisionMode::Manual;
+        if manual
+            && self
+                .active_goal(owner)
+                .is_none_or(|goal| goal.set_by_session)
+        {
+            self.waiting(
+                owner,
+                requirement,
+                candidate,
+                &key,
+                "goal-set-by-session",
+                "This Session set the goal itself, so a Manual request waits for the user.",
+            )
+            .await;
+            return false;
+        }
         let fence = Arc::new(Fence {
             owner: owner.clone(),
             requirement: requirement.clone(),
@@ -383,18 +407,22 @@ impl GoalDecisions {
         false
     }
 
+    fn active_goal(&self, owner: &session::Id) -> Option<autonomy::Goal> {
+        self.0
+            .autonomy
+            .snapshot(owner)
+            .ok()
+            .and_then(|snapshot| snapshot.state.goal)
+            .filter(autonomy::Goal::is_active)
+    }
+
     async fn goal_answer(
         &self,
         owner: &session::Id,
         candidate: &Candidate,
     ) -> Result<Answer, String> {
         let goal = self
-            .0
-            .autonomy
-            .snapshot(owner)
-            .ok()
-            .and_then(|snapshot| snapshot.state.goal)
-            .filter(|goal| goal.is_active())
+            .active_goal(owner)
             .ok_or_else(|| "refused".to_owned())?;
         let clarification = self.0.sessions.recent(owner, 20).ok().and_then(|messages| {
             messages.into_iter().rev().find_map(|message| {
@@ -418,10 +446,11 @@ impl GoalDecisions {
         let focus = goal
             .supervision
             .as_ref()
+            .filter(|_| goal.user_text.is_none())
             .and_then(|supervision| supervision.last_focus.as_ref())
             .map(readable);
         let prompt = candidate.goal_prompt(
-            &readable(&goal.text),
+            &readable(goal.user_text.as_ref().unwrap_or(&goal.text)),
             clarification.as_deref(),
             focus.as_deref(),
         );

@@ -33,18 +33,10 @@ import {
   type OpsStateFilter,
   type TeamTreeNode,
 } from "./team-ops"
+import { KeyedRows } from "./keyed-rows"
 import "./team-ops.css"
 
 const elapsed = (start: number | undefined, end: number | undefined) => start === undefined || end === undefined ? "—" : formatElapsedClock(end - start)
-
-function ExecutionRows<T>(props: {
-  readonly rows: readonly T[]
-  readonly identity: (row: T) => string
-  readonly children: (row: () => T) => JSX.Element
-}) {
-  const index = createMemo(() => new Map(props.rows.map(item => [props.identity(item), item])))
-  return <For each={[...index().keys()]}>{key => props.children(() => index().get(key)!)}</For>
-}
 
 function AgentGlyph() {
   return <svg class="team-ops__agent" width="23" height="23" viewBox="0 0 12 12" shape-rendering="crispEdges" fill="currentColor" fill-rule="evenodd" aria-hidden="true">
@@ -167,10 +159,12 @@ export function MachineFilterMenu(props: {
   >
     <button type="button" role="menuitemradio" tabindex="-1" class="team-ops__menu-item" aria-checked={props.selectedMachineID === undefined} onClick={() => props.onSelect(undefined)}>
       <span>All machines</span>
+      <Show when={props.selectedMachineID === undefined}><Icon name="check" size={14} /></Show>
     </button>
     <For each={props.machines}>{(machine) => <button type="button" role="menuitemradio" tabindex="-1" class="team-ops__menu-item" aria-checked={props.selectedMachineID === machine.id} onClick={() => props.onSelect(machine.id)}>
       <span>{machine.name}</span>
       <Show when={machine.location}>{(loc) => <span class="team-ops__menu-meta">{loc()}</span>}</Show>
+      <Show when={props.selectedMachineID === machine.id}><Icon name="check" size={14} /></Show>
     </button>}</For>
   </FilterMenuButton>
 }
@@ -335,15 +329,11 @@ export function OpsShellRow(props: {
   const status = () => props.shell.status
   const running = () => isShellRunning(props.shell)
   const details = () => [
-    projectNameOf(props.projects, props.shell.projectID),
+    projectNameOf(props.projects, props.shell.projectID) ?? props.shell.cwd?.split(/[\\/]/).filter(Boolean).at(-1),
     props.shell.machineName ?? props.shell.machineID,
     props.ownerLabel,
   ].filter((part): part is string => Boolean(part)).join(" / ")
-  const codeLine = () => [
-    props.shell.pid !== undefined ? `PID ${props.shell.pid}` : undefined,
-    props.shell.exit !== undefined ? `Exit ${props.shell.exit}` : undefined,
-    props.shell.cwd,
-  ].filter((part): part is string => Boolean(part)).join(" · ")
+  const shortCommand = () => props.shell.command.split(/\s+/).slice(0, 2).join(" ")
   return <div class="team-ops__row" data-shell-id={props.shell.id} data-selected={props.selected ? "true" : undefined}>
     <button type="button" class="team-ops__hit" aria-label={`Inspect ${props.shell.command}`} aria-description={`${props.shell.ownerID} · ${status()} · ${details()}`} onClick={() => props.onSelect(props.shell.id)}>
       <span class="team-ops__avatar" data-kind="shell" data-tone={avatarTone(status())} aria-hidden="true">
@@ -352,13 +342,13 @@ export function OpsShellRow(props: {
       </span>
       <span class="team-ops__title">
         <span class="team-ops__title-line">
-          <strong>{props.shell.command}</strong>
+          <strong title={props.shell.command}>{shortCommand()}</strong>
         </span>
         <small>{details()}</small>
-        <Show when={!props.compact && codeLine()}><code title={codeLine()}>{codeLine()}</code></Show>
+        <Show when={!props.compact}><code title={props.shell.command}>{props.shell.command}</code></Show>
       </span>
       <span class="team-ops__age">
-        <Show when={!running()}><span>{status()}</span></Show>
+        <Show when={!running()}><span>{status()}{props.shell.exit === undefined ? "" : ` · Exit ${props.shell.exit}`}</span></Show>
         <Show when={running() || props.shell.completedAt !== undefined}>{elapsed(props.shell.startedAt, running() ? props.now() : props.shell.completedAt)}</Show>
         <Show when={props.compact}><Icon name="chevron-right" size={14} /></Show>
       </span>
@@ -413,10 +403,10 @@ function TreeNodeView(props: {
     />
     <Show when={childCount() > 0 && expanded()}>
       <div id={childrenID()} class="team-ops__children">
-        <ExecutionRows rows={props.node.shells} identity={shellExecution}>{shell => <div class="team-ops__child-node">
+        <KeyedRows rows={props.node.shells} identity={shellExecution}>{shell => <div class="team-ops__child-node">
           <OpsShellRow shell={shell()} ownerLabel={shellOwnerLabel(shell(), props.data())} selected={props.selectedID === shell().id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} disabled={props.disabled} onToggle={props.onToggleShell} />
-        </div>}</ExecutionRows>
-        <ExecutionRows rows={props.node.children} identity={nodeExecution}>{child => <TreeNodeView node={child()} data={props.data} projects={props.projects} selectedID={props.selectedID} now={props.now} onSelectTask={props.onSelectTask} onSelectShell={props.onSelectShell} disabled={props.disabled} onToggleTask={props.onToggleTask} onToggleShell={props.onToggleShell} isCollapsed={props.isCollapsed} onToggleCollapse={props.onToggleCollapse} nested />}</ExecutionRows>
+        </div>}</KeyedRows>
+        <KeyedRows rows={props.node.children} identity={nodeExecution}>{child => <TreeNodeView node={child()} data={props.data} projects={props.projects} selectedID={props.selectedID} now={props.now} onSelectTask={props.onSelectTask} onSelectShell={props.onSelectShell} disabled={props.disabled} onToggleTask={props.onToggleTask} onToggleShell={props.onToggleShell} isCollapsed={props.isCollapsed} onToggleCollapse={props.onToggleCollapse} nested />}</KeyedRows>
       </div>
     </Show>
   </div>
@@ -492,19 +482,19 @@ export function TeamTreeOpsView(props: {
         <Show when={filtered()}><button type="button" class="team-view__button" onClick={props.onClearFilters}>Clear filters</button></Show>
       </div></Show>}>
         <div class="team-ops__tree">
-          <ExecutionRows rows={tree().nodes} identity={nodeExecution}>{node => <TreeNodeView node={node()} data={props.data} projects={props.projects} selectedID={props.selectedID} now={props.now} onSelectTask={props.onSelectTask} onSelectShell={props.onSelectShell} disabled={props.disabled} onToggleTask={props.onToggleTask} onToggleShell={props.onToggleShell} isCollapsed={isCollapsed} onToggleCollapse={onToggleCollapse} />}</ExecutionRows>
-          <ExecutionRows rows={tree().rootShells} identity={shellExecution}>{shell => <div class="team-ops__tree-node">
+          <KeyedRows rows={tree().nodes} identity={nodeExecution}>{node => <TreeNodeView node={node()} data={props.data} projects={props.projects} selectedID={props.selectedID} now={props.now} onSelectTask={props.onSelectTask} onSelectShell={props.onSelectShell} disabled={props.disabled} onToggleTask={props.onToggleTask} onToggleShell={props.onToggleShell} isCollapsed={isCollapsed} onToggleCollapse={onToggleCollapse} />}</KeyedRows>
+          <KeyedRows rows={tree().rootShells} identity={shellExecution}>{shell => <div class="team-ops__tree-node">
             <OpsShellRow shell={shell()} ownerLabel={shellOwnerLabel(shell(), props.data())} selected={props.selectedID === shell().id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} disabled={props.disabled} onToggle={props.onToggleShell} />
-          </div>}</ExecutionRows>
+          </div>}</KeyedRows>
         </div>
         <Show when={otherGroups().length > 0}>
           <section class="team-ops__other-owners" aria-label="Other shell owners">
-            <For each={otherGroups()}>{group => <div class="team-ops__owner" data-owner-id={group.ownerID}>
-              <span class="team-ops__owner-head">{shellOwnerLabel(group.shells[0]!, props.data())} · {group.ownerID}</span>
-              <ExecutionRows rows={group.shells} identity={shellExecution}>{shell =>
+            <KeyedRows rows={otherGroups()} identity={group => group.ownerID}>{group => <div class="team-ops__owner" data-owner-id={group().ownerID}>
+              <span class="team-ops__owner-head">{shellOwnerLabel(group().shells[0]!, props.data())} · {group().ownerID}</span>
+              <KeyedRows rows={group().shells} identity={shellExecution}>{shell =>
                 <OpsShellRow shell={shell()} ownerLabel={shellOwnerLabel(shell(), props.data())} selected={props.selectedID === shell().id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} disabled={props.disabled} onToggle={props.onToggleShell} />
-              }</ExecutionRows>
-            </div>}</For>
+              }</KeyedRows>
+            </div>}</KeyedRows>
           </section>
         </Show>
       </Show>
@@ -533,7 +523,7 @@ export function SubagentsOpsView(props: {
       <span>{filtered() ? "No tasks match these filters." : "No subagents reported."}</span>
       <Show when={filtered()}><button type="button" class="team-view__button" onClick={props.onClearFilters}>Clear filters</button></Show>
     </div></Show>}>
-      <ExecutionRows rows={rows()} identity={taskExecution}>{task => <OpsTaskRow task={task()} selected={props.selectedID === task().sessionID} projects={props.projects} now={props.now} onSelect={props.onSelectTask} disabled={props.disabled} onToggle={props.onToggleTask} />}</ExecutionRows>
+      <KeyedRows rows={rows()} identity={taskExecution}>{task => <OpsTaskRow task={task()} selected={props.selectedID === task().sessionID} projects={props.projects} now={props.now} onSelect={props.onSelectTask} disabled={props.disabled} onToggle={props.onToggleTask} />}</KeyedRows>
     </Show>
   </section>
 }
@@ -557,7 +547,7 @@ export function ShellsOpsView(props: {
       <span>{filtered() ? "No tasks match these filters." : "No shells reported."}</span>
       <Show when={filtered()}><button type="button" class="team-view__button" onClick={props.onClearFilters}>Clear filters</button></Show>
     </div></Show>}>
-      <ExecutionRows rows={rows()} identity={shellExecution}>{shell => <OpsShellRow shell={shell()} ownerLabel={shellOwnerLabel(shell(), props.data())} selected={props.selectedID === shell().id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} disabled={props.disabled} onToggle={props.onToggleShell} />}</ExecutionRows>
+      <KeyedRows rows={rows()} identity={shellExecution}>{shell => <OpsShellRow shell={shell()} ownerLabel={shellOwnerLabel(shell(), props.data())} selected={props.selectedID === shell().id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} disabled={props.disabled} onToggle={props.onToggleShell} />}</KeyedRows>
     </Show>
   </section>
 }
@@ -677,7 +667,7 @@ export function AgentDetailView(props: {
     <Show when={props.linkedShells.length > 0}>
       <div>
         <span class="team-ops__eyebrow">Linked shell</span>
-        <ExecutionRows rows={props.linkedShells} identity={shellExecution}>{shell => <OpsShellRow shell={shell()} ownerLabel={props.task.agent ?? "Subagent"} compact projects={props.projects} now={props.now} onSelect={props.onSelectShell} />}</ExecutionRows>
+        <KeyedRows rows={props.linkedShells} identity={shellExecution}>{shell => <OpsShellRow shell={shell()} ownerLabel={props.task.agent ?? "Subagent"} compact projects={props.projects} now={props.now} onSelect={props.onSelectShell} />}</KeyedRows>
       </div>
     </Show>
     <Show when={props.outputText}>{(text) => <div><span class="team-ops__eyebrow">Output</span><pre class="team-ops__logs" tabindex="0">{text()}</pre></div>}</Show>
@@ -775,11 +765,13 @@ export function ShellOutputView(props: {
       <Show when={props.shell.cwd}>{(cwd) => <div class="team-ops__info-row"><dt>Directory</dt><dd>{cwd()}</dd></div>}</Show>
       <Show when={props.branch}>{branch => <div class="team-ops__info-row"><dt>Branch</dt><dd>{branch()}</dd></div>}</Show>
       <div class="team-ops__info-row"><dt>Command</dt><dd>{command()}</dd></div>
-      <div class="team-ops__info-row"><dt>Execution</dt><dd>{props.shell.id}</dd></div>
       <Show when={props.shell.pid !== undefined}><div class="team-ops__info-row"><dt>Process</dt><dd>PID {props.shell.pid}</dd></div></Show>
       <Show when={props.shell.exit !== undefined}><div class="team-ops__info-row"><dt>Exit status</dt><dd>Exit {props.shell.exit}</dd></div></Show>
-      <div class="team-ops__info-row"><dt>Duration</dt><dd>{elapsed(props.shell.startedAt, running() ? props.now() : props.shell.completedAt)}</dd></div>
     </dl>
+    <details class="team-ops__more"><summary>More</summary><dl class="team-ops__info">
+      <div class="team-ops__info-row"><dt>Execution</dt><dd>{props.shell.id}</dd></div>
+      <div class="team-ops__info-row"><dt>Duration</dt><dd>{elapsed(props.shell.startedAt, running() ? props.now() : props.shell.completedAt)}</dd></div>
+    </dl></details>
     <div class="team-ops__output-heading"><h3>Output</h3><button type="button" class="team-view__button" disabled={!props.output.text} onClick={jumpToLatest}>Jump to latest</button></div>
     <Show when={props.output.hasLoaded && props.output.text.length > 0}>
       <pre ref={preRef} class="team-ops__logs" tabindex="0" onScroll={event => {

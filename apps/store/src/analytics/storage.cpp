@@ -3,11 +3,16 @@
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/virtual_file_system.hpp"
 #include "duckdb/main/config.hpp"
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -27,6 +32,33 @@ namespace fs = std::filesystem;
 using namespace duckdb;
 
 using Observer = void (*)(uint64_t, uint64_t, uint8_t);
+using AbortReport = void (*)(const char *);
+
+thread_local AbortReport contained = nullptr;
+std::atomic<std::terminate_handler> process_terminate{nullptr};
+
+[[noreturn]] void ContainTerminate() {
+    if (const auto report = contained) {
+        contained = nullptr;
+        try {
+            if (const auto error = std::current_exception()) {
+                std::rethrow_exception(error);
+            }
+            report("no active exception");
+        } catch (const std::exception &error) {
+            report(error.what());
+        } catch (...) {
+            report("unknown exception");
+        }
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::hours(1));
+        }
+    }
+    if (const auto previous = process_terminate.load()) {
+        previous();
+    }
+    std::abort();
+}
 
 enum class StorageWrite : uint8_t { None, Database, Spill };
 
@@ -107,7 +139,6 @@ uint64_t AllocationUnit(const fs::path &root) {
 struct OpenFileCharge {
     fs::path path;
     Footprint footprint;
-    uint64_t pending = 0;
     bool detached = false;
 };
 
@@ -158,8 +189,8 @@ struct Ledger {
         return bytes + padding;
     }
 
-    uint64_t Charge(Footprint size, uint64_t pending = 0) const {
-        return MaxValue(Round(size.apparent), MaxValue(size.allocated, pending));
+    uint64_t Charge(Footprint size) const {
+        return MaxValue(Round(size.apparent), size.allocated);
     }
 
     void Reserve(uint64_t growth) {
@@ -193,15 +224,14 @@ struct Ledger {
             if (error || links != 1) {
                 throw IOException("Invalid entry in analytics derived store");
             }
-            const auto file = files.find(it->path());
-            consume(Charge(Measure(it->path()), file == files.end() ? 0 : file->second->pending));
+            consume(Charge(Measure(it->path())));
         }
         if (error) {
             throw IOException("Cannot scan analytics derived store");
         }
         for (auto it = detached.begin(); it != detached.end();) {
             if (auto charge = it->lock()) {
-                consume(Charge(charge->footprint, charge->pending));
+                consume(Charge(charge->footprint));
                 ++it;
             } else {
                 it = detached.erase(it);
@@ -217,7 +247,7 @@ struct Ledger {
         for (const auto &entry : detached) {
             if (auto charge = entry.lock()) {
                 total.apparent += charge->footprint.apparent;
-                total.allocated += MaxValue(charge->footprint.allocated, charge->pending);
+                total.allocated += charge->footprint.allocated;
             }
         }
         observer(total.apparent, total.allocated, static_cast<uint8_t>(write));
@@ -225,9 +255,7 @@ struct Ledger {
 
     std::shared_ptr<OpenFileCharge> Track(const fs::path &path) {
         for (auto it = files.begin(); it != files.end();) {
-            const auto unused = it->second.use_count() == 1;
-            std::error_code error;
-            it = unused && (!it->second->pending || (!fs::exists(it->first, error) && !error)) ? files.erase(it) : std::next(it);
+            it = it->second.use_count() == 1 ? files.erase(it) : std::next(it);
         }
         const auto entry = files.find(path);
         if (entry != files.end()) {
@@ -334,9 +362,6 @@ public:
             return nullptr;
         }
         if (flags.OpenForWriting()) {
-            if (charge && flags.OverwriteExistingFile() && !flags.CreateFileIfNotExists()) {
-                charge->pending = 0;
-            }
             ledger->Observe();
         }
         auto result = make_uniq<BudgetHandle>(*this, std::move(handle), std::move(charge));
@@ -355,11 +380,7 @@ public:
         std::lock_guard<std::mutex> lock(ledger->mutex);
         auto &handle = h.Cast<BudgetHandle>();
         const auto current = Length(*handle.inner);
-        if (h.GetFlags().OpenForAppending() && bytes > 0) {
-            Admit(handle, MinValue(offset, current), End(MaxValue(offset, current), bytes));
-        } else {
-            Admit(handle, offset, End(offset, bytes));
-        }
+        Admit(handle, End(h.GetFlags().OpenForAppending() && bytes > 0 ? MaxValue(offset, current) : offset, bytes));
         local.Write(*handle.inner, buffer, bytes, offset);
         ObserveWrite(h);
     }
@@ -368,7 +389,7 @@ public:
         auto &handle = h.Cast<BudgetHandle>();
         const auto current = Length(*handle.inner);
         const auto offset = h.GetFlags().OpenForAppending() ? current : local.SeekPosition(*handle.inner);
-        Admit(handle, offset, End(offset, bytes));
+        Admit(handle, End(offset, bytes));
         const auto written = local.Write(*handle.inner, buffer, bytes);
         ObserveWrite(h);
         return written;
@@ -379,7 +400,7 @@ public:
         const auto length = End(0, bytes);
         const auto current = Length(*handle.inner);
         if (length >= current) {
-            Admit(handle, current, length);
+            Admit(handle, length);
         } else {
             RequireTracked(handle);
         }
@@ -395,9 +416,6 @@ public:
         std::lock_guard<std::mutex> lock(ledger->mutex);
         auto &handle = h.Cast<BudgetHandle>();
         local.FileSync(*handle.inner);
-        if (handle.charge && !handle.charge->detached) {
-            handle.charge->pending = 0;
-        }
         ledger->Observe();
     }
     void Seek(FileHandle &h, idx_t offset) override {
@@ -481,26 +499,24 @@ private:
             throw IOException("Analytics write through a detached file handle");
         }
     }
-    void Admit(BudgetHandle &handle, uint64_t start, uint64_t end) {
+    void Admit(BudgetHandle &handle, uint64_t end) {
         RequireTracked(handle);
-        auto &charge = *handle.charge;
-        const auto size = Measure(charge.path);
-        const auto used = ledger->Charge(size, charge.pending);
-        const auto first = MinValue(size.apparent, start);
-        const auto range = end == start ? 0 : ledger->Round(end) - (first - first % ledger->unit);
-        const auto allocated = MaxValue(size.allocated, charge.pending);
-        if (range > std::numeric_limits<uint64_t>::max() - allocated) {
-            throw Exhausted();
-        }
-        const auto pending = allocated + range;
-        const auto next = MaxValue(ledger->Round(MaxValue(size.apparent, end)), pending);
-        ledger->Reserve(next - used);
-        charge.pending = pending;
+        const auto size = Measure(handle.charge->path);
+        const auto next = MaxValue(ledger->Round(MaxValue(size.apparent, end)), size.allocated);
+        ledger->Reserve(next - ledger->Charge(size));
     }
 
     std::shared_ptr<Ledger> ledger;
     LocalFileSystem local;
 };
+}
+
+extern "C" void ycoding_analytics_contain_thread(AbortReport report) noexcept {
+    contained = report;
+    const auto previous = std::set_terminate(ContainTerminate);
+    if (previous != ContainTerminate) {
+        process_terminate.store(previous);
+    }
 }
 
 extern "C" uint32_t ycoding_analytics_configure_storage(duckdb_config config, const char *root,

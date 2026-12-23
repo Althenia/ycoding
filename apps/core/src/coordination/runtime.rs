@@ -51,7 +51,7 @@ use ycoding_store::{
     resources::{Kv, KvTable},
     session::{
         AdmissionReceipt, AdmissionReceiptTable, Document, Event, EventTable, MessageTable,
-        NewEvent, Notification, NotificationTable, PendingTable, SessionTable, TaskTable,
+        NewEvent, NotificationTable, PendingTable, SessionTable, TaskTable,
     },
     tuple_key,
 };
@@ -133,33 +133,24 @@ pub const HANDLED_EVENTS: &[&str] = &[
 ];
 pub type ValidateModel = Arc<dyn Fn(session::Id, model::Ref) -> Future<'static, ()> + Send + Sync>;
 
-enum Removal {
-    Detach,
-    Delete,
+enum Running {
+    Session(session::Id),
+    Job {
+        id: String,
+        title: String,
+        session: String,
+    },
 }
 
-fn retained_restart_loss(snapshot: &Snapshot, notice: &Notification) -> Result<bool, Error> {
-    let event_id: LosslessString = format!(
-        "evt_task_restart_lost_{}_{}",
-        readable(&notice.task_session_id),
-        notice.revision
-    )
-    .into();
-    Ok(notice.type_.as_str() == Some("lost")
-        && notice.delivered == 0
-        && snapshot
-            .get::<EventTable>(&key(&event_id))?
-            .is_some_and(|event| {
-                event.aggregate_id == notice.task_session_id
-                    && event.type_.as_str() == Some("session.task.updated.1")
-            })
-        && snapshot
-            .get::<TaskTable>(&key(&notice.task_session_id))?
-            .is_some_and(|task| {
-                task.parent_id == notice.parent_id
-                    && task.revision == notice.revision
-                    && task.state.as_str() == Some("lost")
-            }))
+impl Running {
+    fn describe(&self) -> String {
+        match self {
+            Self::Session(id) => format!("Session {} is executing", readable(id.as_lossless())),
+            Self::Job { id, title, session } => {
+                format!("job {id} ({title}) is running in Session {session}")
+            }
+        }
+    }
 }
 
 struct CreationPlacement {
@@ -676,7 +667,7 @@ impl Runtime {
                         .map_err(|error| Error::refused(error.to_string()))?
                         .field("projectActive", &scope.active)
                         .field("running", &runtime.0.execution.is_active(id))
-                        .field("backgroundWork", &runtime.family_work(id, None)?)
+                        .field("backgroundWork", &runtime.family_work(id)?)
                         .field(
                             "goalPending",
                             &state
@@ -722,45 +713,25 @@ impl Runtime {
         input: MemberInput,
         group_id: Option<&c::GroupId>,
     ) -> Result<RemoveResult, Error> {
-        self.remove_member(caller, input, group_id, Removal::Detach)
-            .await
-    }
-    pub async fn remove_before_delete(
-        &self,
-        caller: &session::Id,
-        input: MemberInput,
-        group_id: &c::GroupId,
-    ) -> Result<RemoveResult, Error> {
-        self.remove_member(caller, input, Some(group_id), Removal::Delete)
-            .await
-    }
-    async fn remove_member(
-        &self,
-        caller: &session::Id,
-        input: MemberInput,
-        group_id: Option<&c::GroupId>,
-        removal: Removal,
-    ) -> Result<RemoveResult, Error> {
         self.fenced(caller, group_id, async {
-            let scope = self.master_scope(
-                caller,
-                group_id,
-                "Only the Project's Master removes member Sessions",
-            )?;
-            if !scope.member_session_ids.contains(&input.session_id) {
+            let scope = self.removal_scope(caller, &input.session_id, group_id)?;
+            let id = input.session_id.clone();
+            let running = self
+                .read_project(move |runtime| runtime.running_work(&id))
+                .await?;
+            if !running.is_empty() {
                 return Err(Error::refused(format!(
-                    "Session {} is not a member of this Project",
-                    readable(input.session_id.as_lossless())
+                    "Session {} was not removed from the Project because work is running now. Use Stop and remove, or interrupt and cancel it first: {}.",
+                    readable(input.session_id.as_lossless()),
+                    running
+                        .iter()
+                        .map(Running::describe)
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 )));
             }
-            let id = input.session_id.clone();
-            let group = scope.group_id.clone();
-            if self.0.execution.is_active(&id)
-                || !self.family_pending(&scope, caller, &id).await?.is_empty()
-                || self.read_project(move |runtime| runtime.family_work(&id, Some((&group, removal)))).await?
-            {
-                return Err(Error::refused(format!("Session {} has active work or pending requests; wait for it to settle or interrupt it before removing it from the Project", readable(input.session_id.as_lossless()))));
-            }
+            self.return_member_tasks(&scope.group_id, &input.session_id)
+                .await?;
             self.0
                 .coordination
                 .remove_member(&scope.group_id, &input.session_id)
@@ -772,6 +743,86 @@ impl Runtime {
             })
         })
         .await
+    }
+    pub async fn stop_and_remove(
+        &self,
+        caller: &session::Id,
+        input: MemberInput,
+        group_id: Option<&c::GroupId>,
+    ) -> Result<RemoveResult, Error> {
+        let running = self
+            .fenced(caller, group_id, async {
+                let scope = self.removal_scope(caller, &input.session_id, group_id)?;
+                self.return_member_tasks(&scope.group_id, &input.session_id)
+                    .await?;
+                let id = input.session_id.clone();
+                self.read_project(move |runtime| runtime.running_work(&id))
+                    .await
+            })
+            .await?;
+        for work in &running {
+            if let Running::Session(id) = work {
+                self.0.execution.interrupt(id).await?;
+                self.0.execution.await_idle(id).await;
+            }
+        }
+        for work in &running {
+            if let Running::Job { id, .. } = work {
+                self.0.jobs.cancel(id).await;
+            }
+        }
+        self.remove(caller, input, group_id).await
+    }
+    fn removal_scope(
+        &self,
+        caller: &session::Id,
+        target: &session::Id,
+        group_id: Option<&c::GroupId>,
+    ) -> Result<Scope, Error> {
+        let scope = self.master_scope(
+            caller,
+            group_id,
+            "Only the Project's Master removes member Sessions",
+        )?;
+        if !scope.member_session_ids.contains(target) {
+            return Err(Error::refused(format!(
+                "Session {} is not a member of this Project",
+                readable(target.as_lossless())
+            )));
+        }
+        Ok(scope)
+    }
+    fn running_work(&self, id: &session::Id) -> Result<Vec<Running>, Error> {
+        let snapshot = self.0.coordination.client().snapshot()?;
+        let mut family =
+            family::members(&mut family::Reader::Snapshot(&snapshot), id.as_lossless())?
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+        family.insert(id.as_lossless().clone());
+        let sessions = self
+            .0
+            .execution
+            .active()
+            .iter()
+            .filter(|active| family.contains(active.as_lossless()))
+            .cloned()
+            .map(Running::Session)
+            .collect::<Vec<_>>();
+        let jobs = self.0.jobs.list().into_iter().filter_map(|job| {
+            let owner = job
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("sessionID"))
+                .and_then(serde_json::Value::as_str)?;
+            (job.status == job::Status::Running && family.contains(&owner.into())).then(|| {
+                Running::Job {
+                    session: owner.to_owned(),
+                    title: job.title.clone().unwrap_or_else(|| job.kind.clone()),
+                    id: job.id,
+                }
+            })
+        });
+        Ok(sessions.into_iter().chain(jobs).collect())
     }
     pub async fn attach(
         &self,
@@ -2997,42 +3048,8 @@ impl Runtime {
         }
         Ok(session::Id::new(root)?)
     }
-    fn has_detach_blocking_input(snapshot: &Snapshot, id: &session::Id) -> Result<bool, Error> {
-        for row in store::Service::pending_rows(snapshot, id)? {
-            if row.type_.as_str() == Some("synthetic")
-                && let JsonValue::Object(data) = &row.data
-                && let Some(metadata @ JsonValue::Object(fields)) = data.get(&"metadata".into())
-                && detail_text(metadata, "source")
-                    .as_ref()
-                    .and_then(LosslessString::as_str)
-                    == Some("subagent_notification")
-                && let Some(child) = detail_text(metadata, "childID")
-                && let Some(JsonValue::Number(revision)) = fields.get(&"revision".into())
-                && let Some(kind) = fields.get(&"type".into()).and_then(|kind| {
-                    ycoding_schema::session_orchestration::NotificationType::decode(kind).ok()
-                })
-                && let Some(task) = snapshot.get::<TaskTable>(&key(&child))?
-                && task.parent_id == *id.as_lossless()
-                && matches!(
-                    task.state.as_str(),
-                    Some("completed" | "failed" | "lost" | "cancelled")
-                )
-                && *revision <= task.revision as f64
-                && *revision >= 0.0
-                && revision.fract() == 0.0
-                && orchestration::launch_ids(&task)?
-                    .notification(*revision as i64, &kind)
-                    .as_lossless()
-                    == &row.id
-            {
-                continue;
-            }
-            return Ok(true);
-        }
-        Ok(false)
-    }
     fn work_remains(&self, id: &session::Id) -> Result<bool, Error> {
-        Ok(self.family_work(id, None)? || self.0.sessions.has_pending(id)?)
+        Ok(self.family_work(id)? || self.0.sessions.has_pending(id)?)
     }
     fn excerpt(&self, id: &session::Id) -> Result<Option<LosslessString>, Error> {
         let Some(session_message::Info::Assistant(assistant)) =
@@ -3044,62 +3061,11 @@ impl Runtime {
         let text = crate::session::runner::unfinished_ending::excerpt_text(&assistant);
         Ok((errored || !text.is_empty()).then(|| clip(&text)))
     }
-    fn family_work(
-        &self,
-        id: &session::Id,
-        removal: Option<(&c::GroupId, Removal)>,
-    ) -> Result<bool, Error> {
+    fn family_work(&self, id: &session::Id) -> Result<bool, Error> {
         let snapshot = self.0.coordination.client().snapshot()?;
-        let family_list =
-            family::members(&mut family::Reader::Snapshot(&snapshot), id.as_lossless())?;
-        let family = family_list.iter().cloned().collect::<BTreeSet<_>>();
-        let retain_restart_losses = if let Some((group, mode)) = removal {
-            if family_list.is_empty() {
-                return Err(Error::refused("Member not found"));
-            }
-            if self.0.execution.is_active(id)
-                || board::has_nonterminal_task(&snapshot, group, id)?
-                || review_fold::fold(&snapshot, &family_list)?
-                    .iter()
-                    .any(review_fold::Folded::is_open)
-                || Self::has_detach_blocking_input(&snapshot, id)?
-            {
-                return Ok(true);
-            }
-            for member in &family {
-                if let Some(row) = snapshot.get::<SessionTable>(&key(member))? {
-                    let state = autonomy::State::read(row.autonomy.as_ref());
-                    if state.goal.as_ref().is_some_and(autonomy::Goal::is_active)
-                        || state
-                            .goal_request
-                            .as_ref()
-                            .is_some_and(|request| request.status.in_flight())
-                    {
-                        return Ok(true);
-                    }
-                }
-                if member != id.as_lossless()
-                    && !snapshot
-                        .index_range::<PendingTable>(
-                            "session_pending_session_admitted_seq_idx",
-                            IndexQuery {
-                                lower: Bound::Unbounded,
-                                upper: Bound::Unbounded,
-                                prefix: Some(&key(member)),
-                                order: IndexOrder::Ascending,
-                                after: None,
-                                limit: 1,
-                            },
-                        )?
-                        .is_empty()
-                {
-                    return Ok(true);
-                }
-            }
-            matches!(mode, Removal::Detach) && Self::last_failed(&snapshot, id)?
-        } else {
-            false
-        };
+        let family = family::members(&mut family::Reader::Snapshot(&snapshot), id.as_lossless())?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
         if self
             .0
             .execution
@@ -3156,12 +3122,6 @@ impl Runtime {
             for entry in &notices {
                 let notice = &entry.record;
                 if !family.contains(&notice.parent_id) {
-                    continue;
-                }
-                if retain_restart_losses
-                    && family.contains(&notice.task_session_id)
-                    && retained_restart_loss(&snapshot, notice)?
-                {
                     continue;
                 }
                 return Ok(true);

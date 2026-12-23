@@ -155,6 +155,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
         return None;
     }
     if let Some(detail) = state.detail.as_mut() {
+        if key == Key::Char('c') && conflicted(&detail.skill) {
+            state.detail = None;
+            return open_mode(app, true);
+        }
         let height = scroll_height(size);
         let content = !text(&detail.skill["content"]).is_empty();
         match key {
@@ -337,7 +341,10 @@ fn options(
                     .map(|(_, scope)| scope.as_str())
             });
             let source = meta.and_then(|item| item.source.as_deref());
-            let description = if count > 0 {
+            let mode = meta
+                .and_then(|item| item.autoinvoke)
+                .map(|auto| if auto { "Auto" } else { "Manual" });
+            let origin = if count > 0 {
                 Some(format!("{} sources", count + 1))
             } else {
                 match (source, scope) {
@@ -346,6 +353,11 @@ fn options(
                     (None, Some(scp)) => Some(scp.to_owned()),
                     (None, None) => None,
                 }
+            };
+            let description = match (mode, origin) {
+                (Some(mode), Some(origin)) => Some(format!("{mode} · {origin}")),
+                (Some(mode), None) => Some(mode.to_owned()),
+                (None, origin) => origin,
             };
             let keywords = match meta {
                 Some(item) => {
@@ -672,21 +684,15 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
                 ],
                 None => vec![("Loading session skills…".to_owned(), subdued)],
             };
-            return locked("Session skills", lines, size);
+            return locked("Skills", lines, size);
         }
     };
     let merged = merged_skills(skills, &state.catalog);
     let ordered = ordered(&merged);
     let options = options(&ordered, &state.scopes, &state.catalog);
     let view = View::new(&options, &state.select.filter.text());
-    let mut panel = dialog::select_panel(
-        "Session skills",
-        &state.select,
-        &options,
-        &view,
-        size,
-        Layout::Page,
-    );
+    let mut panel =
+        dialog::select_panel("Skills", &state.select, &options, &view, size, Layout::Page);
     let width = panel.width;
     let hint = row(
         width,
@@ -803,14 +809,29 @@ fn detail_rows(
             (0, "Status".into(), label),
             (14, state, style(ink, dialog::PANEL, false)),
         ],
+        vec![
+            (0, "Enabled".into(), label),
+            plain(if active(skill) { "[ ✓ ]" } else { "[   ]" }.into()),
+        ],
     ];
+    if conflicted(skill) {
+        rows.push(vec![(
+            0,
+            "Skill conflict · c to choose".into(),
+            style(WARNING, dialog::PANEL, false),
+        )]);
+    }
     if let Some(meta) = catalog {
         if let Some(source) = &meta.source {
             rows.push(vec![
                 (0, "Source".into(), label),
                 plain(terminal::safe(source)),
             ]);
-        } else if let Some(source) = &option.description {
+        } else if let Some(source) = option
+            .description
+            .as_ref()
+            .filter(|_| meta.autoinvoke.is_none())
+        {
             rows.push(vec![
                 (0, "Source".into(), label),
                 plain(terminal::safe(source)),

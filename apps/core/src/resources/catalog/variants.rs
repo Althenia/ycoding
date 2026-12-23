@@ -49,6 +49,15 @@ pub(super) fn variants(
                 result.push(variant(id_value, settings)?);
             }
         }
+        if npm == "@ai-sdk/openai"
+            && ["gpt-6.3-astra", "gpt-6.3-astra-fast"].contains(&id)
+            && !result
+                .iter()
+                .any(|v| v.id == crate::session::persistent::VARIANT.into())
+            && let Some(settings) = for_effort(npm, id, "disabled")
+        {
+            result.push(variant(crate::session::persistent::VARIANT, settings)?);
+        }
         return Ok(result);
     }
     if let Some(budget) = options
@@ -275,5 +284,30 @@ fn for_budget(npm: &str, budget: f64) -> Option<JsonValue> {
             ]),
         )])),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod persistent_tests {
+    use super::*;
+
+    fn offered(id: &str) -> Vec<String> {
+        let source = json(&format!(
+            r#"{{"id":"{id}","reasoning_options":[{{"type":"effort","values":["low","max"]}}]}}"#
+        ));
+        variants(Some("@ai-sdk/openai"), &source)
+            .unwrap()
+            .iter()
+            .map(|variant| variant.id.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn persistent_is_offered_for_the_two_astra_models_only() {
+        assert_eq!(offered("gpt-6.3-astra"), ["low", "max", "persistent"]);
+        assert_eq!(offered("gpt-6.3-astra-fast"), ["low", "max", "persistent"]);
+        for other in ["gpt-6.2-astra", "gpt-6-astra", "gpt-6-sol"] {
+            assert_eq!(offered(other), ["low", "max"], "{other}");
+        }
     }
 }

@@ -16,13 +16,15 @@ const sparkles = [
 
 const speedDescription = { standard: "Regular request routing", fast: "Faster request routing", ultrafast: "Fastest offered routing" } as const
 
-export function ModelControl(props: { readonly models: readonly ModelOption[]; readonly selected?: ModelRefView; readonly selectionKey?: string; readonly recent?: readonly ModelRefView[]; readonly disabled?: boolean; readonly pending?: boolean; readonly auto?: { readonly active: boolean; readonly using?: ModelRefView; readonly choose: () => void }; readonly rememberedVariant?: (model: ModelOption, profile?: string) => string | undefined; readonly onChange: (model: ModelRefView) => void }) {
-  const [view, setView] = createSignal<"models" | "settings" | "settings-models" | "profile" | "speed">()
+export function ModelControl(props: { readonly models: readonly ModelOption[]; readonly selected?: ModelRefView; readonly selectionKey?: string; readonly custom?: (model: ModelRefView) => Promise<string | undefined>; readonly recent?: readonly ModelRefView[]; readonly disabled?: boolean; readonly pending?: boolean; readonly auto?: { readonly active: boolean; readonly using?: ModelRefView; readonly choose: () => void }; readonly rememberedVariant?: (model: ModelOption, profile?: string) => string | undefined; readonly onChange: (model: ModelRefView) => void }) {
+  const [view, setView] = createSignal<"models" | "settings" | "settings-models" | "profile" | "speed" | "custom">()
   const [query, setQuery] = createSignal("")
   const [active, setActive] = createSignal<string>()
   const [compact, setCompact] = createSignal(false)
   const [position, setPosition] = createSignal({ left: 8, top: 8, width: 380 })
   const [drag, setDrag] = createSignal<number>()
+  const [customRefusal, setCustomRefusal] = createSignal<string>()
+  const [customBusy, setCustomBusy] = createSignal(false)
   let press: { pointerID: number; x: number } | undefined
   const open = () => view() !== undefined
   const listing = () => view() === "models" || view() === "settings-models"
@@ -71,7 +73,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   let settingsInvoker: HTMLButtonElement | undefined
   const id = `model-control-${crypto.randomUUID()}`
   let dismissSheet: (() => void) | undefined
-  const panelLabel = () => listing() ? "Choose model" : view() === "profile" ? "Choose profile" : view() === "speed" ? "Model speed" : "Model settings"
+  const panelLabel = () => listing() ? "Choose model" : view() === "profile" ? "Choose profile" : view() === "custom" ? "Custom model" : view() === "speed" ? "Model speed" : "Model settings"
 
   const close = (focus = false) => {
     if (compact() && dismissSheet) { dismissSheet(); return }
@@ -136,6 +138,18 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
     if (view() === "settings-models") returnToSettings()
     else close(true)
   }
+  const submitCustom = async (form: HTMLFormElement) => {
+    const data = new FormData(form)
+    const providerID = String(data.get("provider") ?? "")
+    const id = String(data.get("model") ?? "")
+    if (!props.custom || !providerID.trim() || !id.trim() || customBusy()) return
+    setCustomBusy(true)
+    setCustomRefusal(undefined)
+    const refusal = await props.custom({ providerID, id })
+    setCustomBusy(false)
+    if (refusal === undefined) return close(true)
+    setCustomRefusal(refusal)
+  }
   const escape = (event: KeyboardEvent) => {
     if (event.key !== "Escape" || event.isComposing) return
     event.preventDefault()
@@ -193,7 +207,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
     queueMicrotask(() => {
       if (view() !== page) return
       reposition()
-      const target = listing() ? search : nested() ? surface?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]:not([disabled])') ?? surface?.querySelector<HTMLElement>('[role="option"]:not([disabled])') : settingsInvoker ?? modelSwitch
+      const target = page === "custom" ? surface?.querySelector<HTMLElement>('input[name="provider"]') : listing() ? search : nested() ? surface?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]:not([disabled])') ?? surface?.querySelector<HTMLElement>('[role="option"]:not([disabled])') : settingsInvoker ?? modelSwitch
       target?.focus({ preventScroll: true })
       if (page === "settings") settingsInvoker = undefined
     })
@@ -218,7 +232,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
           <Show when={view() === "profile"}><For each={profiles()}>{(profile) => <button type="button" class="mini-picker__option" role="option" aria-selected={(selected()?.profile ?? "") === profile.value} onClick={() => chooseProfile(profile.value)}>{profile.label}<Show when={profile.detail}><small>{profile.detail}</small></Show></button>}</For><Show when={!profiles().length}><p class="mini-picker__empty">No available profiles</p></Show></Show>
           <Show when={view() === "speed"}><For each={speeds()?.options}>{(speed) => <button type="button" class="mini-picker__option model-control__speed-option" data-tier={speed.speed} role="option" aria-label={speed.label} aria-selected={speeds()?.active === speed.speed} disabled={!speed.available} aria-description={speed.available ? speedDescription[speed.speed] : "The selected profile is not available at this speed. Choose an available profile first."} onClick={() => chooseSpeed(speed.speed)}><span class="model-control__speed-mark" aria-hidden="true"><i /><i /><i /></span><span class="model-control__speed-copy"><strong>{speed.label}</strong><small>{speed.available ? speedDescription[speed.speed] : "Selected profile unavailable"}</small></span><Show when={speeds()?.active === speed.speed}><Icon name="check" size={18} /></Show></button>}</For></Show>
         </div></Show>
-        <Show when={view() !== "models"}><div hidden={view() !== "settings"} inert={view() !== "settings"}>
+        <Show when={view() !== "models" && view() !== "custom"}><div hidden={view() !== "settings"} inert={view() !== "settings"}>
           <div class="model-control__hero">
             <button ref={modelSwitch} type="button" class="model-control__switch" aria-label="Choose model" aria-description={`${displayOption()?.name ?? "Model"}; ${effort()}`} aria-haspopup="listbox" aria-expanded={view() === "settings-models"} onClick={(event) => openModels(event.currentTarget)}><strong>{effort()}</strong><span>{displayOption()?.name ?? "Choose model"}<Icon name="chevron-down" /></span></button>
             <button type="button" class="model-control__fast" aria-label="Model speed" aria-pressed={speeds()?.active !== undefined && speeds()?.active !== "standard"} aria-expanded={view() === "speed"} aria-haspopup="listbox" aria-disabled={(speeds()?.options.length ?? 0) < 2} aria-description={(speeds()?.options.length ?? 0) < 2 ? `No alternate model speed for ${displayOption()?.name ?? "this model"}` : `Current speed: ${speeds()?.options.find((entry) => entry.speed === speeds()?.active)?.label}`} data-tooltip="Model speed" onClick={(event) => { if ((speeds()?.options.length ?? 0) < 2) return; settingsInvoker = event.currentTarget; setView("speed") }}><Icon name="zap" /></button>
@@ -270,7 +284,14 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
           const profile = () => modelProfile(item)
           const isSelected = () => !props.auto?.active && displayOption()?.providerID === item.providerID && displayOption()?.id === item.id && selected()?.profile === profile()
           return <><Show when={index() === 0 || index() === recentCount() || !isRecent(item) && !isRecent(models()[index() - 1]!) && models()[index() - 1]?.providerID !== item.providerID}><div class="mini-picker__group model-control__provider" role="presentation">{isRecent(item) ? "Recent" : item.providerName ?? item.providerID}</div></Show><button id={`${id}-${index()}`} type="button" role="option" aria-label={`${item.name} · ${item.providerName ?? item.providerID} · ${item.speed?.base ?? item.id}${profile() ? ` · profile ${profile()}` : ""}`} aria-description={item.providerName && item.providerName !== item.providerID ? `Provider ID: ${item.providerID}.` : undefined} aria-selected={isSelected()} class="mini-picker__option model-control__model" classList={{ "mini-picker__option--active": activeIndex() === index() }} onPointerMove={() => highlight(index())} onClick={() => chooseModel(item)}>{item.name}<small>{isRecent(item) ? `${item.providerName ?? item.providerID} · ` : ""}{profile() ? `Profile ${profile()} · ` : ""}{item.speed?.base ?? item.id}</small></button></>
-        }}</For><Show when={!models().length}><p class="mini-picker__empty">Nothing matches that.</p></Show></div></Show>
+        }}</For><Show when={!models().length}><p class="mini-picker__empty">Nothing matches that.</p></Show></div><Show when={props.custom}><button type="button" class="mini-picker__option model-control__custom" onClick={() => { setCustomRefusal(undefined); setView("custom") }}><Icon name="plus" size={16} />Custom model</button></Show></Show>
+        <Show when={view() === "custom"}><form class="model-control__custom-form" onSubmit={(event) => { event.preventDefault(); void submitCustom(event.currentTarget) }}>
+          <label>Provider<input name="provider" list={`${id}-providers`} autocomplete="off" required /></label>
+          <datalist id={`${id}-providers`}><For each={[...new Set(props.models.map((item) => item.providerID))]}>{(provider) => <option value={provider} />}</For></datalist>
+          <label>Model name<input name="model" autocomplete="off" required /></label>
+          <Show when={customRefusal()}>{(refusal) => <p class="field__hint" role="alert">{refusal()}</p>}</Show>
+          <button type="submit" class="button button--primary button--small" disabled={customBusy()}>Use model</button>
+        </form></Show>
       </div>
       return compact() ? <Modal class="overlay--sheet overlay--composer-picker overlay--model-control" label={panelLabel()} header={<><Show when={nested()}><button type="button" class="button button--ghost button--icon" aria-label="Back to model settings" onClick={returnToSettings}><Icon name="arrow-left" /></button></Show><strong>{panelLabel()}</strong><Show when={view() === "models"}>{settingsAction()}</Show></>} returnFocus={trigger!} requestClose={(close) => { dismissSheet = close }} onClose={() => { dismissSheet = undefined; close() }}>{content}</Modal> : content
     })()}</Portal></Show>

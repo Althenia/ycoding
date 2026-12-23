@@ -25,7 +25,7 @@ pub enum Reply {
 struct Ledger {
     replies: BTreeMap<String, Reply>,
     calls: BTreeMap<String, usize>,
-    held: BTreeMap<String, Vec<oneshot::Sender<()>>>,
+    held: BTreeMap<String, Vec<oneshot::Sender<Reply>>>,
     closed: usize,
 }
 
@@ -90,7 +90,7 @@ impl Endpoint {
                             let mut release = std::pin::pin!(release.fuse());
                             futures_util::select! {
                                 released = release => match released {
-                                    Ok(()) => Reply::Used(20),
+                                    Ok(reply) => reply,
                                     Err(_) => return,
                                 },
                                 _ = read => {
@@ -169,6 +169,10 @@ impl Endpoint {
     }
 
     pub fn release(&self, token: &str) {
+        self.release_with(token, Reply::Used(20));
+    }
+
+    pub fn release_with(&self, token: &str, reply: Reply) {
         let waiting = self
             .ledger
             .lock()
@@ -176,9 +180,9 @@ impl Endpoint {
             .held
             .remove(token)
             .unwrap_or_default();
-        self.reply(token, Reply::Used(20));
+        self.reply(token, reply.clone());
         for waiter in waiting {
-            let _ = waiter.send(());
+            let _ = waiter.send(reply.clone());
         }
     }
 

@@ -55,17 +55,56 @@ impl Service {
             .await
     }
 
-    async fn recover_restart_inner<P, F>(
+    pub async fn recover_after_previous_owner(&self) -> Result<usize, Error> {
+        self.recover_after_previous_owner_with(ledger::observe, ledger::OWNER_EXIT_WAIT)
+            .await
+    }
+
+    async fn recover_after_previous_owner_with<P, F>(
         &self,
-        snapshot: Option<&ledger::ProcessSnapshot>,
         processes: P,
+        wait: std::time::Duration,
     ) -> Result<usize, Error>
     where
-        P: FnOnce(std::collections::BTreeSet<u32>) -> F,
+        P: Fn(std::collections::BTreeSet<u32>) -> F,
         F: std::future::Future<Output = std::io::Result<ledger::ProcessSnapshot>>,
     {
+        let shells = ledger::Ledger::new(self.sessions.client.clone());
+        let previous = |(pid, _): &ledger::OwnerClaim| *pid != i64::from(std::process::id());
+        let mut rows = self.active_tasks().await?;
+        rows.retain(|row| task_claim(row).is_some_and(|claim| previous(&claim)));
+        let mut owners = rows.iter().filter_map(task_claim).collect::<Vec<_>>();
+        let shell_owners = shells
+            .claim_owners()
+            .await?
+            .into_iter()
+            .filter(previous)
+            .collect::<Vec<_>>();
+        let unfinished_shells = !shell_owners.is_empty();
+        owners.extend(shell_owners);
+        if owners.is_empty() {
+            return Ok(0);
+        }
+        let exited = match ledger::observe_after_exit(&owners, processes, wait).await {
+            Ok(exited) => exited,
+            Err(error) => {
+                tracing::warn!(%error, "could not list processes; previous owners were not recovered");
+                return Ok(0);
+            }
+        };
+        if unfinished_shells && let Err(error) = shells.reconcile(ledger::TERMINATE_GRACE).await {
+            tracing::warn!(%error, "shells of the previous owner were not reconciled");
+        }
+        let children = rows.iter().map(|row| row.session_id.clone()).collect();
+        self.sessions
+            .reconcile_interrupted_within(now(), Some(&children))
+            .await?;
+        self.restart_rows(rows, &exited).await
+    }
+
+    async fn active_tasks(&self) -> Result<Vec<Task>, Error> {
         let client = self.sessions.client.clone();
-        let rows =
+        Ok(
             crate::exec::spawn_blocking(move || -> Result<Vec<Task>, ycoding_store::Error> {
                 let mut rows = client
                     .snapshot()?
@@ -82,7 +121,20 @@ impl Service {
                 Ok(rows)
             })
             .await
-            .map_err(|_| ycoding_store::Error::Rejected("task recovery scan failed"))??;
+            .map_err(|_| ycoding_store::Error::Rejected("task recovery scan failed"))??,
+        )
+    }
+
+    async fn recover_restart_inner<P, F>(
+        &self,
+        snapshot: Option<&ledger::ProcessSnapshot>,
+        processes: P,
+    ) -> Result<usize, Error>
+    where
+        P: FnOnce(std::collections::BTreeSet<u32>) -> F,
+        F: std::future::Future<Output = std::io::Result<ledger::ProcessSnapshot>>,
+    {
+        let rows = self.active_tasks().await?;
         if rows.is_empty() {
             return Ok(0);
         }
@@ -100,6 +152,14 @@ impl Service {
                 }
             },
         };
+        self.restart_rows(rows, processes).await
+    }
+
+    async fn restart_rows(
+        &self,
+        rows: Vec<Task>,
+        processes: &ledger::ProcessSnapshot,
+    ) -> Result<usize, Error> {
         let mut recovered = 0;
         for row in rows {
             if processes.task_owner(&row) != ledger::Owner::Absent {
@@ -823,6 +883,10 @@ fn delivery_error(error: Error) -> DeliveryError {
     }
 }
 
+fn task_claim(row: &Task) -> Option<ledger::OwnerClaim> {
+    Some((row.owner_pid?, row.owner_started.clone()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1050,6 +1114,105 @@ mod tests {
         assert_eq!(get("ses_two").state.as_str(), Some("lost"));
         assert_eq!(recover(Some(&clear)).await, 0);
         assert_eq!(get("ses_peer"), settled);
+    }
+
+    #[compio::test]
+    async fn a_task_of_a_still_running_owner_is_skipped_at_startup_and_recovered_after_it_exits() {
+        let store = crate::test_support::store();
+        let sessions = store::Service::new(store.client());
+        let service = Service::new(sessions.clone(), Arc::new(NoopExecution));
+        let previous = ledger::Process {
+            pid: 2_000_000_000,
+            pgid: 2_000_000_000,
+            started: "Thu Jan 1 00:00:00 1970".into(),
+        };
+        let child = seed_running_task(&sessions, &previous).await;
+        let state = || {
+            store
+                .client()
+                .snapshot()
+                .unwrap()
+                .get::<TaskTable>(&key(child.as_lossless()))
+                .unwrap()
+                .unwrap()
+                .state
+        };
+        let running = ledger::ProcessSnapshot::new(vec![previous.clone()]);
+
+        let started = std::time::Instant::now();
+        assert_eq!(
+            service
+                .recover_restart_with_snapshot(Some(&running))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(state().as_str(), Some("running"));
+
+        let lingering = |_: std::collections::BTreeSet<u32>| {
+            let listed = running.clone();
+            async move { Ok::<_, std::io::Error>(listed) }
+        };
+        assert_eq!(
+            service
+                .recover_after_previous_owner_with(lingering, std::time::Duration::from_millis(250))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(state().as_str(), Some("running"));
+
+        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let exiting = |_: std::collections::BTreeSet<u32>| {
+            let first = looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+            let listed = first
+                .then(|| previous.clone())
+                .into_iter()
+                .collect::<Vec<_>>();
+            async move { Ok::<_, std::io::Error>(ledger::ProcessSnapshot::new(listed)) }
+        };
+        assert_eq!(
+            service
+                .recover_after_previous_owner_with(exiting, ledger::OWNER_EXIT_WAIT)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(state().as_str(), Some("lost"));
+    }
+
+    #[compio::test]
+    async fn a_task_whose_owner_exits_between_startup_and_the_handover_is_still_recovered() {
+        let store = crate::test_support::store();
+        let sessions = store::Service::new(store.client());
+        let service = Service::new(sessions.clone(), Arc::new(NoopExecution));
+        let previous = ledger::Process {
+            pid: 2_000_000_000,
+            pgid: 2_000_000_000,
+            started: "Thu Jan 1 00:00:00 1970".into(),
+        };
+        let child = seed_running_task(&sessions, &previous).await;
+        let gone = |_: std::collections::BTreeSet<u32>| async {
+            Ok::<_, std::io::Error>(ledger::ProcessSnapshot::new(Vec::new()))
+        };
+
+        assert_eq!(
+            service
+                .recover_after_previous_owner_with(gone, ledger::OWNER_EXIT_WAIT)
+                .await
+                .unwrap(),
+            1
+        );
+        let state = store
+            .client()
+            .snapshot()
+            .unwrap()
+            .get::<TaskTable>(&key(child.as_lossless()))
+            .unwrap()
+            .unwrap()
+            .state;
+        assert_eq!(state.as_str(), Some("lost"));
     }
 
     #[compio::test]

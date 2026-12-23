@@ -53,9 +53,11 @@
   .sessions-drawer__list { grid-area:1 / 1; padding-inline:var(--yc-space-2); }
   .sessions-drawer__rail { grid-area:2 / 1; border-inline-end:0; }
   .overlay--sessions-sheet .destinations__item { min-block-size:var(--yc-hit-min); gap:var(--yc-space-2); padding-inline:var(--yc-space-2); overflow-wrap:anywhere; }
-  .sessions-drawer__host { display:none; }
+  .sessions-drawer__host { display:flex; flex-wrap:wrap; margin-block-start:0; padding:var(--yc-space-2) var(--yc-space-3); }
   .overlay--sessions-sheet .sessions-sheet__title { font-size:var(--yc-size-sm); line-height:var(--yc-leading-sm); }
 }
 .sessions-sheet__title { font-family:var(--yc-font-serif); font-size:var(--yc-size-xl); line-height:var(--yc-leading-xl); font-weight:var(--yc-weight-regular); }
 .overlay--sessions-sheet .new-session__trigger { border-color:transparent; background:transparent; color:var(--yc-accent-ink); box-shadow:none; }
 .overlay--sessions-sheet .new-session__trigger kbd { border:0; background:transparent; color:var(--yc-ink-tertiary); }
+
+.mg-more > summary { min-block-size: var(--yc-hit-min); padding-block: var(--yc-space-3); color: var(--yc-ink-secondary); }

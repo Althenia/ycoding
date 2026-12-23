@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
@@ -8,7 +8,8 @@ use crate::ui::{Read, State};
 use crate::{
     companion::Owner,
     workspace::{
-        INVALID_DATA, Workspace, WorkspaceError, array, field, integer, session_scope, text,
+        FileChange, INVALID_DATA, Lease, Workspace, WorkspaceError, array, field, integer,
+        session_scope, text,
     },
 };
 
@@ -61,16 +62,30 @@ pub(crate) async fn read(
     directory: Option<&str>,
 ) -> Result<CapturedOrigins, WorkspaceError> {
     let lease = workspace.lease(Some(owner.revision), false)?;
+    let (groups, partial) = groups(workspace, &lease, &owner.session, directory, Some(3)).await?;
+    Ok(CapturedOrigins {
+        owner,
+        groups,
+        partial,
+    })
+}
+
+async fn groups(
+    workspace: &Workspace,
+    lease: &Lease,
+    session: &str,
+    directory: Option<&str>,
+    pages: Option<usize>,
+) -> Result<(Vec<Group>, bool), WorkspaceError> {
     let mut groups = Vec::new();
     let mut payload = json!({});
     let mut seen = BTreeSet::new();
-    // Bound the secondary transcript read independently of transcript loading.
-    for _ in 0..3 {
+    loop {
         let response = workspace
             .read(
-                &lease,
+                lease,
                 "session.capturedChanges.list",
-                session_scope(&owner.session),
+                session_scope(session),
                 json!({ "payload": payload }),
             )
             .await?;
@@ -79,11 +94,7 @@ pub(crate) async fn read(
             .pointer("/cursor/next")
             .filter(|value| !value.is_null())
         else {
-            return Ok(CapturedOrigins {
-                owner,
-                groups,
-                partial: false,
-            });
+            return Ok((groups, false));
         };
         let cursor = cursor
             .as_str()
@@ -92,13 +103,84 @@ pub(crate) async fn read(
         if !seen.insert(cursor.to_owned()) {
             return Err(INVALID_DATA);
         }
+        if pages.is_some_and(|limit| seen.len() >= limit) {
+            return Ok((groups, true));
+        }
         payload = json!({ "cursor": cursor });
     }
-    Ok(CapturedOrigins {
-        owner,
-        groups,
-        partial: true,
-    })
+}
+
+pub(crate) async fn session_files(
+    workspace: &Workspace,
+    lease: &Lease,
+    session: &str,
+    directory: Option<&str>,
+    recorded: Vec<FileChange>,
+) -> Result<Vec<FileChange>, WorkspaceError> {
+    let (groups, _) = groups(workspace, lease, session, directory, None).await?;
+    let mut files = recorded;
+    let mut positions = files
+        .iter()
+        .enumerate()
+        .map(|(position, file)| (file.path.clone(), position))
+        .collect::<BTreeMap<_, _>>();
+    for change in groups.iter().flat_map(changes) {
+        match positions.get(&change.path) {
+            Some(&position) => files[position] = change,
+            None => {
+                positions.insert(change.path.clone(), files.len());
+                files.push(change);
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn changes(group: &Group) -> Vec<FileChange> {
+    let mut paths = Vec::<&str>::new();
+    for file in &group.files {
+        if !paths.contains(&file.path.as_str()) {
+            paths.push(&file.path);
+        }
+    }
+    if paths.is_empty() {
+        paths.push(&group.path);
+    }
+    let single = paths.len() == 1;
+    paths
+        .into_iter()
+        .map(|path| {
+            let mut patch = String::new();
+            for part in group
+                .files
+                .iter()
+                .filter(|file| file.path == path)
+                .filter_map(|file| file.patch.as_deref())
+            {
+                if !patch.is_empty() && !patch.ends_with('\n') {
+                    patch.push('\n');
+                }
+                patch.push_str(part);
+            }
+            let lines = |sign: char, header: &str| {
+                patch
+                    .lines()
+                    .filter(|line| line.starts_with(sign) && !line.starts_with(header))
+                    .count() as u64
+            };
+            let (additions, deletions) = if single {
+                (group.additions, group.deletions)
+            } else {
+                (lines('+', "+++ "), lines('-', "--- "))
+            };
+            FileChange {
+                path: path.into(),
+                patch,
+                additions,
+                deletions,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn page(

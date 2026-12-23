@@ -1,6 +1,6 @@
 use crate::{
-    account::{self, Body, note},
-    dialog::{self, Panel},
+    account::{self, Body, note, say},
+    dialog::{self, PANEL, Panel, TEXT, style},
     palette::Command,
     services::{Next, Request},
     session::{App, Modal},
@@ -99,12 +99,49 @@ pub(crate) fn load(app: &App, manage: &mut Manage) -> Request {
 }
 
 pub(crate) fn settle(app: &mut App, devices: Devices) {
-    if let Modal::Service(dialog) = &mut app.modal
-        && let crate::services::Dialog::Manage(manage) = dialog.as_mut()
-    {
-        manage.devices = devices;
-        manage.selected = 0;
-        manage.forgetting = None;
+    let Modal::Service(dialog) = &mut app.modal else {
+        return;
+    };
+    match dialog.as_mut() {
+        crate::services::Dialog::Manage(manage) => {
+            manage.devices = devices;
+            manage.selected = 0;
+            manage.forgetting = None;
+        }
+        crate::services::Dialog::Account(account) => account.devices = devices,
+        _ => {}
+    }
+}
+
+/// The account's machine list for the Account & devices page, once the relay is known.
+pub(crate) fn account_devices(app: &App) -> Option<Request> {
+    relay(app).map(|_| request(app, Act::Load))
+}
+
+pub(crate) fn device_rows(devices: &Devices, body: &mut Vec<Body>) {
+    match devices {
+        Devices::Ready(overview) => {
+            body.push(Body::Field(
+                "Devices",
+                format!("{} registered", overview.devices.len()),
+            ));
+            for device in &overview.devices {
+                let state = match device.state {
+                    DeviceState::Online => "Online",
+                    DeviceState::Offline => "Offline",
+                    DeviceState::Revoked => "Revoked",
+                };
+                body.push(say(
+                    device.display_name().to_owned(),
+                    style(TEXT, PANEL, true),
+                ));
+                body.push(note(format!("Paired device · {state}")));
+            }
+        }
+        Devices::SignedOut => body.push(note("Signed out. The list is not reported.")),
+        Devices::Reading | Devices::Signing => body.push(note("Reading your devices…")),
+        Devices::Failed(message) => body.push(note(format!("Devices unknown: {message}"))),
+        Devices::Unread => body.push(note("Registered devices not reported.")),
     }
 }
 
@@ -177,7 +214,7 @@ fn hostname() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn host(app: &App) -> String {
+pub(crate) fn host(app: &App) -> String {
     if app.remote_runtime {
         return app
             .services
@@ -210,9 +247,9 @@ fn round_trip(app: &App) -> String {
 
 fn overview<'a>(app: &App, manage: &Manage) -> (Vec<Body<'a>>, usize) {
     let mut body = vec![
-        Body::Field("Connection", connection(app).into()),
-        Body::Field("Host", host(app)),
-        Body::Field("Latency", round_trip(app)),
+        note(connection(app)),
+        say(host(app), style(TEXT, PANEL, true)),
+        note(round_trip(app)),
         Body::Gap,
         Body::Heading("Manage"),
     ];
@@ -286,6 +323,22 @@ fn machines<'a>(app: &App, manage: &'a Manage) -> (Vec<Body<'a>>, usize) {
         Devices::Reading => body.push(note("Reading your machines…")),
         Devices::Signing => body.push(note("Finish signing in in the browser…")),
         Devices::Failed(message) => body.push(note(format!("Machines unknown: {message}"))),
+    }
+    if let Devices::Ready(overview) = &manage.devices
+        && let Some(device) = overview.devices.get(manage.selected)
+    {
+        let state = match device.state {
+            DeviceState::Online => "Online",
+            DeviceState::Offline => "Offline",
+            DeviceState::Revoked => "Revoked",
+        };
+        body.push(Body::Gap);
+        body.push(say(
+            device.display_name().to_owned(),
+            style(TEXT, PANEL, true),
+        ));
+        body.push(note(format!("Paired device · {state}")));
+        body.push(note("n rename · x forget · enter open in web"));
     }
     body.push(Body::Gap);
     if !matches!(manage.devices, Devices::Ready(_)) {

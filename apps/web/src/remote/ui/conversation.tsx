@@ -78,6 +78,7 @@ import { groupAssistantParts, summarizeToolGroup } from "./tool-grouping"
 import { workspaceDisplay } from "./workspace-display"
 import "./transcript.css"
 import "./processing-glow.css"
+import { noAnswer, sessionWorking, unansweredID } from "./transcript-rows"
 
 type ToolPartView = Extract<AssistantPart, { kind: "tool" }>
 type AssistantMessageView = Extract<RemoteMessageView, { kind: "assistant" }>
@@ -129,6 +130,10 @@ export function SentContext(props: { readonly references: ReturnType<typeof user
       <div class="evidence-reading__text">{ref.excerpt.trim() ? ref.excerpt : "Excerpt unavailable"}</div>
     </div>}</For>
   </div>}</Show>
+}
+
+export function hasNativeToolDetail(name: string): boolean {
+  return ["read", "edit", "write", "patch", "apply_patch", "todowrite"].includes(name)
 }
 
 export function toolContentKey(block: ToolContentBlock, index: number): string {
@@ -285,7 +290,7 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
   }
   const native = createMemo(() => {
     const part = props.part()
-    if (!expanded() || part.status !== "completed" || !["read", "edit", "patch", "apply_patch", "todowrite"].includes(part.name)) return undefined
+    if (!expanded() || part.status !== "completed" || !hasNativeToolDetail(part.name)) return undefined
     const component = toolComponent(part.name, part.input, part.structured, part.content.flatMap(block => block.kind === "text" ? [block.text] : []).join("\n"))
     return component.kind !== "tool" && (component.rows.length || component.text) ? component : undefined
   })
@@ -549,6 +554,13 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
   const remote = useRemote()
   const nativeCopy = useContext(MarkdownClipboard)
   const selectedView = () => remote.state().view
+  const unanswered = createMemo(() => {
+    const state = remote.state()
+    const view = state.view
+    if (!view) return false
+    const working = sessionWorking(view.status, state.team?.tasks ?? [], state.team?.shells ?? []) || state.sessionStatus?.running.has(view.id) === true
+    return props.message().id === unansweredID(view.messages, working)
+  })
   const sessionDirectory = () => remote.state().selectedSessionInfo?.directory
     ?? remote.state().sessions.find((session) => session.id === remote.state().activeSessionID)?.directory
   const [linkNotice, setLinkNotice] = createSignal<string>()
@@ -777,7 +789,7 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
               const file = () => display().files[Number(key.slice(0, key.indexOf(":")))]!
               return <AttachmentDownload file={file()} />
             }}</For>
-          </> : undefined} receiptLabel={receipt()?.label} receiptTitle={receiptTitle()} receipt={receipt() === undefined ? undefined : <SharedDeliveryStatus state={receipt()!.state} label={receipt()!.label} />} head={<Show when={props.head !== false}><TurnHead><span class="transcript-message__speaker">YCoding</span><Show when={agent() !== "YCoding"}><span class="transcript-message__role">/ {agent()}</span></Show><span class="transcript-message__footer">{turnDetail()}</span></TurnHead></Show>} agent={assistantOf(props.message())?.parts.some((part) => part.kind === "text" && part.text.trim() !== "") ? agent() : undefined} body={<AssistantParts messageID={props.message().id} parts={() => assistantOf(props.message())?.parts ?? []} streaming={() => remote.state().view?.status === "running" && assistantOf(props.message())?.completed === undefined} />} error={<Show when={!props.continued && assistantOf(props.message())?.error}><p class="transcript-message__error" role="status">{assistantOf(props.message())?.error}</p></Show>} fileChanges={<Show when={!props.continued && showFileChanges()}><FileChangeCard files={fileChanges} /></Show>} shellHeader={<><Icon name="terminal" size={16} /><code>{shellOf(props.message())?.command ?? ""}</code><span class="shell__status">{shellStatus(props.message())}</span></>} shellOutput={<ShellOutputSection shellID={shellOf(props.message())?.shellID ?? ""} output={shellOf(props.message())?.output} fetch={shellOf(props.message())?.outputFetch} status={shellStatus(props.message())} />} content={<>
+          </> : undefined} receiptLabel={receipt()?.label} receiptTitle={receiptTitle()} receipt={receipt() === undefined ? undefined : <SharedDeliveryStatus state={receipt()!.state} label={receipt()!.label} />} head={<Show when={props.head !== false}><TurnHead><span class="transcript-message__speaker">YCoding</span><Show when={agent() !== "YCoding"}><span class="transcript-message__role">/ {agent()}</span></Show><span class="transcript-message__footer">{turnDetail()}</span></TurnHead></Show>} agent={assistantOf(props.message())?.parts.some((part) => part.kind === "text" && part.text.trim() !== "") ? agent() : undefined} body={<AssistantParts messageID={props.message().id} parts={() => assistantOf(props.message())?.parts ?? []} streaming={() => remote.state().view?.status === "running" && assistantOf(props.message())?.completed === undefined} />} error={<><Show when={!props.continued && assistantOf(props.message())?.error}><p class="transcript-message__error" role="status">{assistantOf(props.message())?.error}</p></Show><Show when={!props.continued && unanswered()}><p class="transcript-message__footer" role="status">{noAnswer}</p></Show></>} fileChanges={<Show when={!props.continued && showFileChanges()}><FileChangeCard files={fileChanges} /></Show>} shellHeader={<><Icon name="terminal" size={16} /><code>{shellOf(props.message())?.command ?? ""}</code><span class="shell__status">{shellStatus(props.message())}</span></>} shellOutput={<ShellOutputSection shellID={shellOf(props.message())?.shellID ?? ""} output={shellOf(props.message())?.output} fetch={shellOf(props.message())?.outputFetch} status={shellStatus(props.message())} />} content={<>
         <Show when={(kind() === "system" || kind() === "synthetic") && !peer()}>
           <Show when={guardrail()} fallback={
           <Show when={parentAnswer(props.message())} fallback={<Show when={syntheticNotice()} fallback={<Show when={observation()} fallback={<div class="transcript-message__system"><Markdown text={fallbackText()} /></div>}>{(summary) => <details class="transcript-message__observation"><summary>{summary()}</summary><pre tabindex="0">{systemText(props.message())}</pre></details>}</Show>}>

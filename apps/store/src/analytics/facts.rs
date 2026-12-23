@@ -607,15 +607,27 @@ pub enum Retirement {
     Blocked { notice: Option<String> },
 }
 
+pub const HELD_LAG_LIMIT: i64 = 65_536;
+
+fn bounded(covered: i64, held: Option<i64>, high: i64) -> i64 {
+    held.map_or(covered, |held| {
+        covered.min(held.max(high.saturating_sub(HELD_LAG_LIMIT)))
+    })
+}
+
 pub fn retire_batch(
     client: &Client,
     now: i64,
+    held: Option<i64>,
     free: impl FnOnce(&std::path::Path) -> Result<u64, Error>,
 ) -> Result<Retirement, Error> {
     const BATCH: usize = 100;
     {
         let snapshot = client.snapshot()?;
-        let covered = covered_snapshot(&snapshot)?;
+        let high = snapshot
+            .get::<SequenceTable>(&high_water_key())?
+            .map_or(0, |row| row.high_water);
+        let covered = bounded(covered_snapshot(&snapshot)?, held, high);
         if covered <= retained_floor(&snapshot)? || backfilling(&snapshot)? {
             return Ok(Retirement::Idle);
         }
@@ -624,10 +636,10 @@ pub fn retire_batch(
         return Ok(Retirement::Blocked { notice });
     }
     client
-        .submit_background(|tx| {
-            let covered = covered_tx(tx)?;
-            let floor = cursor(tx, RETIRED)?;
+        .submit_background(move |tx| {
             let high = high_water(tx)?;
+            let covered = bounded(covered_tx(tx)?, held, high);
+            let floor = cursor(tx, RETIRED)?;
             if floor > high || covered > high {
                 return Err(Error::Incompatible(
                     "usage fact retirement exceeds high water",
@@ -657,4 +669,49 @@ pub fn retire_batch(
 pub fn rewind(tx: &mut Write<'_>, name: &str) -> Result<(), Error> {
     tx.delete::<CursorTable>(&cursor_key(name))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Metadata, Options, Store, native};
+
+    #[test]
+    fn a_reader_that_stands_still_holds_retirement_only_up_to_the_lag_limit() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([61; 16], 1),
+        )
+        .unwrap();
+        let total = HELD_LAG_LIMIT + 4;
+        let mut appended = 0;
+        while appended < total {
+            let batch = (total - appended).min(2_048);
+            store
+                .submit(move |tx| {
+                    for _ in 0..batch {
+                        append(tx, "analytics.purge", Vec::new(), Change::Purge)?;
+                    }
+                    Ok::<_, Error>(())
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+            appended += batch;
+        }
+        store
+            .submit(move |tx| {
+                advance(tx, crate::usage_cells::CONSUMER, total)?;
+                advance(tx, crate::workspace_view::CONSUMER, total)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let retire = || retire_batch(&store, 1, Some(0), |_| Ok(u64::MAX)).unwrap();
+        assert_eq!(retire(), Retirement::Retired(4));
+        assert_eq!(retire(), Retirement::Idle);
+        assert_eq!(retained_floor(&store.snapshot().unwrap()).unwrap(), 4);
+        store.shutdown().unwrap();
+    }
 }

@@ -965,6 +965,7 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("providerCache", true),
             ("snapshot", true),
             ("files", true),
+            ("snapshotUnavailable", true),
         ],
         "session.step.failed" => &[
             ("sessionID", false),
@@ -979,6 +980,7 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("providerCache", true),
             ("snapshot", true),
             ("files", true),
+            ("snapshotUnavailable", true),
         ],
         "session.text.started" => &[
             ("sessionID", false),
@@ -1518,6 +1520,9 @@ fn validate_event_field(
         ("session.step.started", "snapshot")
         | ("session.step.ended" | "session.step.failed", "snapshot") => {
             validate_as::<crate::snapshot::Id>(value, path)
+        }
+        ("session.step.ended" | "session.step.failed", "snapshotUnavailable") => {
+            validate_as::<crate::LosslessString>(value, path)
         }
         ("session.step.ended" | "session.step.failed", "finish") => {
             validate_as::<crate::llm::FinishReason>(value, path)

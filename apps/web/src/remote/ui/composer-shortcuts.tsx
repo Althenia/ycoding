@@ -26,17 +26,17 @@ export function ComposerShortcuts(props: {
   readonly meetingActive?: boolean
   readonly attach?: () => void
   readonly browse?: (button: HTMLButtonElement) => void
-  readonly disabled?: boolean
   readonly browseDisabled?: boolean
+  readonly disabled?: boolean
 }) {
   const id = createUniqueId()
   const [expanded, setExpanded] = createSignal(false)
   const trigger = triggers[props.screen]
   const destinations = (): readonly Destination[] => {
     if (props.screen === 38) return tools
-    if (props.screen === 34) return [[20, "file", "Artifacts"], [19, "usage", "Rollout scenarios"], [18, "package", "3D assembly"], [7, "folder", "Projects"]]
+    if (props.screen === 34) return [[20, "file", "Artifacts"], [19, "usage", "Rollout scenarios"], [18, "package", "Open 3D example"], [7, "folder", "Projects"]]
     if (props.screen === 36) return [[18, "microphone", "Explore an assembly"], [31, "microphone", "Open Live Control"], props.meetingActive ? [26, "microphone", "Ask about meeting"] : [23, "microphone", "Start a meeting"], [56, "audio-lines", "Voice & audio"], [112, "microphone", "Voice conversation"]]
-    return [props.meetingActive ? [24, "audio-lines", "Open live meeting"] : [23, "audio-lines", "Start a meeting"], [31, "crosshair", "Live Control"], [28, "settings", "Voice & audio"]]
+    return [props.meetingActive ? [24, "audio-lines", "Open live meeting"] : [23, "audio-lines", "Start a meeting"], [31, "pointer", "Live Control"], [28, "settings", "Voice & audio"]]
   }
   const voiceNote = () => {
     const prefs = voicePreferences()
@@ -134,7 +134,7 @@ export function ComposerShortcuts(props: {
       <For each={destinations()}>{item => <button type="button" tabindex="-1" role={props.screen === 38 ? "menuitemcheckbox" : "menuitem"} aria-checked={props.screen === 38 ? props.active === item[0] : undefined} onClick={() => { close(); navigateWorkspace(item[0]) }}>
         <Icon name={item[1]} />{item[2]}<Show when={props.screen === 38 && props.active === item[0]}><Icon name="check" /></Show>
       </button>}</For>
-      <Show when={props.browse}>{browse => <button type="button" tabindex="-1" role="menuitem" disabled={props.browseDisabled} onClick={() => { close(); browse()(button) }}><Icon name="folder" />Browse machine files or folders</button>}</Show>
+      <Show when={props.browse}>{browse => <button type="button" tabindex="-1" role="menuitem" aria-label="Browse machine files or folders" disabled={props.browseDisabled} onClick={() => { close(); browse()(button) }}><Icon name="folder" />Browse machine files or folders</button>}</Show>
     </div>
   </>
 }

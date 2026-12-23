@@ -16,7 +16,7 @@ use ycoding_schema::{JsonValue, LosslessString};
 pub const BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub const ROUTE_ID: &str = "openai-codex-responses";
 pub const WEBSOCKET_ROUTE_ID: &str = "openai-codex-websocket-responses";
-pub const CATALOG_CLIENT_VERSION: &str = "0.163.0-alpha.10.2";
+pub const CATALOG_CLIENT_VERSION: &str = "0.177.4";
 pub const DESKTOP_VERSION: &str = "26.1013.31256";
 pub const CCA_DESKTOP_VERSION: &str = "26.1204.51411";
 pub const ORIGINATOR: &str = "Codex Desktop";
@@ -240,7 +240,7 @@ mod identity_tests {
 
     #[test]
     fn canonical_client_metadata_and_platform_headers_share_one_identity() {
-        assert_eq!(CATALOG_CLIENT_VERSION, "0.163.0-alpha.10.2");
+        assert_eq!(CATALOG_CLIENT_VERSION, "0.177.4");
         assert_eq!(DESKTOP_VERSION, "26.1013.31256");
         assert_eq!(ORIGINATOR, "Codex Desktop");
         let architecture = match std::env::consts::ARCH {

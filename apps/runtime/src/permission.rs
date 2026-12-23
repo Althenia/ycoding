@@ -33,50 +33,50 @@ pub async fn create(
     {
         return Err(failure(Error::Duplicate));
     }
-    let admission = services
-        .permissions
-        .ask(
-            permission::Request {
-                id,
-                session_id: session,
-                action: convert::domain(&payload.action)?,
-                resources: payload
-                    .resources
-                    .items
-                    .iter()
-                    .map(convert::domain)
-                    .collect::<Result<_, _>>()?,
-                save: payload
-                    .save
-                    .map(|save| save.items.iter().map(convert::domain).collect())
-                    .transpose()?,
-                metadata: payload
-                    .metadata
-                    .map(|metadata| {
-                        convert::object_domain(
-                            metadata
-                                .entries
-                                .iter()
-                                .map(|entry| (&entry.key, &entry.value)),
-                        )
-                    })
-                    .transpose()?,
-                source: payload
-                    .source
-                    .map(|source| {
-                        Ok::<_, Failure>(permission::Source::Assistant(AssistantSource {
-                            message_id: convert::identifier(&source.message_id)?,
-                            call_id: convert::domain(&source.call_id)?,
-                        }))
-                    })
-                    .transpose()?,
-                escalation: None,
-                coordination_escalation: None,
-                root_session_id: None,
-                created: None,
-            },
-            payload.agent.as_ref().map(convert::domain).transpose()?,
-        )
+    let permissions = services.permissions.clone();
+    let wanted = permission::Request {
+        id,
+        session_id: session,
+        action: convert::domain(&payload.action)?,
+        resources: payload
+            .resources
+            .items
+            .iter()
+            .map(convert::domain)
+            .collect::<Result<_, _>>()?,
+        save: payload
+            .save
+            .map(|save| save.items.iter().map(convert::domain).collect())
+            .transpose()?,
+        metadata: payload
+            .metadata
+            .map(|metadata| {
+                convert::object_domain(
+                    metadata
+                        .entries
+                        .iter()
+                        .map(|entry| (&entry.key, &entry.value)),
+                )
+            })
+            .transpose()?,
+        source: payload
+            .source
+            .map(|source| {
+                Ok::<_, Failure>(permission::Source::Assistant(AssistantSource {
+                    message_id: convert::identifier(&source.message_id)?,
+                    call_id: convert::domain(&source.call_id)?,
+                }))
+            })
+            .transpose()?,
+        escalation: None,
+        coordination_escalation: None,
+        root_session_id: None,
+        created: None,
+    };
+    let agent = payload.agent.as_ref().map(convert::domain).transpose()?;
+    let admission = ycoding_core::exec::spawn_blocking(move || permissions.ask(wanted, agent))
+        .await
+        .map_err(|_| Failure::Unavailable("Permission admission stopped".into()))?
         .map_err(failure)?;
     Ok(v5::SessionPermissionCreateResult {
         data: v5::SessionPermissionCreateResultData {
@@ -174,19 +174,18 @@ pub async fn reply(
         Ok(v5::PermissionReply::Reject) => "reject",
         Err(_) => return Err(Failure::Invalid("invalid permission reply".into())),
     };
-    services
-        .permissions
-        .reply(
-            &id,
-            permission::Reply::decode(&JsonValue::String(reply.into()))
-                .map_err(|_| Failure::Invalid("invalid permission reply".into()))?,
-            request
-                .payload
-                .message
-                .as_ref()
-                .map(convert::domain)
-                .transpose()?,
-        )
+    let permissions = services.permissions.clone();
+    let settled = permission::Reply::decode(&JsonValue::String(reply.into()))
+        .map_err(|_| Failure::Invalid("invalid permission reply".into()))?;
+    let message = request
+        .payload
+        .message
+        .as_ref()
+        .map(convert::domain)
+        .transpose()?;
+    ycoding_core::exec::spawn_blocking(move || permissions.reply(&id, settled, message))
+        .await
+        .map_err(|_| Failure::Unavailable("Permission reply stopped".into()))?
         .map_err(|error| match error {
             Error::NotFound => missing(&request.params.request_id),
             other => failure(other),

@@ -24,10 +24,12 @@ pub async fn materialize(
 ) -> Result<Materialized, Failure> {
     let core = invocation.core()?;
     let (info, lease) = core.locations.session_async(session).await?;
-    let platform =
-        core.platform.as_ref().ok_or_else(|| {
-            Failure::Unavailable("Location platform resolver is not composed".into())
-        })?(&info.location)
+    let resolver = core
+        .platform
+        .as_ref()
+        .ok_or_else(|| Failure::Unavailable("Location platform resolver is not composed".into()))?;
+    let platform = crate::services::off_core(resolver, &info.location)
+        .await
         .map_err(Failure::Unavailable)?;
     let inputs = files
         .iter()
@@ -153,10 +155,15 @@ async fn catalog(
 ) -> Result<BTreeSet<String>, Failure> {
     let core = invocation.core()?;
     let unavailable = || Failure::Unavailable("Location catalog unavailable".into());
-    let catalogs =
-        core.catalogs.as_ref().ok_or_else(unavailable)?(location).map_err(|_| unavailable())?;
+    let resolver = core.catalogs.as_ref().ok_or_else(unavailable)?;
+    let catalogs = crate::services::off_core(resolver, location)
+        .await
+        .map_err(|_| unavailable())?;
     let reference_snapshot = catalogs.references.snapshot();
-    let mcp = core.mcp.as_ref().ok_or_else(unavailable)?(location).map_err(|_| unavailable())?;
+    let resolver = core.mcp.as_ref().ok_or_else(unavailable)?;
+    let mcp = crate::services::off_core(resolver, location)
+        .await
+        .map_err(|_| unavailable())?;
     let resources = mcp
         .resource_catalog_typed()
         .await

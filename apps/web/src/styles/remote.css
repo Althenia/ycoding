@@ -474,6 +474,7 @@ body:has(.app) {
 
 .sessions-page__layout {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--yc-space-5);
   align-items: start;
   min-inline-size: 0;
@@ -481,6 +482,7 @@ body:has(.app) {
 
 .sessions-page__content {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--yc-space-3);
   min-inline-size: 0;
   padding-inline: 0;
@@ -603,11 +605,6 @@ body:has(.app) {
   inset-inline: 0;
 }
 
-.session-pin { position: relative; display: inline-flex; align-items: center; }
-.session-pin__button { display: grid; place-items: center; inline-size: var(--yc-hit-min); block-size: var(--yc-hit-min); border: 0; border-radius: var(--yc-radius-control); background: transparent; color: var(--yc-ink-secondary); }
-.session-pin__button[aria-pressed="true"] { color: var(--yc-ink); }
-.session-pin__button:disabled { opacity: 0.5; }
-.session-pin__error { position: absolute; inset-block-start: 100%; inset-inline-end: 0; z-index: 2; inline-size: 16rem; padding: var(--yc-space-2); border: var(--yc-border-width) solid var(--yc-line-subtle); border-radius: var(--yc-radius-card); background: var(--yc-plane-recess); color: var(--yc-ink); box-shadow: var(--yc-elevation-float); }
 
 .session-row {
   position: relative;
@@ -1454,26 +1451,20 @@ form .request__actions .button--secondary {
   display: grid;
 }
 
-.sessions-table__head,
+.sessions-table__row:not([data-enter]) {
+  animation: none;
+}
+
 .sessions-table__row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 12rem 7rem var(--yc-hit-min);
+  grid-template-columns: minmax(0, 1fr) max-content;
   align-items: center;
   gap: var(--yc-space-4);
   min-inline-size: 0;
   padding: var(--yc-space-3) var(--yc-space-4);
 }
 
-.sessions-table__head {
-  background: transparent;
-  color: var(--yc-ink-secondary);
-  font-family: var(--yc-font-mono);
-  font-size: var(--yc-size-2xs);
-  font-weight: var(--yc-weight-semibold);
-  letter-spacing: var(--yc-tracking-wide);
-  text-transform: uppercase;
-  box-shadow: inset 0 -1px 0 var(--yc-line-divider);
-}
+
 
 .sessions-table__row {
   position: absolute;
@@ -1483,7 +1474,9 @@ form .request__actions .button--secondary {
   color: inherit;
   text-align: start;
 }
-.sessions-table__status { display:flex; flex-wrap:nowrap; align-items:center; gap:var(--yc-space-1); min-inline-size:0; }
+.sessions-table__heading { display: flex; align-items: center; gap: var(--yc-space-2); min-inline-size: 0; }
+.sessions-table__actions { display: flex; align-items: center; gap: var(--yc-space-2); }
+.sessions-table__actions .button { min-block-size: var(--yc-hit-min); min-inline-size: var(--yc-hit-min); }
 
 .sessions-table__row:focus-within {
   background: var(--yc-plane-hover);
@@ -1495,21 +1488,7 @@ form .request__actions .button--secondary {
   font-weight: var(--yc-weight-semibold);
 }
 
-.sessions-table__select {
-  display: flex;
-  align-items: center;
-  gap: var(--yc-space-2);
-  min-inline-size: var(--yc-hit-min);
-  min-block-size: var(--yc-hit-min);
-  inline-size: 100%;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  font-weight: inherit;
-  text-align: start;
-}
+
 
 .sessions-table__identity {
   display: block;
@@ -1527,18 +1506,11 @@ form .request__actions .button--secondary {
   white-space: nowrap;
 }
 
-.sessions-table__pin { display: flex; align-items: center; justify-content: center; }
 
-.sessions-table__updated {
-  color: var(--yc-ink-secondary);
-  font-family: var(--yc-font-mono);
-  font-size: var(--yc-size-2xs);
-  line-height: var(--yc-leading-2xs);
-}
 
-.sessions-table__updated {
-  white-space: nowrap;
-}
+
+
+
 
 .account-card {
   display: grid;
@@ -1642,16 +1614,11 @@ form .request__actions .button--secondary {
     padding-block-start: var(--yc-space-3);
   }
 
-  .sessions-table__head {
-    display: none;
-  }
-
   .sessions-table {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .sessions-table__title { min-inline-size: 0; }
-  .sessions-table__status { display: inline-flex; align-items: center; flex-wrap: nowrap; gap: var(--yc-space-1); }
 
   .device-table {
     gap: var(--yc-space-2);
@@ -1700,10 +1667,6 @@ form .request__actions .button--secondary {
 }
 
 @media (min-width: 768px) and (max-width: 1023px) {
-  .sessions-table__head {
-    display: none;
-  }
-
   .sessions-table {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1719,18 +1682,6 @@ form .request__actions .button--secondary {
 }
 
 @media (max-width: 1023px) {
-  .sessions-table__row {
-    grid-template-columns: auto minmax(0, 1fr) var(--yc-hit-min);
-    grid-template-areas: "title title pin" "status updated updated";
-    column-gap: var(--yc-space-3);
-    row-gap: var(--yc-space-1);
-  }
-
-  .sessions-table__title { grid-area: title; }
-  .sessions-table__status { grid-area: status; }
-  .sessions-table__updated { grid-area: updated; justify-self: end; }
-  .sessions-table__pin { grid-area: pin; }
-
   .requests .button,
   .settings .button {
     min-block-size: var(--yc-hit-min);
@@ -2276,7 +2227,11 @@ form .request__actions .button--secondary {
 
   .sessions-page__workspace-select { display: block; }
 
-  .app--team-open[data-keyboard-open] { grid-template-rows: auto minmax(min-content, 1fr) minmax(0, 25%); }
+  .app--team-open[data-keyboard-open] { max-block-size: calc(100dvh - var(--yc-keyboard-inset, 0px)); grid-template-rows: auto minmax(min-content, 1fr) minmax(0, 25%); }
+  .app.app--team-open[data-keyboard-open] .composer { margin-block-end: 0; }
+  .app--team-open[data-keyboard-open="short"]:not(:has(.team-control__panel:focus-within)) { grid-template-rows: auto minmax(0, 1fr); grid-template-areas: "header" "workspace"; }
+  .app--team-open[data-keyboard-open="short"]:not(:has(.team-control__panel:focus-within)) .team-control__panel { display: none; }
+  .app--team-open[data-keyboard-open="short"]:has(.team-control__panel:focus-within) { grid-template-rows: auto 0 minmax(0, 1fr); }
 }
 
 @media (pointer: coarse) {
@@ -2510,3 +2465,4 @@ form .request__actions .button--secondary {
 @media (prefers-reduced-motion: reduce) {
   .audio-bar button, .audio-bar button:active { transform: none; }
 }
+.overlay--sessions-sheet .overlay__body, .overlay--workspace-details .overlay__body { padding: 0; }

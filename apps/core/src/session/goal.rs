@@ -229,7 +229,12 @@ impl Service {
         if cancellation.is_cancelled() {
             return Err(Error::Interrupted);
         }
-        let (environment, _lease) = (self.provider)(session).ok_or(Error::ModelUnavailable)?;
+        let provider = self.provider.clone();
+        let target = session.clone();
+        let (environment, _lease) = crate::exec::spawn_blocking(move || provider(&target))
+            .await
+            .map_err(|_| Error::Interrupted)?
+            .ok_or(Error::ModelUnavailable)?;
         if environment.location != session.location {
             return Err(Error::ModelUnavailable);
         }

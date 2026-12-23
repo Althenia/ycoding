@@ -36,6 +36,12 @@ fn main() -> ExitCode {
             EXIT_FAILURE
         });
     }
+    if let [argument, marker] = args.as_slice()
+        && argument == ycoding_core::platform::keep_awake::LID_GUARD_ARGUMENT
+    {
+        ycoding_core::platform::keep_awake::run_lid_guard(std::path::Path::new(marker));
+        return ExitCode::from(EXIT_OK);
+    }
     let (args, data, cleanup) = match parent_descriptors(args) {
         Ok(arguments) => arguments,
         Err(error) => {
@@ -90,6 +96,16 @@ fn main() -> ExitCode {
         }
         Parsed::HarnessReport(path) => match harness_report::run(&path) {
             Ok(()) => ExitCode::from(EXIT_OK),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(EXIT_FAILURE)
+            }
+        },
+        Parsed::HarnessLessons { roots, restore } => match harness_lessons(&roots, restore) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::from(EXIT_OK)
+            }
             Err(error) => {
                 eprintln!("{error}");
                 ExitCode::from(EXIT_FAILURE)
@@ -182,6 +198,45 @@ fn initialize_plugin(
     _: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     Err("native Rust plugin initialization is unavailable on this platform".into())
+}
+
+fn harness_lessons(
+    roots: &ycoding_core::resources::config::Roots,
+    restore: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use ycoding_core::harness::{Ledger, repositories};
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    let mut sections = Vec::new();
+    for directory in repositories(&roots.data)? {
+        let ledger = Ledger::new(&directory);
+        let repository = directory
+            .parent()
+            .and_then(std::path::Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if restore {
+            let restored = ledger.restore()?;
+            if restored > 0 {
+                sections.push(format!(
+                    "{repository}: {restored} earlier lesson files restored"
+                ));
+            }
+        } else {
+            sections.push(format!("{repository}\n{}", ledger.status()?.report(now)));
+        }
+    }
+    Ok(if sections.is_empty() {
+        if restore {
+            "there are no archived lesson files".into()
+        } else {
+            "no harness lessons are stored".into()
+        }
+    } else {
+        sections.join("\n\n")
+    })
 }
 
 #[cfg(target_os = "linux")]

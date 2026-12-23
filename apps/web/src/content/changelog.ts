@@ -22,6 +22,274 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.4.4",
+    date: "2026-12-23",
+    title: "Untested pre-release: fixes for dropped connections, long histories and Undo, and more of the new design",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "GPT-6.3 Astra and Astra Fast offer a `persistent` variant, as Codex does, unless your ChatGPT account's model list leaves it out: the model keeps working on a long task, by default with a 24-hour deadline renewed every 12 hours. It can run for hours and use much more quota, and is used only when you select it.",
+      },
+      {
+        tag: "Added",
+        text: "The terminal opens New chat location, Manage session, Side chats and Set goal as full pages. Side chats has a Message box for the selected chat.",
+      },
+      {
+        tag: "Added",
+        text: "Terminal Compare revisions switches between Captured, Working and Branch changes, and between Split and Unified views.",
+      },
+      {
+        tag: "Added",
+        text: "Terminal Appearance adds an accent colour and the panel position.",
+      },
+      {
+        tag: "Added",
+        text: "Terminal Account & devices lists each registered machine as Online, Offline or Revoked, or says why the list is unknown.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop adds full pages for side chats, goals and the other Session tools, with the Session tools listed beside them.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop settings show and change the machine's default agent.",
+      },
+      {
+        tag: "Added",
+        text: "Usage task rows show how long each task has run and which Session started it.",
+      },
+      {
+        tag: "Added",
+        text: "Any Session, subagents included, can set, change, stop and clear its own goal.",
+      },
+      {
+        tag: "Added",
+        text: "`ycoding-runtime harness status` shows Harness² lessons, how often matching ones were shown or held back and the failure then returned, the estimated tokens used and the last error.",
+      },
+      {
+        tag: "Added",
+        text: "A failing tool, or a file being read or edited, brings in the memory recorded for that error or path, once per Session.",
+      },
+      {
+        tag: "Added",
+        text: "Cue & Recall in the terminal and Mac app says why something was shown, or why nothing was.",
+      },
+      {
+        tag: "Added",
+        text: "Memory status says when the optional embedding model is missing and how to install it.",
+      },
+      {
+        tag: "Changed",
+        text: "ChatGPT connections now identify as Codex client version 0.177.4 when they list models and send requests.",
+      },
+      {
+        tag: "Changed",
+        text: "The terminal and Desktop move closer to the new design: page headers and lists, Project pages, management pages, Usage, the meeting and voice pages and the start screen.",
+      },
+      {
+        tag: "Changed",
+        text: "From 100 columns, the terminal Board shows Conversation, Working result and Saved side by side.",
+      },
+      {
+        tag: "Changed",
+        text: "Long histories of Cue & Recall receipts keep the newest 20,000 rows.",
+      },
+      {
+        tag: "Changed",
+        text: "Harness², when turned on, now learns only from what happened, such as a tool call that failed and later worked or your correction, and makes no model call before or during a run.",
+      },
+      {
+        tag: "Changed",
+        text: "A Harness² lesson is used only after its failure is seen again, then shown when that failure or file comes up. One match in five is held back on purpose to measure whether it helps.",
+      },
+      {
+        tag: "Changed",
+        text: "Lessons saved by earlier versions are kept unchanged but used only once learned again. `ycoding-runtime harness restore` copies the old files back.",
+      },
+      {
+        tag: "Changed",
+        text: "Earlier Harness² limits such as `max_tokens` and `ceiling` still load and no longer do anything.",
+      },
+      {
+        tag: "Changed",
+        text: "A short prompt can recall on one distinctive word; an automatic skill now needs stronger evidence, at most one new per prompt.",
+      },
+      {
+        tag: "Changed",
+        text: "Memories have their own 768-token allowance beside 2,048 for skills, at most 2,816 together.",
+      },
+      {
+        tag: "Fixed",
+        text: "A long Cue & Recall history no longer freezes the terminal or makes a Session's history fail to load.",
+      },
+      {
+        tag: "Fixed",
+        text: "Remote connections should drop less often. In five full browser checks of an earlier build of this release's runtime against today's hosted Web app and relay, run as local copies on one Mac, the connection never dropped. 0.4.3 dropped 3.4 times per run on average across 13 runs.",
+      },
+      {
+        tag: "Fixed",
+        text: "A usage database failure or a full disk no longer ends the service. Usage then says since when its figures stopped, until the service restarts.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, the Live Control pill keeps its Stop button after you pause, cut a step, resume or send an instruction, and when the status can't be read.",
+      },
+      {
+        tag: "Fixed",
+        text: "Changes you see for a Session include files the agent created or replaced with its `write` tool.",
+      },
+      {
+        tag: "Fixed",
+        text: "After you restart the service while a subagent's command is running, the service waits for the old process to end and then recovers that task.",
+      },
+      {
+        tag: "Fixed",
+        text: "A shell that ended together with its stopped agent is shown as stopped in the terminal.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal, Undo while the Board is open shows the `Revert staged` notice.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal, a message that steers a running turn from the Board is shown on the Board.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal diff viewer, pressing `y` confirms what was copied.",
+      },
+      {
+        tag: "Fixed",
+        text: "Removing or deleting a Session in a Project is now refused only while its work is running. The refusal names that work, and Stop and remove ends it.",
+      },
+      {
+        tag: "Fixed",
+        text: "A message you send now ends with an answer or with the reason it failed. A silent or cut-off reply is asked for again up to three times.",
+      },
+      {
+        tag: "Fixed",
+        text: "Undo now restores files when Git's default object format differs from the project's, instead of reporting success and changing nothing.",
+      },
+      {
+        tag: "Fixed",
+        text: "Undo keeps files you edited after the turn, and large files it could not save, and lists every file it did not restore.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal, Undo still works when it cannot check for edits since the turn, and keeps edited files.",
+      },
+      {
+        tag: "Fixed",
+        text: "A custom model with no declared context or output limit is now sent instead of refused.",
+      },
+      {
+        tag: "Fixed",
+        text: "The terminal and Desktop name the model your next message will use, also when the agent has its own model.",
+      },
+      {
+        tag: "Fixed",
+        text: "A setting or account changed while the service reloads a workspace now takes effect.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, a Session stays usable while a long Cue & Recall history is still being read.",
+      },
+      {
+        tag: "Fixed",
+        text: "On a busy machine the service waits longer, up to 5 minutes, before it takes slow work for stuck and stops itself.",
+      },
+      {
+        tag: "Fixed",
+        text: "Automatic recall no longer skips long prompts: over 1,024 characters they are split and searched.",
+      },
+      {
+        tag: "Fixed",
+        text: "Keep awake now also covers a closed lid on external power; on battery macOS may still sleep.",
+      },
+      {
+        tag: "Fixed",
+        text: "Undo restores files in a Git worktree or second clone after YCoding restarts, and in a Git repository that has no commit yet, instead of reporting success and restoring nothing; that checkout's `AGENTS.md` is read again.",
+      },
+      {
+        tag: "Fixed",
+        text: "A removed project folder no longer makes settings and account changes fail.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, when your reply to a form is refused, you see why, your typed values stay, and you can send again or cancel.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal, the Board's Saved column keeps its text above the Files link, and counts what does not fit.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, Ctrl+C doesn't quit the app although Help lists it, and `ctrl+x q` doesn't quit inside a Session.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, if joining a Google Meet from a link fails, the Meeting chat doesn't say so. `/meetings` shows only `Outcome unknown · check the room before acting again`, without the reason. Nothing claims you joined.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, if no answer to your choice on a permission request arrives within 5 seconds, it says `The earlier decision was not recorded. Choose again.` and the request stays open. Nothing is allowed by it.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In Desktop, `Manage` on a Session that isn't selected opens with an empty title box. Select the Session first.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: The redesign isn't finished: button names, controls and details still differ from the planned design.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: On one Mac running 0.4.3, the service stopped at 14:53, 16:50 and 20:17 local time on 23 December. The causes are not known. In one 2.5-minute load comparison neither 0.4.3 nor a 0.4.4 test build froze; this does not show the freeze is fixed.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: MCP servers can't ask you for input. YCoding answers such a request with an error.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Mac app, the recall page of a very long history can say it is still loading and also that older rows are not listed.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Mac app, VoiceOver can miss a control in the goal dialog.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: With Dots on (it is off by default), a Dots call to a Session that isn't loaded can hold up the service for several seconds on a busy Mac. Open that Session first, or turn Dots off. Found by reading the code, not reproduced; 0.4.3 has the same code.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: This build was not tested before publishing: no automated test run, no upgrade or rollback run, and no page check on this exact build.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: On the test build before it, 28 core tests failed and most of the core tests had not run. The fixes for 7 of those failures are in this release, untested.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: The store format is the same as in 0.4.2 and 0.4.3, judged by reading the code. Back up or stay on your version if you can't risk a fault.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Redesigned pages were checked on earlier builds, and the checks were not finished. Terminal, 140 pages: 30 passed, 29 can't be tried here, 19 failed with no app fault proven, 62 have no result. Mac app, 135 pages: 12 passed, 123 still open, no app fault confirmed. Web app, 135 pages: 85 behaved as expected, 13 failed a check still being sorted out, 37 were not checked.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Keep awake with the lid closed: only closing a real lid proves it, and that was not done for this release.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: The sound and microphone paths of voice and meetings were not run on a real device.",
+      },
+    ],
+  },
+  {
     version: "0.4.3",
     date: "2026-12-23",
     title: "Auto model selection, new terminal pages, and Desktop design updates",
@@ -185,7 +453,11 @@ export const RELEASES: readonly ReleaseEntry[] = [
       },
       {
         tag: "Changed",
-        text: "Known problem: The connection to the hosted Web app can drop. In one browser check of each version it dropped 10 times on 0.4.3 and twice on 0.4.2. 0.4.3 reconnected by itself and every step passed.",
+        text: "Known problem: The connection to the hosted Web app can drop. Across full browser checks it dropped 3.4 times per run on average on 0.4.3 (13 runs) and 3.8 times on 0.4.2 (10 runs), and 0.4.3 reconnected by itself. After a reload the model list can stay empty with `Catalog: agent-lost`. In the full browser check this happened in 1 of 13 runs on 0.4.3 and 0 of 10 on 0.4.2. In a shorter test that only switches the model and reloads, it happened in 0 of 21 tries on 0.4.3 and 0 of 16 on 0.4.2. These counts are too few to tell whether it is new in 0.4.3.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Mac app, the Live Control pill and its Stop button can disappear after you pause, cut a step, resume or send an instruction. To stop Mac control then, press Stop on the separate floating pill that Mac control shows on your screen, press Escape twice (Work with me or Show me), or use the web page or the terminal; for Chrome, use Stop control in the extension. Also in 0.4.2.",
       },
       {
         tag: "Changed",

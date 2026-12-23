@@ -531,6 +531,8 @@ fn team_inspects_without_opening_and_only_opens_the_selected_child(cx: &mut Test
     );
     assert!(cx.debug_bounds("team-table-columns").is_some());
     assert!(cx.debug_bounds("team-selected-ses_first").is_some());
+    let more = cx.debug_bounds("team-options").unwrap().center();
+    cx.simulate_click(more, Default::default());
     let grid = cx.debug_bounds("team-layout-grid").unwrap().center();
     cx.simulate_click(grid, Default::default());
     assert!(cx.debug_bounds("team-table-columns").is_none());
@@ -870,6 +872,10 @@ fn workspaces_list_selects_a_directory_and_shows_its_project_working_copies(
     assert!(cx.debug_bounds("workspace-add-folder").is_some());
     assert!(cx.debug_bounds("workspace-new-chat").is_some());
     assert!(cx.debug_bounds("workspace-new-project").is_some());
+    assert!(cx.debug_bounds("workspace-refresh").is_none());
+    assert!(cx.debug_bounds("workspace-details-toggle").is_none());
+    let more = cx.debug_bounds("workspace-more").unwrap();
+    cx.simulate_click(more.center(), Default::default());
     assert!(cx.debug_bounds("workspace-refresh").is_some());
 
     let toggle = cx
@@ -936,6 +942,7 @@ fn workspaces_actions_lead_with_a_filled_new_chat_and_each_invokes(cx: &mut Test
                 gpui_view::WorkspaceActions {
                     add_folder: Some(Rc::new(move || *add_folders.borrow_mut() += 1)),
                     new_chat: Some(Rc::new(move |dir| new_chats.borrow_mut().push(dir))),
+                    new_chat_location: false,
                     open_screen: Some(Rc::new(move |id| screens.borrow_mut().push(id))),
                 },
                 ycoding_desktop::presentation::shell_palette("dark", true),
@@ -995,6 +1002,8 @@ fn workspaces_actions_lead_with_a_filled_new_chat_and_each_invokes(cx: &mut Test
     });
     cx.simulate_resize(gpui::size(px(1280.), px(840.)));
     let palette = ycoding_desktop::presentation::shell_palette("dark", true);
+    let more = cx.debug_bounds("workspace-more").unwrap();
+    cx.simulate_click(more.center(), Default::default());
     let buttons = [
         "workspace-new-chat",
         "workspace-add-folder",

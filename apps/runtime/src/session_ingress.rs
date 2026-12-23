@@ -50,7 +50,7 @@ async fn services(
 > {
     let core = invocation.core()?;
     let (_, location) = core.locations.session_async(id).await?;
-    let (catalogs, services) = core.session_services(&location)?;
+    let (catalogs, services) = core.session_services(&location).await?;
     Ok((location, catalogs, services))
 }
 
@@ -131,10 +131,12 @@ async fn command(
     let commands = catalogs.commands.snapshot();
     let payload = request.payload;
     let command = convert::domain(&payload.command)?;
-    let platform = core.platform.as_ref().ok_or_else(|| {
+    let resolver = core.platform.as_ref().ok_or_else(|| {
         Failure::Unavailable("Location platform services are not composed".into())
-    })?(services.runner.location())
-    .map_err(Failure::Unavailable)?;
+    })?;
+    let platform = crate::services::off_core(resolver, services.runner.location())
+        .await
+        .map_err(Failure::Unavailable)?;
     if platform.shell.directory()
         != std::path::Path::new(convert::readable(location.info.directory.as_lossless()).as_str())
     {
@@ -143,13 +145,18 @@ async fn command(
         ));
     }
     let event_id = ids::event_id().map_err(|error| Failure::Unavailable(error.to_string()))?;
-    let mcp = core
+    let mcp = match core
         .mcp
         .as_ref()
         .filter(|_| commands.get(&command).is_none())
-        .map(|resolver| resolver(&location.info))
-        .transpose()
-        .map_err(Failure::Unavailable)?;
+    {
+        Some(resolver) => Some(
+            crate::services::off_core(resolver, &location.info)
+                .await
+                .map_err(Failure::Unavailable)?,
+        ),
+        None => None,
+    };
     let message_id = payload
         .id
         .as_ref()
@@ -242,10 +249,12 @@ async fn shell(
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
     let (location, _, services) = services(&invocation, &id).await?;
-    let platform = core.platform.as_ref().ok_or_else(|| {
+    let resolver = core.platform.as_ref().ok_or_else(|| {
         Failure::Unavailable("Location platform services are not composed".into())
-    })?(services.runner.location())
-    .map_err(Failure::Unavailable)?;
+    })?;
+    let platform = crate::services::off_core(resolver, services.runner.location())
+        .await
+        .map_err(Failure::Unavailable)?;
     if platform.shell.directory()
         != std::path::Path::new(convert::readable(location.info.directory.as_lossless()).as_str())
     {
@@ -849,10 +858,12 @@ async fn launch(
     )
     .await
     .map_err(crate::session_subagent::failure)?;
-    let platform = core.platform.as_ref().ok_or_else(|| {
+    let resolver = core.platform.as_ref().ok_or_else(|| {
         Failure::Unavailable("Location platform services are not composed".into())
-    })?(services.runner.location())
-    .map_err(Failure::Unavailable)?;
+    })?;
+    let platform = crate::services::off_core(resolver, services.runner.location())
+        .await
+        .map_err(Failure::Unavailable)?;
     let task = core
         .orchestration
         .launch(orchestration::LaunchInput {

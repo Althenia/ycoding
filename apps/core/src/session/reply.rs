@@ -132,7 +132,15 @@ pub async fn stage_regeneration(
         return Err(Error::MessageNotFound);
     };
     drop(snapshot);
-    revert::stage_idle(service, runs, snapshots, session_id, &prompt.id, true, now).await?;
+    match revert::stage_idle(service, runs, snapshots, session_id, &prompt.id, true, now).await {
+        Err(revert::Error::Unrestorable { .. } | revert::Error::NoSnapshot { .. }) => {
+            revert::stage_idle(service, runs, snapshots, session_id, &prompt.id, false, now)
+                .await?;
+        }
+        staged => {
+            staged?;
+        }
+    }
     Ok(Regeneration {
         prompt: prompt.id,
         data: session_pending::UserData {

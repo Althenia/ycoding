@@ -44,8 +44,10 @@ pub enum InputCommand {
 }
 
 type Handler = Rc<dyn Fn(InputEvent) -> bool>;
+type EscapeWatcher = Rc<dyn Fn(Option<u64>)>;
 thread_local! {
     static HANDLERS: RefCell<HashMap<usize, Handler>> = RefCell::new(HashMap::new());
+    static ESCAPE_WATCHER: RefCell<Option<EscapeWatcher>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,6 +112,70 @@ unsafe extern "C" {
     fn pthread_main_np() -> i32;
 }
 
+pub(crate) fn watch_field_escape(watcher: EscapeWatcher) {
+    ESCAPE_WATCHER.with(|slot| *slot.borrow_mut() = Some(watcher));
+}
+
+pub(crate) fn window_escape_is_spent() -> bool {
+    if unsafe { pthread_main_np() } != 1 {
+        return false;
+    }
+    let application: *mut AnyObject =
+        unsafe { msg_send![class!(NSApplication), sharedApplication] };
+    let window: *mut AnyObject = unsafe { msg_send![application, keyWindow] };
+    let responder: *mut AnyObject = if window.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { msg_send![window, firstResponder] }
+    };
+    let composing = !responder.is_null() && {
+        let answers: Bool =
+            unsafe { msg_send![responder, respondsToSelector: sel!(hasMarkedText)] };
+        answers.as_bool() && {
+            let marked: Bool = unsafe { msg_send![responder, hasMarkedText] };
+            marked.as_bool()
+        }
+    };
+    composing || repeated_key_press()
+}
+
+pub(crate) fn current_key_press() -> Option<u64> {
+    if unsafe { pthread_main_np() } != 1 {
+        return None;
+    }
+    let application: *mut AnyObject =
+        unsafe { msg_send![class!(NSApplication), sharedApplication] };
+    let current: *mut AnyObject = unsafe { msg_send![application, currentEvent] };
+    if current.is_null() {
+        return None;
+    }
+    let kind: usize = unsafe { msg_send![current, type] };
+    (kind == 10).then(|| {
+        let timestamp: f64 = unsafe { msg_send![current, timestamp] };
+        timestamp.to_bits()
+    })
+}
+
+fn repeated_key_press() -> bool {
+    let application: *mut AnyObject =
+        unsafe { msg_send![class!(NSApplication), sharedApplication] };
+    let current: *mut AnyObject = unsafe { msg_send![application, currentEvent] };
+    if current.is_null() {
+        return false;
+    }
+    let kind: usize = unsafe { msg_send![current, type] };
+    kind == 10 && {
+        let repeated: Bool = unsafe { msg_send![current, isARepeat] };
+        repeated.as_bool()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn press_field_escape(composing: bool, repeated: bool, press: Option<u64>) -> bool {
+    HANDLERS.with(|handlers| handlers.borrow_mut().insert(1, Rc::new(|_| true)));
+    perform(1, sel!(cancelOperation:), composing, 0, repeated, press).as_bool()
+}
+
 extern "C" fn changed(_: &AnyObject, _: Sel, notification: *mut AnyObject) {
     let editor: *mut AnyObject = unsafe { msg_send![notification, object] };
     let Some(editor) = (unsafe { editor.as_ref() }) else {
@@ -147,7 +213,33 @@ extern "C" fn command(_: &AnyObject, _: Sel, editor: *mut AnyObject, selector: S
         return Bool::NO;
     }
     let marked: Bool = unsafe { msg_send![editor, hasMarkedText] };
-    if marked.as_bool() {
+    let application: *mut AnyObject =
+        unsafe { msg_send![class!(NSApplication), sharedApplication] };
+    let current: *mut AnyObject = unsafe { msg_send![application, currentEvent] };
+    let flags: usize = if current.is_null() {
+        0
+    } else {
+        unsafe { msg_send![current, modifierFlags] }
+    };
+    perform(
+        editor as usize,
+        selector,
+        marked.as_bool(),
+        flags,
+        repeated_key_press(),
+        current_key_press(),
+    )
+}
+
+fn perform(
+    editor: usize,
+    selector: Sel,
+    composing: bool,
+    flags: usize,
+    repeated: bool,
+    press: Option<u64>,
+) -> Bool {
+    if composing {
         return Bool::NO;
     }
     let key = if selector == sel!(insertNewline:) {
@@ -169,16 +261,15 @@ extern "C" fn command(_: &AnyObject, _: Sel, editor: *mut AnyObject, selector: S
     } else {
         return Bool::NO;
     };
-    let application: *mut AnyObject =
-        unsafe { msg_send![class!(NSApplication), sharedApplication] };
-    let current: *mut AnyObject = unsafe { msg_send![application, currentEvent] };
-    let flags: usize = if current.is_null() {
-        0
-    } else {
-        unsafe { msg_send![current, modifierFlags] }
-    };
-    let handler = HANDLERS.with(|handlers| handlers.borrow().get(&(editor as usize)).cloned());
+    let handler = HANDLERS.with(|handlers| handlers.borrow().get(&editor).cloned());
     let plain_escape = key == InputCommand::Escape && flags & (0xf << 17) == 0;
+    if plain_escape
+        && !repeated
+        && handler.is_some()
+        && let Some(watcher) = ESCAPE_WATCHER.with(|slot| slot.borrow().clone())
+    {
+        watcher(press);
+    }
     Bool::new(handler.is_some_and(|handler| {
         handler(InputEvent::Command {
             command: key,
@@ -782,6 +873,7 @@ impl Input {
             &self.label,
             self.native.clone().into_element().tab_stop(true),
         )
+        .aria_value(self.text())
     }
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.native.focus_handle(cx)
@@ -844,6 +936,39 @@ impl Input {
         }
     }
 
+    #[cfg(feature = "visual-fixture")]
+    pub(crate) fn label(&self) -> &str {
+        &self.label
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    pub(crate) fn type_for_fixture(&self, text: &str) -> Result<(), String> {
+        let editable: Bool = unsafe { msg_send![&*self.editor, isEditable] };
+        if !editable.as_bool() {
+            return Err(format!("`{}` is not editable", self.label));
+        }
+        let before = self.text();
+        let value = native_string(text);
+        let range = NativeRange {
+            location: isize::MAX as usize,
+            length: 0,
+        };
+        unsafe {
+            let _: () = msg_send![&*self.editor, insertText: &*value, replacementRange: range];
+        }
+        if !text.is_empty() && self.text() == before {
+            return Err(format!("`{}` did not take the text", self.label));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    pub(crate) fn command_for_fixture(&self, command: Sel) {
+        unsafe {
+            let _: () = msg_send![&*self.editor, doCommandBySelector: command];
+        }
+    }
+
     #[doc(hidden)]
     pub fn is_native_first_responder(&self) -> bool {
         let window = self.native_window().cast::<AnyObject>();
@@ -901,6 +1026,9 @@ impl Input {
         unsafe {
             let _: () = msg_send![&*self.editor, setString: &*text];
             let _: () = msg_send![&*self.editor, setFont: &*self.font];
+        }
+        if self.inked.take().is_some() {
+            self.apply_ink();
         }
         true
     }

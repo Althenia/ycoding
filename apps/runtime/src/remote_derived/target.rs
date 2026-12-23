@@ -77,13 +77,6 @@ pub async fn authorize_outside_read(
         .map_err(|_| error(12, "Access outside the Session directory was denied"))
 }
 
-pub fn verify(
-    core: &Core,
-    id: &session::Id,
-) -> Result<(session::Info, Arc<LocationServices>), Failure> {
-    verify_placement(core, id, false)
-}
-
 pub async fn verify_async(
     core: &Core,
     id: &session::Id,
@@ -121,7 +114,7 @@ pub(crate) async fn verify_loaded(
 ) -> Result<(session::Info, Arc<LocationServices>), Failure> {
     let core = core.clone();
     let id = id.clone();
-    spawn_read_blocking(move || verify_placement(&core, &id, true))
+    spawn_read_blocking(move || verify_placement(&core, &id))
         .await
         .map_err(|_| error(10, "Session placement check failed"))?
 }
@@ -308,15 +301,11 @@ fn usage_loaded(
 fn verify_placement(
     core: &Core,
     id: &session::Id,
-    loaded: bool,
 ) -> Result<(session::Info, Arc<LocationServices>), Failure> {
     if !living(core, id)? {
         return Err(error(5, "Session is deleted"));
     }
-    let placement = || {
-        if !loaded {
-            return core.locations.session(id);
-        }
+    let placement = || -> Result<(session::Info, Arc<LocationServices>), Failure> {
         let info = recorded_session(core, id)?;
         let services = core.locations.loaded_location(
             info.location.directory.as_lossless(),
@@ -639,10 +628,6 @@ pub(crate) async fn workspace_lookup_async(
     .map_err(|_| error(10, "Workspace placement check failed"))
 }
 
-pub fn workspace(core: &Core, id: &LosslessString) -> Result<Arc<LocationServices>, Failure> {
-    workspace_placement(core, id, false)
-}
-
 pub async fn workspace_async(core: &Core, id: &LosslessString) -> Result<Workspace, Failure> {
     let candidate = workspace_lookup_async(core, id, false)
         .await?
@@ -663,13 +648,6 @@ pub async fn activate_workspace_async(
         .map_err(|_| error(1, "Workspace is unavailable"))?;
     assert_workspace_placement(&candidate, &services)?;
     Ok(services)
-}
-
-pub(crate) fn workspace_loaded(
-    core: &Core,
-    id: &LosslessString,
-) -> Result<Arc<LocationServices>, Failure> {
-    workspace_placement(core, id, true)
 }
 
 pub(crate) fn prepare_workspace_usage(
@@ -703,20 +681,15 @@ fn workspace_reference(core: &Core, id: &LosslessString) -> Result<Workspace, Fa
         .ok_or_else(|| error(1, "Workspace is unavailable"))
 }
 
-fn workspace_placement(
+pub(crate) fn workspace_loaded(
     core: &Core,
     id: &LosslessString,
-    loaded: bool,
 ) -> Result<Arc<LocationServices>, Failure> {
     let candidate = workspace_reference(core, id)?;
-    let services = if loaded {
-        core.locations
-            .loaded_location(&candidate.directory, candidate.workspace.as_ref())
-    } else {
-        core.locations
-            .location(&candidate.directory, candidate.workspace.as_ref())
-    }
-    .map_err(|_| error(1, "Workspace is unavailable"))?;
+    let services = core
+        .locations
+        .loaded_location(&candidate.directory, candidate.workspace.as_ref())
+        .map_err(|_| error(1, "Workspace is unavailable"))?;
     assert_workspace_placement(&candidate, &services)?;
     Ok(services)
 }

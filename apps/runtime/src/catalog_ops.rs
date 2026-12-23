@@ -42,7 +42,8 @@ async fn services(
         invocation.core()?.catalogs.as_ref().ok_or_else(|| {
             Failure::Unavailable("Location catalog services are not ready".into())
         })?;
-    let services = resolver(&location)
+    let services = crate::services::off_core(resolver, &location)
+        .await
         .map_err(|_| Failure::Unavailable("Location catalog services are unavailable".into()))?;
     let scope = ycoding_core::ycoding_schema::location::Ref {
         directory: location.directory.clone(),
@@ -429,7 +430,7 @@ async fn command_list(
         items.push(catalog_convert::command(info)?);
     }
     if let Some(resolver) = invocation.core()?.mcp.as_ref()
-        && let Ok(mcp) = resolver(&location)
+        && let Ok(mcp) = crate::services::off_core(resolver, &location).await
     {
         let scope = location::Ref {
             directory: location.directory.clone(),

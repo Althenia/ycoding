@@ -33,13 +33,13 @@ afterAll(async () => {
   if (server) await server.exited
 })
 
-test("an invite fragment is hidden immediately and is redeemed only by Accept invite", async () => {
+test("an invite fragment is hidden immediately and is redeemed only by Accept invitation", async () => {
   const page = await browser.openPage()
   try {
     await page.navigate(`${origin}/remote/invite#${"A".repeat(43)}`)
     expect(await page.evaluate(`location.hash`)).toBe("")
-    expect(await page.evaluate(`document.querySelector('h1')?.textContent`)).toBe("You're invited to YCoding Remote")
-    expect(await page.evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent?.includes('Accept invite'))?.textContent`)).toContain("Accept invite")
+    expect(await page.evaluate(`document.querySelector('h1')?.textContent`)).toBe("Join YCoding Remote")
+    expect(await page.evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent?.includes('Accept invitation'))?.textContent`)).toContain("Accept invitation")
   } finally { await page.close() }
 }, 30_000)
 
@@ -69,7 +69,7 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
       })()`)
       await page.navigate(`${origin}/remote/invite#${"A".repeat(43)}`)
       expect(await page.evaluate(`window.__inviteCalls.length`)).toBe(0)
-      await page.evaluate(`([...document.querySelectorAll('button')].find(button => button.textContent?.includes('Accept invite')))?.click()`)
+      await page.evaluate(`([...document.querySelectorAll('button')].find(button => button.textContent?.includes('Accept invitation')))?.click()`)
       const accepted = await page.evaluate(`(async () => {
         for (let i = 0; i < 50 && !document.querySelector('#new-access-key'); i++) await new Promise(resolve => setTimeout(resolve, 50));
         return { hash: location.hash, calls: window.__inviteCalls, key: document.querySelector('#new-access-key')?.value ?? '',
@@ -96,7 +96,7 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
       expect(await page.evaluate(`Boolean(document.querySelector('a[href="/remote"]'))`)).toBe(true)
       await page.evaluate(`sessionStorage.setItem('invite-invalid', '1')`)
       await page.navigate(`${origin}/remote/invite#${"B".repeat(43)}`)
-      await page.evaluate(`([...document.querySelectorAll('button')].find(button => button.textContent?.includes('Accept invite')))?.click()`)
+      await page.evaluate(`([...document.querySelectorAll('button')].find(button => button.textContent?.includes('Accept invitation')))?.click()`)
       expect(await page.evaluate(`(async () => {
         for (let i = 0; i < 50 && !document.querySelector('[role="alert"]'); i++) await new Promise(resolve => setTimeout(resolve, 50));
         return document.querySelector('[role="alert"]')?.textContent;
@@ -106,7 +106,7 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
       const form = await page.evaluate(`(async () => {
         for (let i = 0; i < 50 && !document.querySelector('#remote-access-key'); i++) await new Promise(resolve => setTimeout(resolve, 50));
         const input = document.querySelector('#remote-access-key');
-        return { google: [...document.querySelectorAll('button')].some(button => button.textContent?.includes('Continue with Google')),
+        return { google: [...document.querySelectorAll('button')].some(button => button.textContent?.includes('Continue in browser')),
           autocomplete: input?.getAttribute('autocomplete') ?? null, spellcheck: input?.spellcheck ?? true,
           autocapitalize: input?.getAttribute('autocapitalize') ?? null };
       })()`)
@@ -149,7 +149,7 @@ for (const width of [375, 390, 1440]) for (const theme of ["light", "dark"] as c
         const stage = document.querySelector('[data-invite-stage]');
         const card = document.querySelector('[data-invite-card].sign-in__panel');
         const details = [...document.querySelectorAll('.invite__detail')].map(row => [row.querySelector('dt')?.textContent?.trim() ?? '', row.querySelector('dd')?.textContent?.trim() ?? '']);
-        const accept = [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Accept invite');
+        const accept = [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Accept invitation');
         const decline = [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Decline');
         const token = '${"C".repeat(43)}';
         return {
@@ -157,8 +157,8 @@ for (const width of [375, 390, 1440]) for (const theme of ["light", "dark"] as c
           stage: Boolean(stage),
           card: Boolean(card),
           cardWidth: card?.getBoundingClientRect().width ?? 0,
-          kicker: document.querySelector('[data-invite-card] .sign-in__kicker')?.textContent?.trim() ?? '',
-          trail: document.querySelector('.sign-in__bar .sign-in__trail')?.textContent?.trim() ?? '',
+          kicker: document.querySelector('.invite-head .sign-in__kicker')?.textContent?.trim() ?? '',
+          heading: document.querySelector('.invite-head__title')?.textContent?.trim() ?? '',
           brandNoReferrer: document.querySelector('.sign-in__bar a.brand')?.getAttribute('referrerpolicy') === 'no-referrer',
           tokenLeaked: document.body.innerText.includes(token) || document.documentElement.innerHTML.includes(token),
           accessKeyHidden: !document.querySelector('#new-access-key'),
@@ -177,7 +177,7 @@ for (const width of [375, 390, 1440]) for (const theme of ["light", "dark"] as c
           card: decodeBoolean(record["card"]),
           cardWidth: Number(record["cardWidth"]),
           kicker: decodeString(record["kicker"]),
-          trail: decodeString(record["trail"]),
+          heading: decodeString(record["heading"]),
           brandNoReferrer: decodeBoolean(record["brandNoReferrer"]),
           tokenLeaked: decodeBoolean(record["tokenLeaked"]),
           accessKeyHidden: decodeBoolean(record["accessKeyHidden"]),
@@ -194,8 +194,8 @@ for (const width of [375, 390, 1440]) for (const theme of ["light", "dark"] as c
       expect(ready.card).toBe(true)
       expect(ready.cardWidth).toBeGreaterThan(0)
       expect(ready.cardWidth).toBeLessThanOrEqual(Math.min(width, 475))
-      expect(ready.kicker).toBe("Workspace invitation")
-      expect(ready.trail).toBe("Access & navigation")
+      expect(ready.kicker).toBe("Access & navigation")
+      expect(ready.heading).toBe("Workspace invitation")
       expect(ready.brandNoReferrer).toBe(true)
       expect(ready.tokenLeaked).toBe(false)
       expect(ready.accessKeyHidden).toBe(true)
@@ -216,7 +216,7 @@ for (const width of [375, 390, 1440]) for (const theme of ["light", "dark"] as c
         status: document.querySelector('.invite__status[role="status"]')?.textContent ?? '',
         calls: window.__inviteCalls.length,
         signIn: Boolean(document.querySelector('a[href="/remote"]')),
-        hasAccept: [...document.querySelectorAll('button')].some(button => button.textContent?.trim() === 'Accept invite'),
+        hasAccept: [...document.querySelectorAll('button')].some(button => button.textContent?.trim() === 'Accept invitation'),
         overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
       })`, (value: unknown) => {
         const record = decodeRecord(value)
@@ -237,14 +237,14 @@ for (const width of [375, 390, 1440]) for (const theme of ["light", "dark"] as c
       })
 
       await page.navigate(`${origin}/remote/invite#${"D".repeat(43)}`)
-      await page.evaluate(`([...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Accept invite'))?.click()`)
+      await page.evaluate(`([...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Accept invitation'))?.click()`)
       const expired = await page.evaluate(`(async () => {
         for (let i = 0; i < 50 && !document.querySelector('[role="alert"]'); i++) await new Promise(resolve => setTimeout(resolve, 50));
         return {
           alert: document.querySelector('[role="alert"]')?.textContent ?? '',
           calls: window.__inviteCalls,
           signIn: Boolean(document.querySelector('a[href="/remote"]')),
-          hasAccept: [...document.querySelectorAll('button')].some(button => button.textContent?.trim() === 'Accept invite'),
+          hasAccept: [...document.querySelectorAll('button')].some(button => button.textContent?.trim() === 'Accept invitation'),
           overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
         };
       })()`, (value: unknown) => {

@@ -257,3 +257,4 @@
   .reader-sheet .reader-panel__body:has(.session-panel) { padding-block-start:var(--yc-space-2); }
 }
 @media (forced-colors:active) { .reader-switch button[aria-expanded="true"], .timeline-view .swimlanes__card[aria-pressed="true"] { text-decoration:underline; } }
+.reader-sheet .overlay__body { padding: 0; }

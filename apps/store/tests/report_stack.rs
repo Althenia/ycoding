@@ -100,6 +100,22 @@ fn engine_boundaries() {
             result => panic!("depth {depth}: expected the value or Deadline, got {result:?}"),
         }
     }
+    assert!(
+        (0..20).any(|_| {
+            match engine.report(vec![Query {
+                sql: "SELECT 1",
+                parameters: Vec::new(),
+                max_rows: 1,
+            }]) {
+                Ok(_) => true,
+                Err(analytics::Error::Deadline) => false,
+                Err(error) => {
+                    panic!("expected the engine to finish the deep queries, got {error:?}")
+                }
+            }
+        }),
+        "the engine never finished the deep queries"
+    );
     match query(&engine, limit + 1) {
         Err(analytics::Error::Duck(error)) => {
             assert!(error.to_string().contains("Max expression depth limit"));

@@ -1681,6 +1681,7 @@ enum Recall_Abstention {
   RECALL_ABSTENTION_EXPLICIT_UNAVAILABLE = 3 [(ycoding.v5.domain_label) = "explicit_unavailable"];
   RECALL_ABSTENTION_OUT_OF_BUDGET = 4 [(ycoding.v5.domain_label) = "out_of_budget"];
   RECALL_ABSTENTION_OFFLINE = 5 [(ycoding.v5.domain_label) = "offline"];
+  RECALL_ABSTENTION_DENIED = 6 [(ycoding.v5.domain_label) = "denied"];
 }
 
 enum Recall_Kind {
@@ -3515,6 +3516,7 @@ message Session_Message_Assistant_snapshot {
   optional LosslessString start = 1;
   optional LosslessString end = 2;
   optional Session_Message_Assistant_snapshot_files files = 3;
+  optional LosslessString unavailable = 4;
 }
 
 message Session_Message_Assistant_snapshot_files {
@@ -3832,10 +3834,20 @@ message Session_Revert {
   required LosslessString messageID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-revert.ts#Revert" }];
   optional LosslessString snapshot = 2;
   optional Session_Revert_files files = 3;
+  optional Session_Revert_skipped skipped = 4;
 }
 
 message Session_Revert_files {
   repeated FileDiff_Info items = 1;
+}
+
+message Session_Revert_skipped {
+  repeated Session_RevertSkippedFile items = 1;
+}
+
+message Session_RevertSkippedFile {
+  required LosslessString file = 1;
+  required LosslessString reason = 2;
 }
 
 message session_daybreak_set_Request_params {
@@ -5593,6 +5605,7 @@ message session_revert_clear_Request {
 
 message session_revert_clear_Result {
   required Empty data = 1;
+  optional Session_Revert report = 2;
 }
 
 message SessionBusyError {
@@ -9352,6 +9365,7 @@ message SessionLogItemValue31_data {
   optional Session_ProviderCacheDiagnostics providerCache = 8;
   optional LosslessString snapshot = 9;
   optional SessionLogItemValue31_data_files files = 10;
+  optional LosslessString snapshotUnavailable = 11;
 }
 
 message SessionLogItemValue31_data_files {
@@ -9395,6 +9409,7 @@ message SessionLogItemValue32_data {
   optional Session_ProviderCacheDiagnostics providerCache = 8;
   optional LosslessString snapshot = 9;
   optional SessionLogItemValue32_data_files files = 10;
+  optional LosslessString snapshotUnavailable = 11;
 }
 
 message SessionLogItemValue32_data_files {

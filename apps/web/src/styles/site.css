@@ -929,3 +929,4 @@
 .marketing .nav__link--active { color: var(--yc-accent-ink); }
 .marketing .nav__link--active::after, .marketing .nav__link:focus-visible::after { transform: scaleX(1); }
 @media (hover: hover) { .marketing .nav__link:hover::after { transform: scaleX(1); } }
+.overlay--primary-nav .overlay__body { padding: 0; }

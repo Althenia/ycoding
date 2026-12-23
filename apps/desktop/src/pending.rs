@@ -532,7 +532,7 @@ fn pending_row(item: &Value, kind: Kind) -> Result<PendingRequest, WorkspaceErro
         Kind::Form => (
             text(item, "title")?.into(),
             RequestKind::Form(form_fields(field(item, "fields")?)?),
-            Value::Null,
+            form_purpose(item),
         ),
         Kind::Question => (
             "Question".into(),
@@ -561,7 +561,7 @@ fn pending_row(item: &Value, kind: Kind) -> Result<PendingRequest, WorkspaceErro
                 "form" => (
                     text(payload, "title")?.into(),
                     ReviewKind::Form(form_fields(field(payload, "fields")?)?),
-                    Value::Null,
+                    form_purpose(payload),
                 ),
                 "question" => (
                     "Review question".into(),
@@ -616,6 +616,12 @@ fn pending_row(item: &Value, kind: Kind) -> Result<PendingRequest, WorkspaceErro
         details: display(sanitize(&details)),
         created: item.get("created").and_then(Value::as_u64),
     })
+}
+
+fn form_purpose(form: &Value) -> Value {
+    form.get("metadata")
+        .filter(|metadata| metadata.get("kind").and_then(Value::as_str) == Some("question"))
+        .map_or(Value::Null, |metadata| pick(metadata, &["kind"]))
 }
 
 fn pick(value: &Value, keys: &[&str]) -> Value {
@@ -877,4 +883,30 @@ fn review_answer(decision: ReviewDecision, kind: &ReviewKind) -> Result<Value, W
             ));
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(metadata: Value) -> PendingRequest {
+        pending_row(
+            &serde_json::json!({
+                "id": "frm_1",
+                "sessionID": "ses_a",
+                "title": "Questions",
+                "metadata": metadata,
+                "fields": [{ "key": "q0", "type": "string" }],
+            }),
+            Kind::Form,
+        )
+        .expect("form row")
+    }
+
+    #[test]
+    fn a_form_keeps_only_whether_it_asks_a_plain_question() {
+        assert!(form(serde_json::json!({ "kind": "question", "source": {} })).is_question_form());
+        assert!(!form(serde_json::json!({ "kind": "release" })).is_question_form());
+        assert!(!form(Value::Null).is_question_form());
+    }
 }

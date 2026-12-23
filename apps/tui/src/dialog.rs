@@ -4,6 +4,7 @@ use crate::terminal::{self, Editor, Frame, Key, Line};
 
 pub(crate) const PANEL_WIDTH: usize = 98;
 pub(crate) const INSET_RIGHT: usize = 3;
+const PANE_MIN: usize = 24;
 const BACKDROP_ALPHA: u16 = 150;
 
 pub(crate) const TEXT: Color = crate::chrome::TEXT;
@@ -315,6 +316,9 @@ impl Panel {
             return;
         }
         let list = self.width;
+        if size.0 - 4 < list + 3 + INSET_RIGHT + PANE_MIN {
+            return;
+        }
         self.width = (size.0 - 4).min(list + 64);
         let mut rows = vec![
             vec![(0, title.to_owned(), style(INFO, PANEL, true))],
@@ -1520,7 +1524,7 @@ pub(crate) mod scrap {
         INSET_RIGHT, PANEL, PANEL_WIDTH, Panel, SUBDUED, TEXT, bounded_height, bounded_width,
         centered_origin, clip, row, style,
     };
-    use crate::chrome::{LABEL, PLACEHOLDER};
+    use crate::chrome::{LABEL, PLACEHOLDER, SUCCESS};
     use crate::terminal::{self, Key};
     #[cfg(test)]
     use crate::terminal::{Frame, Ink, Line};
@@ -1692,7 +1696,7 @@ pub(crate) mod scrap {
                 }
                 _ => {}
             }
-            let viewport = bounded_height(size.1, size.1).saturating_sub(6).max(1);
+            let viewport = bounded_height(size.1, 18).saturating_sub(7).max(1);
             if self.row < self.scroll {
                 self.scroll = self.row;
             } else if self.row >= self.scroll + viewport {
@@ -1712,7 +1716,6 @@ pub(crate) mod scrap {
             let (x, y) = centered_origin(size, width, height);
             let blank = || row(width, Vec::new());
             let content = width.saturating_sub(1);
-            let inner = width.saturating_sub(6).max(1);
 
             let mut lines = vec![blank()];
             lines.push(row(
@@ -1726,37 +1729,66 @@ pub(crate) mod scrap {
                     ),
                 ],
             ));
-            lines.push(row(
-                width,
-                vec![(3, clip(&self.workspace, inner), style(LABEL, PANEL, false))],
-            ));
-            lines.push(blank());
-
+            let rule = |left: &str, right: &str| {
+                row(
+                    width,
+                    vec![(
+                        2,
+                        format!("{left}{}{right}", "─".repeat(width.saturating_sub(6))),
+                        style(SUCCESS, PANEL, false),
+                    )],
+                )
+            };
+            lines.push(rule("┌", "┐"));
             let body_top = lines.len();
-            let viewport = height.saturating_sub(body_top + 2).max(1);
+            let viewport = height.saturating_sub(body_top + 4).max(1);
+            let edge = (2, "│".to_owned(), style(SUCCESS, PANEL, false));
+            let far = (
+                width.saturating_sub(3),
+                "│".to_owned(),
+                style(SUCCESS, PANEL, false),
+            );
+            let inner = width.saturating_sub(10).max(1);
             let is_empty = self.lines.len() == 1 && self.lines[0].is_empty();
             if is_empty {
                 lines.push(row(
                     width,
-                    vec![(
-                        3,
-                        clip("Scratch notes…", inner),
-                        style(PLACEHOLDER, PANEL, false),
-                    )],
+                    vec![
+                        edge.clone(),
+                        (
+                            4,
+                            clip("Scratch notes…", inner),
+                            style(PLACEHOLDER, PANEL, false),
+                        ),
+                        far.clone(),
+                    ],
                 ));
             } else {
                 for line in self.lines.iter().skip(self.scroll).take(viewport) {
                     lines.push(row(
                         width,
-                        vec![(3, clip(line, inner), style(TEXT, PANEL, false))],
+                        vec![
+                            edge.clone(),
+                            (4, clip(line, inner), style(TEXT, PANEL, false)),
+                            far.clone(),
+                        ],
                     ));
                 }
             }
 
-            while lines.len() < height.saturating_sub(1) {
-                lines.push(blank());
+            while lines.len() < body_top + viewport {
+                lines.push(row(width, vec![edge.clone(), far.clone()]));
             }
-            lines.truncate(height.saturating_sub(1));
+            lines.truncate(body_top + viewport);
+            lines.push(rule("└", "┘"));
+            lines.push(row(
+                width,
+                vec![(
+                    3,
+                    clip(&self.workspace, width.saturating_sub(6)),
+                    style(LABEL, PANEL, false),
+                )],
+            ));
             lines.push(row(
                 width,
                 vec![(
@@ -1768,7 +1800,7 @@ pub(crate) mod scrap {
 
             let cursor_y = y + body_top + self.row.saturating_sub(self.scroll);
             let prefix = &self.lines[self.row][..byte_index(&self.lines[self.row], self.col)];
-            let cursor_x = x + 3 + terminal::cell_width(prefix).min(inner.saturating_sub(1));
+            let cursor_x = x + 4 + terminal::cell_width(prefix).min(inner.saturating_sub(1));
 
             Panel {
                 x,
@@ -2244,6 +2276,7 @@ mod tests {
         assert!(empty_text.contains("Scrap"));
         assert!(empty_text.contains("/workspace/alpha"));
         assert!(empty_text.contains("Scratch notes…"));
+        assert!(empty_text.contains("┌") && empty_text.contains("└"));
         assert!(!empty_text.contains("~/code/ycoding"));
 
         for ch in "hello".chars() {

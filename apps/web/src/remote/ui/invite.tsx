@@ -63,17 +63,21 @@ export function InvitePage(): JSX.Element {
     <main id="remote-main" class="sign-in desk">
       <header class="sign-in__bar">
         <Link to="/" reloadDocument referrerPolicy="no-referrer" class="brand" data-tooltip="YCoding home"><BrandMark compact /></Link>
-        <span class="sign-in__trail">Access &amp; navigation</span>
         <ThemeToggle />
       </header>
       <div class="invite-stage" data-invite-stage>
+        <div class="invite-head">
+          <p class="sign-in__kicker">Access &amp; navigation</p>
+          <p class="invite-head__title">Workspace invitation</p>
+        </div>
         <section class="sign-in__panel" data-invite-card aria-labelledby="invite-card-title">
+          <img src="/brand/ycoding-mark.svg" alt="" width="48" height="48" />
           <div class="sign-in__head">
-            <p class="sign-in__kicker">Workspace invitation</p>
             <h1 id="invite-card-title" class="sign-in__title">{view().title}</h1>
-            <Show when={view().showDetails}><p class="sign-in__lede">Accept to create your remote account and its access key.</p></Show>
+            <Show when={view().showDetails}><p class="sign-in__lede">{details[0]!.value} invited you. Accept to create your remote account and its access key.</p></Show>
           </div>
           <Show when={view().showDetails}>
+            <details class="invite__more"><summary>More</summary>
             <dl class="invite__details">
               <For each={details}>{(entry) => (
                 <div class="invite__detail">
@@ -83,6 +87,7 @@ export function InvitePage(): JSX.Element {
               )}</For>
             </dl>
             <p class="invite__note">Accepting replaces any active browser session on this origin. Confirm the issuer above before continuing.</p>
+            </details>
           </Show>
           <Show when={phase() === "declined" ? view().message : undefined}>{(message) => (
             <p class="invite__status" role="status">{message()}</p>
@@ -96,7 +101,7 @@ export function InvitePage(): JSX.Element {
           <Show when={view().canAccept || phase() === "accepting"}>
             <div class="invite__actions">
               <button class="button button--primary sign-in__provider" type="button" disabled={phase() === "accepting"}
-                onClick={() => void accept()}>{phase() === "accepting" ? "Accepting…" : "Accept invite"}</button>
+                onClick={() => void accept()}>{phase() === "accepting" ? "Accepting…" : "Accept invitation"}</button>
               <button class="button button--ghost invite__decline" type="button" disabled={phase() === "accepting"}
                 onClick={decline}>Decline</button>
             </div>

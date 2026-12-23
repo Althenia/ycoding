@@ -275,7 +275,7 @@ async function openMachineSettings(page: Page) {
   })()`)
   await wait(page, `[...document.querySelectorAll('nav button, nav a, [role="tab"]')].some(el => el.textContent?.trim() === 'Machine & pairing' && el.getClientRects().length > 0)`)
   await page.evaluate(`[...document.querySelectorAll('nav button, nav a, [role="tab"]')].find(el => el.textContent?.trim() === 'Machine & pairing').click()`)
-  await openSettingsMore(page, "Machine names, safety details and monitoring")
+  await openSettingsMore(page, "More")
 }
 
 test("keep-awake stays in Machine settings instead of the conversation header", async () => {
@@ -467,14 +467,20 @@ test("Review jumps select only the matching kind, keyboard shortcuts ignore held
     await wait(page, `document.querySelectorAll('[data-review-row]').length === 5`)
     const jump = (number: number) => page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', {detail:${number}}))`)
     const selected = () => page.evaluate(`document.querySelector('.review-box [data-review-row][aria-pressed=true]')?.dataset.reviewRow ?? null`)
+    const requestPage = (number: number) => `[data-request-screen="${number}"]`
+    const onPage = (number: number, id: string) => `${requestPage(number)} [data-review-item="${id}"]`
+    const inView = (selector: string) => `(() => {const element = document.querySelector('${selector}'); if (!element) return false; const r = element.getBoundingClientRect(); return r.height > 0 && r.top < innerHeight && r.bottom > 0})()`
+    const rendered = (selector: string) => `document.querySelector('${selector}')?.getBoundingClientRect().height > 0`
+    const listed = (number: number) => page.evaluate(`[...document.querySelectorAll('${requestPage(number)} [data-review-item]')].map((card) => card.dataset.reviewItem)`, decodeArray(decodeString))
     await jump(89)
-    expect(await selected()).toBe("rvw_question")
-    await wait(page, `(() => {const r = document.querySelector('${item("rvw_question")}').getBoundingClientRect(); return r.height > 0 && r.top < innerHeight && r.bottom > 0})()`)
+    await wait(page, `document.querySelector('${onPage(89, "rvw_question")}')?.getBoundingClientRect().height > 0`)
+    expect(await listed(89)).toEqual(["rvw_question", "rvw_child"])
     await jump(90)
-    expect(await selected()).toBeNull()
-    expect(await page.evaluate(`document.querySelector('.review-box').innerText`)).toContain("No pending structured request")
+    await wait(page, `document.querySelector('${requestPage(90)}')?.innerText.includes('No structured request is waiting.')`)
+    expect(await listed(90)).toEqual([])
     await jump(91)
-    expect(await selected()).toBe("rvw_delete")
+    await wait(page, rendered(onPage(91, "rvw_delete")))
+    expect(await listed(91)).toEqual(["rvw_delete", "rvw_hosts"])
     await jump(94)
     await wait(page, `Boolean(document.querySelector('[data-suite-surface="decision-history"] [data-guardrail-request="grq_graded"] time')?.dateTime)`)
     expect(await page.evaluate(`document.querySelector('section.preferences[aria-label="Decisions & recovery"]')?.innerText`)).toContain("Decision history")
@@ -489,13 +495,14 @@ test("Review jumps select only the matching kind, keyboard shortcuts ignore held
     await page.pressKey("Escape", "Escape", 27)
     expect(await page.evaluate(`document.activeElement.dataset.reviewRow`)).toBe("rvw_permission")
     await jump(92)
-    expect(await selected()).toBe("rvw_permission")
-    await page.evaluate(`(() => { const button = document.querySelector('${item("rvw_permission")} [data-decision-key=y]'); button.focus(); button.dispatchEvent(new KeyboardEvent('keydown',{key:'n',repeat:true,bubbles:true})) })()`)
+    await wait(page, rendered(onPage(92, "rvw_permission")))
+    expect(await listed(92)).toEqual(["rvw_permission"])
+    await page.evaluate(`(() => { const button = document.querySelector('${onPage(92, "rvw_permission")} [data-decision-key=y]'); button.focus(); button.dispatchEvent(new KeyboardEvent('keydown',{key:'n',repeat:true,bubbles:true})) })()`)
     await page.pressKey("n", "KeyN", 78, undefined, 8)
     expect(await page.evaluate(`document.activeElement.dataset.decisionKey`)).toBe("y")
     expect(await decisions(page)).toEqual([])
     await page.pressKey("n", "KeyN", 78)
-    await wait(page, `!document.querySelector('[data-review-row=rvw_permission]')`)
+    await wait(page, `!document.querySelector('${onPage(92, "rvw_permission")}')`)
     expect(await decisions(page)).toEqual([{ itemID: "rvw_permission", decision: { kind: "permission", reply: "reject" } }])
     expect(await page.evaluate(`document.documentElement.scrollWidth - innerWidth`)).toBe(0)
   } finally { await page.close() }

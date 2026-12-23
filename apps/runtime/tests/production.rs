@@ -280,7 +280,9 @@ async fn production_flow(host: &production_owner::Host) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as i64;
-            SessionTable::insert(tx, &record)?;
+            let mut untouched = record.clone();
+            untouched.title = "New session - 2026-01-01T00:00:00.000Z".into();
+            SessionTable::insert(tx, &untouched)?;
             let mut movable = record.clone();
             movable.id = "ses_movable".into();
             SessionTable::insert(tx, &movable)?;
@@ -947,7 +949,7 @@ async fn production_flow(host: &production_owner::Host) {
     assert_eq!(moved.location.directory, other_info.directory);
     assert_eq!(moved.project_id, other_info.project.id);
     let (_, moved_location) = core.locations.session(&moved.id).unwrap();
-    let (moved_catalogs, moved_services) = core.session_services(&moved_location).unwrap();
+    let (moved_catalogs, moved_services) = core.session_services(&moved_location).await.unwrap();
     assert!(Arc::ptr_eq(
         moved_services.runner.models(),
         &moved_catalogs.models
@@ -1139,12 +1141,14 @@ async fn production_flow(host: &production_owner::Host) {
             "grep",
             "interaction",
             "lsp",
+            "meeting",
             "meeting_history",
             "memory",
             "patch",
             "project",
             "question",
             "read",
+            "session_control",
             "shell",
             "skill",
             "subagent",
@@ -1859,6 +1863,7 @@ async fn production_flow(host: &production_owner::Host) {
         .and_then(|shell| shell.pid)
         .unwrap()
         .get();
+    wire = support::Client::open(server.address(), &[]).await.unwrap();
     RefreshFlow {
         core: &core,
         root: &root,

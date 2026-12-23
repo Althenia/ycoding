@@ -481,7 +481,9 @@ impl Service {
                             && r.max_no_progress == max
                             && (r.status.in_flight()
                                 || r.status == super::RequestStatus::Active
-                                    && state.goal.as_ref().is_some_and(Goal::is_active))
+                                    && state.goal.as_ref().is_some_and(|goal| {
+                                        goal.is_active() && !goal.session_written()
+                                    }))
                     })
             {
                 return None;
@@ -554,51 +556,24 @@ impl Service {
         .await
     }
 
-    pub(crate) async fn create_goal_unless_busy(
+    pub(crate) async fn edit_goal_if_current(
         &self,
         id: &session::Id,
         revision: i64,
-        text: String,
-        budget: Option<u64>,
+        notice: Option<crate::session::pending::Request>,
         cancellation: crate::tools::code_mode::Cancellation,
+        next: State,
     ) -> Result<Applied, Error> {
+        let _inbox = match notice {
+            Some(_) => Some(super::inbox(&self.client, id).await),
+            None => None,
+        };
         self.mutate_with_input(
             id,
             Some(revision),
-            None,
-            move |row, _| {
-                Ok(!cancellation.is_cancelled()
-                    && row.parent_id.is_none()
-                    && row.time_archived.is_none())
-            },
-            move |state| {
-                if state.goal.as_ref().is_some_and(Goal::is_active)
-                    || state
-                        .goal_request
-                        .as_ref()
-                        .is_some_and(|request| request.status.in_flight())
-                    || text.trim().is_empty()
-                {
-                    return None;
-                }
-                Some(accepted(state.replace_goal(Goal::new(&text, None, budget))))
-            },
-        )
-        .await
-    }
-
-    pub(crate) async fn stop_goal_if_current(
-        &self,
-        id: &session::Id,
-        revision: i64,
-        cancellation: crate::tools::code_mode::Cancellation,
-    ) -> Result<Applied, Error> {
-        self.mutate_with_input(
-            id,
-            Some(revision),
-            None,
+            notice,
             move |_, _| Ok(!cancellation.is_cancelled()),
-            |state| Some(state.stop_goal()),
+            move |_| Some(next),
         )
         .await
     }
@@ -1029,7 +1004,7 @@ fn change_goal(state: &State, goal: &GoalChange) -> Option<State> {
     )
 }
 
-fn accepted(mut state: State) -> State {
+pub(crate) fn accepted(mut state: State) -> State {
     if let Some(goal) = state.goal.as_mut() {
         goal.accepted = Some(chrono::Utc::now().timestamp_millis().max(0) as u64);
     }
@@ -1069,6 +1044,21 @@ fn publish_family(
                 publish_state(tx, &child, &State::read(child.autonomy.as_ref()), now, true)?;
             }
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn end_task_goal_in(
+    tx: &mut ycoding_store::Write<'_>,
+    id: &ycoding_schema::LosslessString,
+    now: i64,
+) -> Result<(), ycoding_store::Error> {
+    let Some(row) = tx.get::<SessionTable>(&key(id))? else {
+        return Ok(());
+    };
+    let state = State::read(row.autonomy.as_ref());
+    if state.goal.as_ref().is_some_and(Goal::is_active) || state.request_in_flight() {
+        publish_state(tx, &row, &state.stop_goal(), now, false)?;
     }
     Ok(())
 }

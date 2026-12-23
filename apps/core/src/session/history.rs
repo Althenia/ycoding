@@ -365,6 +365,33 @@ pub(crate) fn entries_after(
     }
 }
 
+pub(crate) fn latest_user(
+    snapshot: &Snapshot,
+    id: &session::Id,
+) -> Result<Option<session_message::User>, Error> {
+    let mut after = None;
+    loop {
+        let rows = tables::messages(
+            snapshot,
+            id.as_lossless(),
+            Bound::Unbounded,
+            Bound::Unbounded,
+            IndexOrder::Descending,
+            after.as_ref(),
+            32,
+        )?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        for row in &rows {
+            if let session_message::Info::User(user) = row.record.info()? {
+                return Ok(Some(user));
+            }
+        }
+        after = rows.last().map(|row| row.cursor.clone());
+    }
+}
+
 pub(crate) fn latest_seq(snapshot: &Snapshot, id: &session::Id) -> Result<Option<i64>, Error> {
     Ok(tables::messages(
         snapshot,

@@ -21,6 +21,7 @@ use ycoding_core::ycoding_store::{
 
 const IDLE: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(1);
+const REBUILD_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 enum Lane {
@@ -116,6 +117,7 @@ impl ViewConsumers {
                 ..Activity::default()
             }),
             changed: Condvar::new(),
+            rebuilds: Mutex::default(),
         });
         let signal = Arc::downgrade(&worker);
         let recovery = matches!(lane, Lane::Recovery).then(|| {
@@ -133,6 +135,8 @@ impl ViewConsumers {
                     }
                     Lane::Retirement => {
                         tables.contains(&facts::CursorTable::NAME)
+                            || tables
+                                .contains(&ycoding_core::ycoding_store::resources::KvTable::NAME)
                             || tables.contains(&facts::BackfillTable::NAME)
                     }
                 };
@@ -212,6 +216,7 @@ struct Worker {
     exited: Arc<Tripwire>,
     activity: Mutex<Activity>,
     changed: Condvar,
+    rebuilds: Mutex<(Option<Instant>, u64)>,
 }
 
 impl Worker {
@@ -346,14 +351,32 @@ impl Worker {
             Lane::Workspace => workspace_view::consume(&self.client)?,
             Lane::Usage => usage_cells::consume(&self.client)?,
             Lane::Recovery => {
-                let recovery = self.session_index.recover_if_needed(&self.client)?;
+                let heartbeat = self.heartbeat.clone();
+                let recovery = self.session_index.recover_if_needed_observed(
+                    &self.client,
+                    std::rc::Rc::new(move || heartbeat.beat()),
+                )?;
                 if recovery.recovered {
                     operations::record(
                         Metric::ProjectionWorkMicros,
                         started.elapsed().as_micros() as u64,
                         Outcome::Ok,
                     );
-                    tracing::info!("session index projection recovered");
+                }
+                if let Some(reason) = recovery.reason {
+                    let mut rebuilds = self.rebuilds.lock().unwrap_or_else(PoisonError::into_inner);
+                    rebuilds.1 += 1;
+                    if rebuilds
+                        .0
+                        .is_none_or(|reported| reported.elapsed() >= REBUILD_REPORT_INTERVAL)
+                    {
+                        tracing::info!(
+                            reason,
+                            rebuilds = rebuilds.1,
+                            "session index projection recovered"
+                        );
+                        *rebuilds = (Some(Instant::now()), 0);
+                    }
                 }
                 return Ok(if recovery.more {
                     Next::More
@@ -366,6 +389,7 @@ impl Worker {
                     match facts::retire_batch(
                         &self.client,
                         crate::ids::now_millis(),
+                        self.session_index.retirement_hold(&self.client)?,
                         ycoding_core::session::history_pruning::free_bytes,
                     )? {
                         Retirement::Retired(_) => Next::More,

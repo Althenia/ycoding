@@ -202,7 +202,7 @@ test("retained local files survive closing and reopening the panel within the sa
     await page.evaluate(`document.querySelector('[data-fixture-toggle-dock]').click()`)
     await waitFor(page, `document.querySelector('.artifact-dock') !== null`)
     expect(await page.evaluate(`document.body.textContent?.includes('retained.md') ?? false`)).toBe(true)
-    expect(await page.evaluate(`document.body.textContent?.includes('Files stay with this Session while this tab is open.') ?? false`)).toBe(true)
+    expect(await page.evaluate(`document.body.textContent?.includes('Files stay in this tab. Closing or reloading clears them.') ?? false`)).toBe(true)
 
     await page.evaluate(`document.querySelector('[data-fixture-session-b]').click()`)
     await waitFor(page, `!(document.querySelector('.artifact-dock')?.textContent?.includes('retained.md') ?? false)`)

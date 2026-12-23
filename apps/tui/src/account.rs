@@ -136,6 +136,7 @@ pub(crate) struct Account {
     page: Page,
     back: Option<Start>,
     scroll: usize,
+    pub(crate) devices: crate::manage::Devices,
 }
 
 enum Page {
@@ -224,9 +225,17 @@ pub(crate) fn open(app: &mut App, start: Start) -> Next {
         page: page(app, start),
         back: None,
         scroll: 0,
+        devices: Default::default(),
     };
     app.modal = Modal::Service(Box::new(Dialog::Account(Box::new(account))));
-    Next::Requests(app.services.remote.refresh())
+    let mut requests = app.services.remote.refresh();
+    if start == Start::Devices
+        && let Some(request) = crate::manage::account_devices(app)
+    {
+        crate::manage::settle(app, crate::manage::Devices::Reading);
+        requests.push(request);
+    }
+    Next::Requests(requests)
 }
 
 pub(crate) fn connection(app: &mut App) -> Next {
@@ -338,7 +347,13 @@ fn list_key(
         Key::Char('c') if from == Start::Devices && device(app).is_some() => {
             return connection(app);
         }
-        Key::Char('r') => return Next::Requests(app.services.remote.refresh()),
+        Key::Char('r') => {
+            let mut requests = app.services.remote.refresh();
+            if from == Start::Devices {
+                requests.extend(crate::manage::account_devices(app));
+            }
+            return Next::Requests(requests);
+        }
         _ => {}
     }
     Next::None
@@ -571,6 +586,9 @@ fn content<'a>(app: &App, account: &'a Account) -> (&'static str, Vec<Body<'a>>,
             }
             body.push(Body::Gap);
             body.push(Body::Heading("Account and registered devices"));
+            if app.online {
+                crate::manage::device_rows(&account.devices, &mut body);
+            }
             body.push(note(
                 "Your profile and devices, offline and revoked included, are on the Web:",
             ));
@@ -578,10 +596,20 @@ fn content<'a>(app: &App, account: &'a Account) -> (&'static str, Vec<Body<'a>>,
             ("Account & devices", body, hint)
         }
         Page::Pairing => {
+            body.push(Body::Heading("Pair this device"));
+            body.push(say(
+                "Enter the code from the Web on the other device.",
+                style(TEXT, PANEL, false),
+            ));
+            body.push(Body::Gap);
+            body.push(say("Code comes from the Web", style(TEXT, PANEL, true)));
             body.push(note(
                 "Pairing codes are created by your signed-in account on the Web:",
             ));
             body.push(say(web(&relay(app), 67), style(TEXT, PANEL, false)));
+            body.push(Body::Gap);
+            body.push(say("New code  o", style(SUCCESS, PANEL, true)));
+            body.push(say("Cancel  esc", style(TEXT, PANEL, false)));
             body.push(Body::Gap);
             body.push(note(
                 "A code works once and expires after 10 minutes. This terminal never creates, shows or stores one. Revoke a paired device on the Web.",
@@ -675,6 +703,11 @@ fn content<'a>(app: &App, account: &'a Account) -> (&'static str, Vec<Body<'a>>,
                     "enter review · esc close"
                 }
                 Invitation::Review { issuer, .. } => {
+                    body.push(say("Join the workspace", style(TEXT, PANEL, true)));
+                    body.push(note(format!(
+                        "{issuer} invited you to collaborate as a member."
+                    )));
+                    body.push(Body::Gap);
                     body.push(Body::Field("Issuer", issuer.clone()));
                     body.push(Body::Field(
                         "Destination",
@@ -692,7 +725,7 @@ fn content<'a>(app: &App, account: &'a Account) -> (&'static str, Vec<Body<'a>>,
                     body.push(note(
                         "Accepting creates a one-time access key, so it finishes in your browser.",
                     ));
-                    "a accept · d decline · esc close"
+                    "a accept invitation · d decline · esc close"
                 }
                 Invitation::Accepted { issuer } => {
                     body.push(say(
@@ -1007,6 +1040,17 @@ mod tests {
     }
 
     #[test]
+    fn the_account_page_lists_devices_or_says_why_they_are_unknown() {
+        let mut app = app(enrolled("off", "valid"));
+        app.online = true;
+        open(&mut app, Start::Devices);
+        crate::manage::settle(&mut app, crate::manage::Devices::Failed("offline".into()));
+        assert!(screen(&app, (100, 60)).contains("Devices unknown: offline"));
+        crate::manage::settle(&mut app, crate::manage::Devices::SignedOut);
+        assert!(screen(&app, (100, 60)).contains("Signed out. The list is not reported."));
+    }
+
+    #[test]
     fn signing_in_returns_to_the_same_place_with_the_draft_and_never_shows_the_code() {
         let mut app = app(json!({"state": "off"}));
         app.draft.insert("half-written prompt");
@@ -1152,6 +1196,10 @@ mod tests {
             let shown = screen(&app, size);
             for text in [
                 "Pair a device",
+                "Pair this device",
+                "Code comes from the Web",
+                "New code",
+                "Cancel",
                 "created by your signed-in account",
                 "https://relay.example/remote/settings#screen/67",
                 "10 minutes",

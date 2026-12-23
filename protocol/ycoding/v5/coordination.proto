@@ -323,6 +323,7 @@ message Coordination_AttachResult {
 message coordination_detach_Request_params {
   required LosslessString groupID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.GroupID" utf16_min: 6 utf16_max: 96 }];
   required LosslessString sessionID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-id.ts#SessionID" }];
+  optional bool stop = 3;
 }
 
 message coordination_detach_Request {

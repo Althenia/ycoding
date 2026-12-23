@@ -1345,3 +1345,42 @@ async fn model_history_deduplicates_retained_tail_team_views_preserves_appends_a
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[compio::test]
+async fn a_helper_without_a_known_window_is_bounded_by_the_job_target() {
+    let texts = long("checkpoint", 6);
+    let (_store, service) = prepared(&texts);
+    let job = admit(
+        &service,
+        texts.len(),
+        session_compaction::Trigger::Consider,
+        4_096,
+    )
+    .await;
+    let policy = policy(1, 8);
+    let recorder = recorder();
+    let record = recorder.clone();
+    let generate =
+        move |prompt: String| -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+            record.calls.fetch_add(1, Ordering::SeqCst);
+            let through = through(&prompt);
+            Box::pin(async move { Some(summary_toon::encode(&memory(through))) })
+        };
+    let generate: Generate<'_> = &generate;
+    let manifest = compaction::manifest(Input {
+        store: &service,
+        job: &job,
+        policy: &policy,
+        helper_context_window: Some(0),
+        context_window: 0,
+        token_ratio: 1.0,
+        overhead_tokens: 0,
+        generate: Some(generate),
+        live_state: no_live_state(),
+    })
+    .await
+    .unwrap();
+    assert!(recorder.calls.load(Ordering::SeqCst) > 0);
+    assert!(summary_text(&manifest).contains("Model-authored checkpoint"));
+    assert!(manifest.retained_tokens < manifest.input_tokens);
+}

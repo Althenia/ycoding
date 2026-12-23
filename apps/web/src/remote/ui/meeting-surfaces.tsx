@@ -1258,6 +1258,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
               </Show>
               <Show when={disconnected()}>
                 <div class="meeting-listening" role="status">Waiting for audio…</div>
+                <div class="meeting-listening" role="status">Meeting audio paused. Reconnecting…</div>
               </Show>
               <Show when={!disconnected() && paused()}>
                 <div class="meeting-listening" role="status">Paused</div>
@@ -1271,11 +1272,11 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
             </section>
             <section class="meeting-notes-pane">
               <div class="meeting-pane-head">
-                <h2>{screen() === "ask" ? "Questions · Read-only" : "Live notes"}</h2>
+                <h2>Live notes</h2>
                 <div class="meeting-pane-tools">
-                  <button type="button" class="button button--ghost button--small" onClick={() => setScreen(screen() === "ask" ? "live" : "ask")}>
-                    {screen() === "ask" ? "Live notes" : "Questions"}
-                  </button>
+                  <Show when={screen() !== "ask" && asked()}>
+                    <button type="button" class="button button--ghost button--small" onClick={() => setScreen("ask")}>Questions</button>
+                  </Show>
                   <button type="button" class="button button--ghost button--icon" aria-label="Copy live notes" onClick={() => handleCopySummary(false)}>
                     <Icon name="copy" size={15} />
                   </button>
@@ -1309,7 +1310,10 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
                     )}
                   </For>
                 }>
-                  <p class="meeting-meta">Read-only answers quote the loaded transcript and Meet chat. No tools run.</p>
+                  <button type="button" class="button button--ghost button--small" onClick={() => setScreen("live")}>
+                    <Icon name="chevron-left" size={15} />
+                    Live notes
+                  </button>
                   {answer()}
                   <Show when={!segments().length && !asked()}>
                     <p class="meeting-empty">No transcript evidence yet. Missing evidence will be reported instead of guessed.</p>

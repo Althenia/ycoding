@@ -276,7 +276,12 @@ pub fn tool_component(
                 item.text = bounded(content, 8192);
             }
         }
-        "edit" | "patch" | "apply_patch" => {
+        tool @ ("edit" | "write" | "patch" | "apply_patch")
+            if tool != "write"
+                || info["files"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty()) =>
+        {
             item.kind = "diff".into();
             item.title = "File changes".into();
             if let Some(files) = info["files"].as_array() {
@@ -426,6 +431,25 @@ mod tests {
             )
             .text,
             "-a\n+b"
+        );
+        let written = tool_component(
+            "write",
+            "",
+            Some(r#"{"files":[{"patch":"+c"}]}"#),
+            "Created file",
+        );
+        assert_eq!(
+            (
+                written.kind.as_str(),
+                written.title.as_str(),
+                written.text.as_str()
+            ),
+            ("diff", "File changes", "+c")
+        );
+        let unrecorded = tool_component("write", "", Some(r#"{"files":[]}"#), "Wrote file");
+        assert_eq!(
+            (unrecorded.kind.as_str(), unrecorded.title.as_str()),
+            ("tool", "write")
         );
         let tasks = tool_component(
             "todowrite",

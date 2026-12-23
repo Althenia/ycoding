@@ -31,7 +31,7 @@ These pages specify what the source does.
 | [`guardrails-and-provider-usage.md`](./guardrails-and-provider-usage.md) | Operator guide to permission rules, custom guardrail files, caps, replies and provider quota sources. |
 | [`memory.md`](./memory.md) | OKF v0.3 repository memory and shared knowledge: format, write authority, lifecycle, storage. |
 | [`cue-retrieval.md`](./cue-retrieval.md) | Cue & Recall: selecting skills and memories for a request, receipts and restore, and the retrieval engine. |
-| [`harness.md`](./harness.md) | Harness²: guidance revisions, modes, probes, authorization, experiences and events. |
+| [`harness.md`](./harness.md) | Harness²: contrasts, lessons, delivery, proof from use, storage, operator commands and events. |
 | [`acp-agent-backends-plan.md`](./acp-agent-backends-plan.md) | The execution contract for subscription providers reached through ACP: who runs inference, tools and approvals. |
 | [`provider-efficiency.md`](./provider-efficiency.md) | Provider request amplification, prompt-cache capabilities, continuation, diagnostics and benchmarks. |
 | [`executor-bridge.md`](./executor-bridge.md) | The local app-server and the Dot integration. |

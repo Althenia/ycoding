@@ -22,6 +22,8 @@ use ycoding_store::{
 };
 
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(3);
+pub(crate) const OWNER_EXIT_WAIT: Duration = Duration::from_secs(60);
+const OWNER_EXIT_POLL: Duration = Duration::from_millis(100);
 const STARTED_TYPE: &str = "session.execution.started.1";
 const PAGE_SIZE: usize = 128;
 
@@ -89,6 +91,50 @@ impl From<Vec<Process>> for ProcessSnapshot {
 impl AsRef<[Process]> for ProcessSnapshot {
     fn as_ref(&self) -> &[Process] {
         self.as_slice()
+    }
+}
+
+pub(crate) type OwnerClaim = (i64, LosslessString);
+
+fn claim_pids(owners: &[OwnerClaim]) -> BTreeSet<u32> {
+    owners
+        .iter()
+        .filter_map(|(pid, _)| valid_pid(*pid))
+        .collect()
+}
+
+fn running_elsewhere(snapshot: &ProcessSnapshot, (pid, started): &OwnerClaim) -> bool {
+    valid_pid(*pid) != Some(std::process::id())
+        && snapshot.owner(Some(*pid), Some(started)) == Owner::Live
+}
+
+pub(crate) async fn observe_after_exit<P, F>(
+    owners: &[OwnerClaim],
+    processes: P,
+    wait: Duration,
+) -> io::Result<ProcessSnapshot>
+where
+    P: Fn(BTreeSet<u32>) -> F,
+    F: std::future::Future<Output = io::Result<ProcessSnapshot>>,
+{
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let snapshot = processes(claim_pids(owners)).await?;
+        let running = owners
+            .iter()
+            .filter(|owner| running_elsewhere(&snapshot, owner))
+            .count();
+        if running == 0 {
+            return Ok(snapshot);
+        }
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!(
+                count = running,
+                "a previous owner is still running; its work was left untouched"
+            );
+            return Ok(snapshot);
+        }
+        crate::exec::sleep(OWNER_EXIT_POLL).await;
     }
 }
 
@@ -421,6 +467,21 @@ impl Ledger {
             }
         }
         Ok(sessions.into_iter().collect())
+    }
+
+    pub(crate) async fn claim_owners(&self) -> Result<Vec<OwnerClaim>, Error> {
+        let client = self.0.clone();
+        crate::exec::spawn_blocking(move || -> Result<Vec<OwnerClaim>, Error> {
+            Ok(client
+                .snapshot()?
+                .scan::<ShellTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
+                .into_iter()
+                .filter(|row| row.time_lost.is_none())
+                .map(|row| (row.owner_pid, row.owner_started))
+                .collect())
+        })
+        .await
+        .map_err(|_| Error::Rejected("shell owner scan failed"))?
     }
 
     pub async fn reconcile(&self, grace: Duration) -> io::Result<Reconciliation> {

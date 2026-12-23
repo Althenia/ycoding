@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
 import { Modal } from "../../ui/modal"
+import type { SkippedFile } from "../presentation/revert-report"
 import { collectCopyableDiff, type DiffFileEntry } from "./diff-compare"
 import "./changes-restore.css"
 
@@ -15,6 +16,7 @@ export type StagedRestore = {
   readonly messageID: string
   readonly label: string
   readonly files: readonly string[]
+  readonly skipped?: readonly SkippedFile[]
 }
 
 export type RestoreOutcome =
@@ -58,7 +60,8 @@ export function ChangesRestore(props: ChangesRestoreProps): JSX.Element {
 
   const boundaryKey = createMemo(() => props.boundary ? restoreBoundaryKey(props.boundary) : "")
   const stagedID = createMemo(() => props.staged?.messageID)
-  createEffect(on([boundaryKey, stagedID, () => props.availability], () => setConfirmTrigger(undefined), { defer: true }))
+  const availability = createMemo(() => props.availability)
+  createEffect(on([boundaryKey, stagedID, availability], () => setConfirmTrigger(undefined), { defer: true }))
   createEffect(on(boundaryKey, () => {
     setStatusMessage(undefined)
     setErrorMessage(undefined)
@@ -153,9 +156,17 @@ export function ChangesRestore(props: ChangesRestoreProps): JSX.Element {
         </Show>
       }>
         {(staged) => (
-          <ul class="changes-restore__files" role="list">
-            <For each={staged().files}>{(path) => <li class="changes-restore__file">{path}</li>}</For>
-          </ul>
+          <>
+            <ul class="changes-restore__files" role="list">
+              <For each={staged().files}>{(path) => <li class="changes-restore__file">{path}</li>}</For>
+            </ul>
+            <Show when={staged().skipped?.length}>
+              <p class="changes-restore__note">Not restored</p>
+              <ul class="changes-restore__files" role="list">
+                <For each={staged().skipped}>{(item) => <li class="changes-restore__file">{item.file} · {item.reason}</li>}</For>
+              </ul>
+            </Show>
+          </>
         )}
       </Show>
 
@@ -190,10 +201,10 @@ export function ChangesRestore(props: ChangesRestoreProps): JSX.Element {
       </div>
 
       <Show when={confirmTrigger()}>{(trigger) => (
-        <Modal class="overlay--dialog" label="Undo these changes?" returnFocus={trigger()} onClose={cancelConfirm}>
+        <Modal class="overlay--confirm" label="Undo these changes?" returnFocus={trigger()} onClose={cancelConfirm}>
           <div class="changes-restore">
             <p class="changes-restore__desc">
-              These files will return to their versions before {props.boundary?.label ?? "this revision"}:
+              These files will return to their versions before {props.boundary?.label ?? "this revision"}. A file that cannot be restored safely is left as it is and listed with the reason.
             </p>
             <ul class="changes-restore__files" role="list">
               <For each={props.boundary?.files ?? []}>{(file) => (

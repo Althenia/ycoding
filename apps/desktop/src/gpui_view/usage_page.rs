@@ -88,6 +88,10 @@ fn view_button(
     .hover(move |style| style.text_color(rgb(colors.ink)))
 }
 
+pub(crate) struct HostRail;
+
+impl gpui::Global for HostRail {}
+
 #[derive(IntoElement)]
 pub(super) struct Page {
     pub(super) state: State,
@@ -140,6 +144,20 @@ pub(super) fn field(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    hinted_field(id, label, (label, ""), width, text, enter, window, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hinted_field(
+    id: String,
+    label: &'static str,
+    (shown, hint): (&'static str, &'static str),
+    width: f32,
+    text: Rc<RefCell<String>>,
+    enter: Option<Rc<dyn Fn(String)>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let input = window.use_keyed_state(SharedString::from(id), cx, move |window, cx| {
         let value = text.clone();
         let input = Input::attach(
@@ -165,7 +183,8 @@ pub(super) fn field(
                 }
                 _ => false,
             }),
-        );
+        )
+        .map(|input| input.with_placeholder(hint));
         if let Ok(input) = &input {
             let initial = text.borrow().clone();
             input.set_text(&initial);
@@ -204,7 +223,7 @@ pub(super) fn field(
         .flex()
         .flex_col()
         .w(px(width))
-        .child(label)
+        .child(shown)
         .child(input)
         .into_any_element()
 }
@@ -453,14 +472,18 @@ fn quota_windows(
                             .font_family(MONO)
                             .text_size(px(12.))
                             .child(div().min_w_0().child(safe_text(&window.label)))
-                            .when_some(window.saturation(), |row, label| {
-                                row.child(
-                                    div()
-                                        .flex_none()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(label),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .debug_selector(|| format!("usage-quota-left-{index}"))
+                                    .flex_none()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if window.percent.is_some() {
+                                        colors.success_ink
+                                    } else {
+                                        colors.tertiary_ink
+                                    }))
+                                    .child(quota_left(window.percent)),
+                            ),
                     )
                     .when_some(window.percent, |row, percent| {
                         let fill = match QuotaSeverity::for_percent(percent) {
@@ -468,15 +491,16 @@ fn quota_windows(
                             QuotaSeverity::Warning => colors.warning_graphic,
                             QuotaSeverity::Danger => colors.danger_graphic,
                         };
+                        let left = (100. - percent).clamp(0., 100.);
                         row.child(
                             div()
                                 .debug_selector(|| format!("usage-quota-track-{index}"))
                                 .id(format!("usage-quota-track-{index}"))
                                 .role(Role::ProgressIndicator)
-                                .aria_label(format!("{identity} {} used", safe_text(&window.label)))
+                                .aria_label(format!("{identity} {} left", safe_text(&window.label)))
                                 .aria_min_numeric_value(0.)
                                 .aria_max_numeric_value(100.)
-                                .aria_numeric_value(percent)
+                                .aria_numeric_value(left)
                                 .w_full()
                                 .h(px(7.))
                                 .rounded_full()
@@ -488,7 +512,7 @@ fn quota_windows(
                                         .h_full()
                                         .rounded_full()
                                         .bg(rgb(fill));
-                                    let fraction = percent as f32 / 100.;
+                                    let fraction = left as f32 / 100.;
                                     if animate {
                                         bar.w(gpui::relative(0.))
                                             .with_animation(
@@ -510,17 +534,6 @@ fn quota_windows(
                                 }),
                         )
                     })
-                    .when(window.percent.is_none(), |row| {
-                        row.child(
-                            div()
-                                .debug_selector(|| format!("usage-quota-empty-track-{index}"))
-                                .w_full()
-                                .h(px(7.))
-                                .rounded_full()
-                                .bg(rgb(colors.subtle))
-                                .opacity(0.5),
-                        )
-                    })
                     .when(!window.details.is_empty(), |row| {
                         row.child(
                             div()
@@ -534,6 +547,29 @@ fn quota_windows(
             );
     }
     body
+}
+
+fn quota_left(percent: Option<f64>) -> String {
+    percent.map_or_else(
+        || "Provider sent no percentage".into(),
+        |used| {
+            let severity = match QuotaSeverity::for_percent(used) {
+                QuotaSeverity::Normal => "",
+                QuotaSeverity::Warning => " \u{b7} Warning",
+                QuotaSeverity::Danger => " \u{b7} Danger",
+            };
+            format!("{}% left{severity}", (100. - used).clamp(0., 100.).round())
+        },
+    )
+}
+
+fn incident_kpis(summary: &ReportSummary) -> ReportSummary {
+    ReportSummary {
+        secondary_caption: "Recovered".into(),
+        secondary_value: "No recovery data yet".into(),
+        secondary_note: None,
+        ..summary.clone()
+    }
 }
 
 fn section_head(title: &str, colors: crate::presentation::ShellPalette) -> Div {
@@ -1004,7 +1040,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
     let header = |label: &'static str, right: bool| {
         div()
             .when(right, |cell| {
-                cell.w(px(if label == "Cost" { 180. } else { 96. }))
+                cell.w(px(if label == "Cost" { 144. } else { 72. }))
                     .flex_none()
                     .flex()
                     .justify_end()
@@ -1041,7 +1077,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
                 let id = format!("usage-model-{index}-{key}-unreported");
                 div()
                     .id(id.clone())
-                    .w(px(96.))
+                    .w(px(72.))
                     .flex_none()
                     .flex()
                     .justify_end()
@@ -1068,22 +1104,17 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
                 .flex()
                 .items_center()
                 .gap_4()
-                .h(px(44.))
+                .min_h(px(44.))
+                .py_1()
                 .border_b_1()
                 .border_color(rgb(colors.divider))
                 .font_family(MONO)
                 .text_size(px(13.))
                 .text_color(rgb(colors.ink))
+                .child(div().flex_1().min_w_0().child(safe_text(&model.name)))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(safe_text(&model.name)),
-                )
-                .child(
-                    div()
-                        .w(px(96.))
+                        .w(px(72.))
                         .flex_none()
                         .flex()
                         .justify_end()
@@ -1093,7 +1124,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
                 .child(cell("output", &model.output))
                 .child(
                     div()
-                        .w(px(180.))
+                        .w(px(144.))
                         .flex_none()
                         .flex()
                         .justify_end()
@@ -1260,11 +1291,10 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(range_toggle)
-                .child(metric_toggle),
+                .child(metric_toggle)
+                .child(range_toggle),
         )
-        .child(figures)
-        .child(divided(
+        .child(
             div()
                 .flex()
                 .flex_col()
@@ -1370,7 +1400,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
                             ),
                     )
                 }),
-        ))
+        )
         .child(divided(
             div()
                 .flex()
@@ -1379,6 +1409,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
                 .child(section_head("Per-model breakdown", colors))
                 .child(table),
         ))
+        .child(divided(figures))
         .when_some(quotas, |card, quotas| {
             let toggle_submit = submit.clone();
             card.child(divided(
@@ -1442,9 +1473,14 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
+    crate::gpui_host::shell::now_ms()
+}
+
+const KPI_TEXT_TRACK: f32 = 282.;
+
+fn kpi_value_size(value: &str) -> f32 {
+    let chars = value.chars().count().max(1) as f32;
+    (KPI_TEXT_TRACK / (chars * 0.6)).floor().clamp(22., 36.)
 }
 
 fn kpi_card(
@@ -1468,12 +1504,13 @@ fn kpi_card(
             desk::tabular(
                 div()
                     .font_family(MONO)
-                    .text_size(px(36.))
+                    .debug_selector(move || format!("{id}-value"))
+                    .min_w_0()
+                    .text_size(px(kpi_value_size(value)))
                     .line_height(px(41.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(colors.ink)),
             )
-            .truncate()
             .child(safe_text(value)),
         )
         .when_some(note, |card, note| {
@@ -1482,8 +1519,8 @@ fn kpi_card(
                     .font_family(MONO)
                     .text_size(px(12.))
                     .line_height(px(16.))
+                    .debug_selector(move || format!("{id}-note"))
                     .text_color(rgb(colors.secondary_ink))
-                    .truncate()
                     .child(safe_text(note)),
             )
         })
@@ -1701,6 +1738,42 @@ fn source_button(
     ))
 }
 
+fn task_link_buttons(
+    index: usize,
+    link: &crate::usage::TaskLink,
+    revision: u64,
+    submit: &Rc<dyn Fn(Intent)>,
+) -> Div {
+    let targets = [
+        ("task", "Open task", Some(link.session.as_str())),
+        ("owner", "Open owner", link.owner.as_deref()),
+    ];
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .children(targets.into_iter().filter_map(|(kind, label, session)| {
+            let session = session.filter(|id| crate::workspace::validate_session(id).is_ok())?;
+            let intent = Intent::SelectSession {
+                revision,
+                session_id: session.to_owned(),
+            };
+            let submit = submit.clone();
+            let selector = format!("usage-{kind}-link-{index}");
+            Some(
+                action_button(
+                    selector.clone(),
+                    label.into(),
+                    format!("{label} {}", safe_text(session)),
+                    None,
+                    Rc::new(move || submit(intent.clone())),
+                )
+                .debug_selector(move || selector),
+            )
+        }))
+}
+
 fn supports_report_chart(view: View) -> bool {
     !matches!(view, View::Overview | View::Usage)
 }
@@ -1751,7 +1824,11 @@ fn empty_report_chart(view: View, colors: crate::presentation::ShellPalette) -> 
                 .font_family(MONO)
                 .text_size(px(12.))
                 .text_color(rgb(colors.secondary_ink))
-                .child("No recorded usage in this period"),
+                .child(if view == View::Incidents {
+                    "No incidents recorded in this period"
+                } else {
+                    "No recorded usage in this period"
+                }),
         )
 }
 
@@ -2104,8 +2181,20 @@ fn render(
         .position(|view| *view == query.view)
         .unwrap_or(0);
     let keyboard = submit.clone();
-    let rail = width >= px(1080.);
-    let width = if rail { width - px(208.) } else { width };
+    let host_rail = cx.has_global::<HostRail>() && window.viewport_size().width >= px(760.);
+    let rail = !host_rail && width >= px(1080.);
+    let width = if host_rail {
+        width
+            - (window.viewport_size().width * 0.22)
+                .max(px(240.))
+                .min(px(304.))
+    } else if rail {
+        width - px(208.)
+    } else {
+        width
+    };
+    let more = window.use_keyed_state("usage-more", cx, |_, _| false);
+    let more_open = *more.read(cx);
     let navigation = div()
         .id("usage-navigation")
         .role(Role::Group)
@@ -2198,14 +2287,16 @@ fn render(
         report.is_some_and(|report| report.rows.iter().any(|row| row.quota.is_none()));
     let row_offsets = report.map_or(0, |report| {
         usize::from(matches!(query.view, View::Prompts | View::Tasks))
+            + usize::from(has_report_chart)
             + usize::from(has_kpi)
             + usize::from(has_limits_actions)
             + usize::from(has_report_chart)
-            + usize::from(!report.activity.is_empty())
             + usize::from(report.status.is_some())
             + usize::from(report.recorded_consumption.is_some())
             + usize::from(
-                query.view == View::Overview || report.rows.iter().any(|row| row.quota.is_some()),
+                query.view == View::Overview
+                    || query.view == View::Usage
+                        && report.rows.iter().any(|row| row.quota.is_some()),
             )
             + usize::from(has_overview_links)
             + usize::from(has_non_quota_rows)
@@ -2437,17 +2528,11 @@ fn render(
                     },
                 };
             let providers = report
-                .summary
-                .as_ref()
-                .map(|summary| summary.secondary_value.clone())
-                .unwrap_or_else(|| {
-                    report
-                        .rows
-                        .iter()
-                        .filter(|row| row.quota.is_some())
-                        .count()
-                        .to_string()
-                });
+                .rows
+                .iter()
+                .filter(|row| row.quota.is_some())
+                .count()
+                .to_string();
             let limits_summary = ReportSummary {
                 primary_caption: "Quota checks".into(),
                 primary_value: quota_value,
@@ -2461,11 +2546,17 @@ fn render(
             };
             body = body
                 .child(kpi_grid(&limits_summary, width, colors))
+                .children(quota_cards(&report.rows, width, &submit, colors, animate))
                 .child(limits_actions(&submit, colors));
         } else if let Some(summary) = &report.summary {
-            body = body.child(kpi_grid(summary, width, colors));
+            body = body.child(if query.view == View::Incidents {
+                kpi_grid(&incident_kpis(summary), width, colors)
+            } else {
+                kpi_grid(summary, width, colors)
+            });
         }
         if supports_report_chart(query.view) {
+            body = body.child(section_head("Activity", colors));
             if !report.bars.is_empty() {
                 let metric_state = window.use_keyed_state(
                     SharedString::from(format!("usage-report-metric-{:?}", query.view)),
@@ -2502,9 +2593,6 @@ fn render(
             } else {
                 body = body.child(empty_report_chart(query.view, colors));
             }
-        }
-        if !report.activity.is_empty() {
-            body = body.child(activity_grid(&report.activity, colors));
         }
         if let Some(status) = &report.status {
             body = body.child(
@@ -2678,8 +2766,8 @@ fn render(
                 ));
             }
         }
-        let quotas = quota_cards(&report.rows, width, &submit, colors, animate);
         if query.view == View::Overview {
+            let quotas = quota_cards(&report.rows, width, &submit, colors, animate);
             let selected_bar_state = window.use_keyed_state(
                 SharedString::from("usage-ledger-selected-bar"),
                 cx,
@@ -2692,7 +2780,7 @@ fn render(
                     cx.notify();
                 });
             });
-            body = body.child(ledger_card(LedgerCard {
+            let ledger = ledger_card(LedgerCard {
                 ledger: report.ledger.as_ref(),
                 range: query.ledger_range,
                 metric: query.ledger_metric,
@@ -2704,7 +2792,15 @@ fn render(
                 submit: &submit,
                 animate,
                 colors,
-            }));
+            });
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(section_head("Activity", colors))
+                    .child(ledger),
+            );
             let limits_submit = submit.clone();
             let incidents_submit = submit.clone();
             body = body.child(
@@ -2734,8 +2830,6 @@ fn render(
                         }),
                     )),
             );
-        } else if let Some(cards) = quotas {
-            body = body.child(cards);
         }
         if let Some(section) = &report.recorded_consumption {
             body = body.child(
@@ -2866,6 +2960,17 @@ fn render(
                             .into_any_element()
                     };
                     let lines = &row.lines;
+                    let links = match &row.accounting {
+                        Some(crate::usage::AccountingTarget::Task { session }) => report
+                            .task_links
+                            .iter()
+                            .find(|link| link.session == *session)
+                            .zip(revision)
+                            .map(|(link, revision)| {
+                                task_link_buttons(index, link, revision, &submit)
+                            }),
+                        _ => None,
+                    };
                     desk::sheet_card(colors)
                         .id(format!("usage-row-{index}"))
                         .role(Role::Group)
@@ -2877,8 +2982,15 @@ fn render(
                         .when(!lines.is_empty(), |element| {
                             element.child(stat_grid(lines, f32::from(width) - 42., colors))
                         })
+                        .children(links)
                 }),
         );
+        if !report.activity.is_empty() {
+            body = body.child(activity_grid(&report.activity, colors));
+        }
+        if more_open && !matches!(query.view, View::Overview | View::Usage) {
+            body = body.children(quota_cards(&report.rows, width, &submit, colors, animate));
+        }
     } else {
         let label = match &state.usage {
             Read::Loading => "Reading the prepared usage report".into(),
@@ -2954,14 +3066,16 @@ fn render(
                             query.view.title(),
                             colors,
                         ))
-                        .child(
-                            div()
-                                .id("usage-view-description")
-                                .font_family(MONO)
-                                .text_size(px(12.))
-                                .text_color(rgb(colors.secondary_ink))
-                                .child(query.view.description()),
-                        ),
+                        .when(more_open, |title| {
+                            title.child(
+                                div()
+                                    .id("usage-view-description")
+                                    .font_family(MONO)
+                                    .text_size(px(12.))
+                                    .text_color(rgb(colors.secondary_ink))
+                                    .child(query.view.description()),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -2982,11 +3096,30 @@ fn render(
                                 .child(desk::dot(freshness.1, 7.))
                                 .child(freshness.0),
                         )
-                        .child(desk::chip("UTC", Tone::Quiet, colors))
-                        .child(refresh),
+                        .when(more_open, |actions| {
+                            actions
+                                .child(desk::chip("UTC", Tone::Quiet, colors))
+                                .child(refresh)
+                        })
+                        .child(
+                            desk::pill_with_context(
+                                "usage-more".into(),
+                                "⌘",
+                                Tone::Quiet,
+                                36.,
+                                colors,
+                                Rc::new(move |cx| {
+                                    more.update(cx, |open, cx| {
+                                        *open = !*open;
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .aria_label("More"),
+                        ),
                 ),
         )
-        .when(has_period_bar, |head| {
+        .when(more_open && has_period_bar, |head| {
             head.child(
                 div()
                     .id("usage-period-toolbar")
@@ -3003,7 +3136,7 @@ fn render(
             )
         });
     let mut navigation = Some(navigation);
-    if let Some(forms) = incident_forms {
+    if let Some(forms) = incident_forms.filter(|_| more_open) {
         body = body.child(forms);
     }
     let page = div()
@@ -3019,9 +3152,8 @@ fn render(
         .gap_2()
         .pt_4()
         .child(head)
-        .when(!rail, |page| page.children(navigation.take()))
-        .child(controls)
-        .child(filters)
+        .when(!rail && !host_rail, |page| page.children(navigation.take()))
+        .when(more_open, |page| page.child(controls).child(filters))
         .when_some(state.usage_error.as_deref(), |panel, error| {
             panel.child(
                 div()
@@ -3049,7 +3181,7 @@ fn render(
         .min_w_0()
         .flex_1()
         .gap_4()
-        .children(navigation)
+        .children(navigation.filter(|_| rail))
         .child(page.min_w_0())
         .into_any_element()
 }
@@ -3159,10 +3291,32 @@ mod tests {
         let track = cx.debug_bounds("usage-quota-track-0").unwrap();
         let fill = cx.debug_bounds("usage-quota-fill-0").unwrap();
         assert_eq!(track.size.width, px(200.));
-        assert!((f32::from(fill.size.width) - 120.).abs() < 1.);
-        let empty = cx.debug_bounds("usage-quota-empty-track-1").unwrap();
-        assert_eq!(empty.size, track.size);
+        assert!((f32::from(fill.size.width) - 80.).abs() < 1.);
+        assert!(cx.debug_bounds("usage-quota-left-1").is_some());
+        assert!(cx.debug_bounds("usage-quota-track-1").is_none());
         assert!(cx.debug_bounds("usage-quota-fill-1").is_none());
+    }
+
+    #[test]
+    fn a_quota_window_reads_as_what_is_left_and_never_invents_a_limit() {
+        assert_eq!(quota_left(Some(27.)), "73% left");
+        assert_eq!(quota_left(Some(130.)), "0% left \u{b7} Danger");
+        assert_eq!(quota_left(None), "Provider sent no percentage");
+    }
+
+    #[test]
+    fn model_incidents_show_recovered_as_not_reported_beside_the_count() {
+        let shown = incident_kpis(&ReportSummary {
+            primary_caption: "Model incidents".into(),
+            primary_value: "4".into(),
+            primary_note: None,
+            secondary_caption: "Showing".into(),
+            secondary_value: "4".into(),
+            secondary_note: None,
+        });
+        assert_eq!(shown.primary_value, "4");
+        assert_eq!(shown.secondary_caption, "Recovered");
+        assert_eq!(shown.secondary_value, "No recovery data yet");
     }
 
     #[gpui::test]
@@ -3335,6 +3489,9 @@ mod tests {
         assert!(cx.debug_bounds("usage-kpi-grid").is_some());
         assert!(cx.debug_bounds("usage-report-chart").is_some());
         assert!(cx.debug_bounds("usage-report-metric").is_some());
+        let more = cx.debug_bounds("usage-more").expect("More button");
+        cx.simulate_click(more.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
         let prev = cx
             .debug_bounds("usage-period-prev")
             .expect("period prev button");
@@ -3407,6 +3564,9 @@ mod tests {
             });
             IncidentsPage(state)
         });
+        let more = cx.debug_bounds("usage-more").expect("More button");
+        cx.simulate_click(more.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
         let list = cx
             .debug_bounds("usage-breakdown-head")
             .expect("incident list heading");
@@ -3513,6 +3673,90 @@ mod tests {
     }
 
     #[gpui::test]
+    fn usage_task_rows_open_the_task_and_its_owner(cx: &mut gpui::TestAppContext) {
+        use crate::usage::{AccountingTarget, Report, Row, TaskLink};
+
+        struct DrillPage {
+            state: State,
+            actions: Rc<RefCell<Vec<Intent>>>,
+        }
+
+        impl Render for DrillPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let actions = self.actions.clone();
+                div()
+                    .w(px(1000.))
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                        crate::presentation::shell_palette("dark", false),
+                        px(960.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observe = actions.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Tasks;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 4,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 4,
+                value: Report {
+                    rows: vec![Row {
+                        label: "Target".into(),
+                        lines: vec!["Owner: Release run".into()],
+                        incident: None,
+                        quota: None,
+                        accounting: Some(AccountingTarget::Task {
+                            session: "ses_task".into(),
+                        }),
+                        detail: None,
+                    }],
+                    task_links: vec![TaskLink {
+                        session: "ses_task".into(),
+                        owner: Some("ses_owner".into()),
+                    }],
+                    ..Default::default()
+                },
+            });
+            DrillPage {
+                state,
+                actions: observe,
+            }
+        });
+        for selector in ["usage-task-link-0", "usage-owner-link-0"] {
+            let link = cx.debug_bounds(selector).expect("task row link");
+            cx.simulate_click(link.center(), Default::default());
+        }
+        assert_eq!(
+            *actions.borrow(),
+            ["ses_task", "ses_owner"].map(|session_id| Intent::SelectSession {
+                revision: 4,
+                session_id: session_id.into(),
+            })
+        );
+    }
+
+    #[gpui::test]
     fn session_and_project_retained_details_expose_direct_drilldown_actions(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -3606,6 +3850,100 @@ mod tests {
             cx.simulate_click(open.center(), Default::default());
             assert_eq!(*actions.borrow(), vec![expected]);
         }
+    }
+
+    #[test]
+    fn a_long_summary_value_shrinks_until_it_fits_the_narrowest_two_column_card() {
+        for value in [
+            "$213.32",
+            "$4.86 recorded",
+            "No recovery data yet",
+            "openai/gpt-5.4-codex",
+        ] {
+            let size = super::kpi_value_size(value);
+            assert!(
+                size * 0.6 * value.chars().count() as f32 <= super::KPI_TEXT_TRACK,
+                "{value} at {size}"
+            );
+        }
+        assert_eq!(super::kpi_value_size("$213.32"), 36.);
+    }
+
+    #[gpui::test]
+    fn provider_limits_counts_the_listed_providers_and_keeps_actions_below_them(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::usage::{QuotaProvider, Report, Row};
+
+        struct LimitsPage(State);
+        impl Render for LimitsPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(700.))
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.0,
+                        Rc::new(|_| {}),
+                        crate::presentation::shell_palette("dark", false),
+                        px(662.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Usage;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 2,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 2,
+                value: Report {
+                    summary: Some(ReportSummary {
+                        primary_caption: "Quota checks".into(),
+                        primary_value: "Not loaded".into(),
+                        primary_note: None,
+                        secondary_caption: "Providers".into(),
+                        secondary_value: "0".into(),
+                        secondary_note: None,
+                    }),
+                    rows: vec![Row {
+                        label: "OpenAI".into(),
+                        lines: vec![],
+                        incident: None,
+                        accounting: None,
+                        detail: None,
+                        quota: Some(QuotaProvider {
+                            account: None,
+                            status: None,
+                            windows: vec![],
+                        }),
+                    }],
+                    ..Default::default()
+                },
+            });
+            LimitsPage(state)
+        });
+        let card = cx.debug_bounds("usage-quota-card-0").unwrap();
+        let actions = cx.debug_bounds("usage-limits-actions").unwrap();
+        assert!(
+            actions.top() >= card.bottom(),
+            "actions follow the providers"
+        );
     }
 
     #[gpui::test]
@@ -3852,6 +4190,9 @@ mod tests {
                 });
                 MonthlyPage { state, width }
             });
+            let more = cx.debug_bounds("usage-more").expect("More button");
+            cx.simulate_click(more.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
             let range_30 = cx
                 .debug_bounds("usage-range-30")
                 .expect("30 days range button");

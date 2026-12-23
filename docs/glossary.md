@@ -69,7 +69,7 @@ One definition per term, with the page that specifies it. Source uses these word
 | Review item | A durable record of a decision deferred to the review box. | [Runtime](./runtime.md#review-box) |
 | Autonomy | Three independent modes, for permissions, guardrails and answers, each `manual`, `approve_for_me` or `auto`, plus root-family execution mode (`sandboxed` or `full_access`). | [Runtime](./runtime.md#autonomy) |
 | Defer | A root-family setting that turns unresolved manual waits into review items. | [Runtime](./runtime.md#review-box) |
-| Goal | A durable objective set by the user or recorded at their request with `goal set` that the runtime keeps pursuing until it is completed, stopped or exhausted. | [Runtime](./runtime.md#goal-decision-loop) |
+| Goal | A durable objective set by the user with `/goal` or by the Session with the `goal` tool, that the runtime keeps pursuing until it is completed, stopped or exhausted. | [Runtime](./runtime.md#goal-decision-loop) |
 
 ## Guidance, recall and knowledge
 
@@ -77,10 +77,9 @@ One definition per term, with the page that specifies it. Source uses these word
 | --- | --- | --- |
 | Instruction | Text the runner places in the system part of a request: the agent prompt, built-in blocks, `AGENTS.md` files. | [Runtime](./runtime.md#instructions) |
 | Skill | Loadable guidance for a task, activated explicitly or by a cue. | [Repository resources](./repository-resources.md) |
-| Harness² | The subsystem that proposes, probes and adopts changes to model guidance for a repository. | [Harness](./harness.md) |
-| Harness version | An immutable, content-addressed set of guidance items, shared by every worktree of a repository. | [Harness](./harness.md#harness-and-versions) |
-| Probe | A dry run of a task against candidate guidance. It executes no tools. | [Harness](./harness.md#round) |
-| Experience | A lesson with a cue label, recorded from one settled run, stored as an OKF concept and recalled by task text. | [Harness](./harness.md#experiences) |
+| Harness² | The subsystem that keeps lessons from observed failures and measures whether showing them helps. | [Harness](./harness.md) |
+| Lesson | A cue and a text saved after one observed contrast, offered again for the same failure or path. | [Harness](./harness.md#lessons) |
+| Experience | An OKF concept type: a lesson with a cue label and its evidence. | [Memory](./memory.md#experiences) |
 | Cue | A runtime transition that can activate a skill, such as a command, a path, compaction or recovery. | [Cue & Recall](./cue-retrieval.md#flow) |
 | Recall | Selecting skills and repository memories for one prompt, and the durable record of that selection. | [Cue & Recall](./cue-retrieval.md) |
 | Selection | The references chosen for one prompt, stored by identity and position without bodies. | [Cue & Recall](./cue-retrieval.md#receipts-and-restore) |

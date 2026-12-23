@@ -97,7 +97,7 @@ test("Idle transcript has no recording signal and fits wide, tablet and phone wi
       })()`)).toEqual(["0px", width > 815 ? height - 313 : expect.any(Number), width > 815 ? 2 : 1, true])
       expect(idle.text).toContain("Transcript")
       expect(idle.text).toContain("Live notes")
-      expect(idle.text).toContain("Questions")
+      expect(idle.text).not.toContain("Questions")
       expect(idle.text).toContain("Decisions")
       expect(idle.winOverflowX).toBeLessThanOrEqual(0)
       expect(idle.scrollOverflowX).toBeLessThanOrEqual(0)

@@ -520,6 +520,8 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_even_while_running() 
         current: None,
         default: None,
         running: false,
+        agents: Vec::new(),
+        location_default: None,
     };
     state.models = Read::Ready(AtRevision {
         revision: 6,

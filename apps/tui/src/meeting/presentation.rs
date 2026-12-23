@@ -11,17 +11,17 @@ use crate::{
 pub(super) fn items(state: &State) -> Vec<Item> {
     use Item::*;
     if state.room["meeting_id"].is_null() {
-        return vec![Start, Refresh, Join];
+        return vec![Start, Refresh, Join, Source, Mic, Recent];
     }
     let mut rows = vec![Chat, Transcript, Notes];
     if state.phase() == "ready" {
         rows.push(Leave);
     } else if state.active() {
-        rows.extend([Mode, Enable, Mute, Interrupt, Speak, Leave]);
+        rows.extend([Mode, Enable, Mute, Pause, Interrupt, Speak, Leave]);
     } else {
         rows.push(Start);
     }
-    rows.extend([Activity, Refresh]);
+    rows.extend([Ask, Activity, Refresh]);
     if !state.active() {
         rows.push(Join);
     }
@@ -128,6 +128,21 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
         Item::Leave => ("Leave meeting", "Keep chat".into(), ERROR, None),
         Item::Refresh => ("Refresh", String::new(), SUBDUED, None),
         Item::Join => ("Join a Meet link", String::new(), INFO, None),
+        Item::Source => ("Source", crate::controls::capture_summary(app), TEXT, None),
+        Item::Mic => (
+            "Microphone",
+            if crate::controls::capture_defaults(app).1 {
+                "On".into()
+            } else {
+                "Off".into()
+            },
+            TEXT,
+            None,
+        ),
+        Item::Pause if state.paused() => ("Resume", "Paused".into(), WARNING, None),
+        Item::Pause => ("Pause", "Capturing".into(), TEXT, None),
+        Item::Ask => ("Ask about this meeting", "Private chat".into(), INFO, None),
+        Item::Recent => ("Recent meetings", "Recaps".into(), INFO, None),
     };
     let value = trim_cells(&safe(&value), width.saturating_sub(11 + cell_width(title)));
     CompactOption {
@@ -212,13 +227,13 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
     if state.reading()
         || matches!(
             state.screen,
-            Screen::Speech | Screen::Review | Screen::Activity | Screen::Link
+            Screen::Speech | Screen::Review | Screen::Activity | Screen::Link | Screen::Ask
         )
     {
         return document(app, size);
     }
     let title = if state.room["meeting_id"].is_null() {
-        "Meeting capture".into()
+        "New meeting".into()
     } else {
         format!("Google Meet · {}", state.phase())
     };
@@ -251,6 +266,8 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
         Item::Notes => "Summary, decisions and proposed actions · read only".to_owned(),
         Item::Speak => "Review public text · never include secrets".to_owned(),
         Item::Join => "Uses your saved audio source and microphone".to_owned(),
+        Item::Source | Item::Mic => "Saved on this machine for the next join".to_owned(),
+        Item::Pause => "Pause or resume capture".to_owned(),
         _ => "Private work stays in the Session".to_owned(),
     };
     let arrows = format!(
@@ -270,7 +287,7 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
         help
     };
     let footer_width = width.saturating_sub(10);
-    let footer = [
+    let mut footer = vec![
         if width < 42 {
             format!("{arrows} · {submit} · esc")
         } else {
@@ -279,7 +296,33 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
         trim_cells(&safe(&notice), footer_width),
         trim_cells(&safe(&help), footer_width),
     ];
+    if !state.room["meeting_id"].is_null() && width >= 60 {
+        footer.push(trim_cells(&safe(&status(state)), footer_width));
+    }
     dialog::compact_panel(&title, &options, selected, "", &footer, size)
+}
+
+/// Connection, position and level as far as the client holds them.
+fn status(state: &State) -> String {
+    let heard = state.notes["segments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|segment| segment["start_ms"].as_u64())
+        .chain(state.room["partial_start_ms"].as_u64())
+        .max()
+        .map_or_else(
+            || "Elapsed not reported".to_owned(),
+            |ms| format!("Heard to {}:{:02}", ms / 60_000, ms / 1_000 % 60),
+        );
+    let link = if state.is_disconnected() {
+        "Reconnecting… · "
+    } else if state.paused() {
+        "Paused · "
+    } else {
+        ""
+    };
+    format!("{link}{heard} · Level not reported")
 }
 
 fn source_label(source: Option<&str>) -> Option<&'static str> {
@@ -434,7 +477,32 @@ pub(super) fn segment_lines(
     meta + orig_lines + trans_lines
 }
 
-fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
+fn ended_without_speech(state: &State) -> bool {
+    field(&state.room, "phase") == Some("left")
+        && state.notes["meeting_id"] == state.room["meeting_id"]
+        && state.notes["segments"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+}
+
+fn no_speech() -> [(&'static str, Color, bool); 3] {
+    [
+        ("Meeting ended", INFO, true),
+        ("No speech detected", TEXT, true),
+        (
+            "No transcript was created. Check the audio source in Meeting defaults before the next call.",
+            SUBDUED,
+            false,
+        ),
+    ]
+}
+
+/// The transcript column and the live notes column when a meeting transcript has room for both.
+fn columns(screen: Screen, width: usize) -> Option<(usize, usize)> {
+    (screen == Screen::Transcript && width >= 90).then(|| (width * 3 / 5, width - width * 3 / 5))
+}
+
+fn body(app: &App, screen: Screen, width: usize) -> Vec<(String, Color, bool)> {
     let state = &app.meeting;
     let mut lines = Vec::new();
     let mut add = |text: &str, ink: Color, bold: bool| {
@@ -442,9 +510,9 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
             lines.push((piece, ink, bold));
         }
     };
-    if state.screen == Screen::Review {
+    if screen == Screen::Review {
         add(&state.speech.text(), TEXT, false);
-    } else if state.screen == Screen::Activity {
+    } else if screen == Screen::Activity {
         let room = &state.room;
         add("PRIVATE SESSION", INFO, true);
         if let Some(title) = field(room, "title") {
@@ -538,7 +606,12 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
             SUBDUED,
             false,
         );
-    } else if state.screen == Screen::Transcript {
+    } else if screen == Screen::Transcript {
+        if ended_without_speech(state) {
+            for (text, ink, bold) in no_speech() {
+                add(text, ink, bold);
+            }
+        }
         let live_translate = state.live_translate_active();
         for segment in state.notes["segments"].as_array().into_iter().flatten() {
             let (original, translated) = segment_channels(
@@ -574,15 +647,27 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
         }
     } else {
         let notes = &state.notes;
-        if let Some(summary) = field(notes, "summary") {
-            add("Summary", INFO, true);
-            add(summary, TEXT, false);
+        if ended_without_speech(state) {
+            for (text, ink, bold) in no_speech() {
+                add(text, ink, bold);
+            }
         }
-        if let Some(plan) = field(notes, "plan") {
-            add("Plan", INFO, true);
-            add(plan, TEXT, false);
+        if screen == Screen::Notes {
+            if let Some(summary) = field(notes, "summary") {
+                add("Summary", INFO, true);
+                add(summary, TEXT, false);
+            }
+            if let Some(plan) = field(notes, "plan") {
+                add("Plan", INFO, true);
+                add(plan, TEXT, false);
+            }
         }
-        for (heading, key) in [("Findings", "findings"), ("Proposed actions", "proposals")] {
+        let lists: &[(&str, &str)] = if screen == Screen::Actions {
+            &[("Findings", "findings"), ("Proposed actions", "proposals")]
+        } else {
+            &[]
+        };
+        for &(heading, key) in lists {
             let items = notes[key].as_array().into_iter().flatten();
             let mut shown = false;
             for item in items {
@@ -607,7 +692,12 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
         }
     }
     if lines.is_empty() {
-        lines.push(("No transcript yet".into(), SUBDUED, false));
+        let empty = match screen {
+            Screen::Notes => "No summary yet",
+            Screen::Actions => "No actions yet",
+            _ => "No transcript yet",
+        };
+        lines.push((empty.into(), SUBDUED, false));
     }
     lines
 }
@@ -618,7 +708,31 @@ pub(super) fn range(app: &App, size: (usize, usize)) -> (usize, usize) {
     let page = height
         .saturating_sub(if state.screen == Screen::Review { 6 } else { 4 })
         .max(1);
-    (page, body(app, width).len().saturating_sub(page))
+    let shown = columns(state.screen, width).map_or(width, |split| split.0);
+    (
+        page,
+        body(app, state.screen, shown).len().saturating_sub(page),
+    )
+}
+
+/// The private chat's reply to its newest prompt.
+fn answer(app: &App) -> Option<String> {
+    if !super::attached(app) {
+        return None;
+    }
+    let messages = &app.transcript.messages;
+    let asked = messages
+        .iter()
+        .rposition(|message| message["type"] == "user")?;
+    let text = messages[asked..]
+        .iter()
+        .filter(|message| message["type"] == "assistant")
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
 }
 
 fn document(app: &App, size: (usize, usize)) -> CompactPanel {
@@ -628,8 +742,13 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
     let page = height.saturating_sub(if review { 6 } else { 4 }).max(1);
     let title = match state.screen {
         Screen::Activity => "Activity".to_owned(),
-        Screen::Transcript => format!("Meet transcript · {}", state.transcript_view.label()),
-        Screen::Notes => "Summary & actions".to_owned(),
+        Screen::Transcript => format!(
+            "[Transcript] Summary Actions · {}",
+            state.transcript_view.label()
+        ),
+        Screen::Notes => "Transcript [Summary] Actions".to_owned(),
+        Screen::Actions => "Transcript Summary [Actions]".to_owned(),
+        Screen::Ask => "Ask about this meeting".to_owned(),
         Screen::Speech => "Public speech · type a draft".to_owned(),
         Screen::Link => "Meet link or code".to_owned(),
         _ => "Speak to everyone?".to_owned(),
@@ -660,32 +779,83 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
                 ),
             ],
         ),
-        line("", TEXT, false),
+        line(
+            &if state.reading() {
+                status(state)
+            } else {
+                String::new()
+            },
+            SUBDUED,
+            false,
+        ),
     ];
     let mut cursor = None;
     let mut options = Vec::new();
     let submit = hint(app, "dialog.select.submit");
-    let help = if matches!(state.screen, Screen::Speech | Screen::Link) {
+    let help = if matches!(state.screen, Screen::Speech | Screen::Link | Screen::Ask) {
         let linking = state.screen == Screen::Link;
-        let input = if linking { &state.link } else { &state.speech };
+        let asking = state.screen == Screen::Ask;
+        let input = if linking {
+            &state.link
+        } else if asking {
+            &state.ask
+        } else {
+            &state.speech
+        };
         let (visible, (col, y)) = input.view(width.saturating_sub(6), page);
         cursor = Some((3 + col, 2 + y));
         lines.extend(visible.iter().map(|text| line(text, TEXT, false)));
-        if linking {
+        if asking {
+            if let Some(answer) = answer(app) {
+                lines.push(line("", TEXT, false));
+                let room = page.saturating_sub(visible.len() + 1);
+                let wrapped = terminal::wrap(&answer, width.saturating_sub(6));
+                lines.extend(
+                    wrapped
+                        .iter()
+                        .skip(wrapped.len().saturating_sub(room))
+                        .map(|text| line(text, TEXT, false)),
+                );
+            }
+            format!("{submit} ask · esc back")
+        } else if linking {
             format!("{submit} join · esc cancel")
         } else {
             format!("{submit} review · esc cancel")
         }
     } else {
-        let body = body(app, width);
+        let split = columns(state.screen, width);
+        let body = body(app, state.screen, split.map_or(width, |split| split.0));
         let max = body.len().saturating_sub(page);
         let top = state.scroll.unwrap_or(max).min(max);
-        lines.extend(
-            body.into_iter()
-                .skip(top)
-                .take(page)
-                .map(|(text, ink, bold)| line(&text, ink, bold)),
-        );
+        if let Some((left, right)) = split {
+            let mut notes = vec![("LIVE NOTES".to_owned(), INFO, true)];
+            notes.extend(self::body(app, Screen::Notes, right));
+            notes.extend(self::body(app, Screen::Actions, right));
+            let mut spoken = body.into_iter().skip(top);
+            let mut noted = notes.into_iter();
+            for _ in 0..page {
+                let cell = |part: Option<(String, Color, bool)>, x: usize, room: usize| {
+                    let (text, ink, bold) = part.unwrap_or((String::new(), TEXT, false));
+                    (x, trim_cells(&safe(&text), room), style(ink, PANEL, bold))
+                };
+                lines.push(row(
+                    width,
+                    vec![
+                        cell(spoken.next(), 3, left.saturating_sub(6)),
+                        (left, "│".into(), style(SUBDUED, PANEL, false)),
+                        cell(noted.next(), left + 3, right.saturating_sub(6)),
+                    ],
+                ));
+            }
+        } else {
+            lines.extend(
+                body.into_iter()
+                    .skip(top)
+                    .take(page)
+                    .map(|(text, ink, bold)| line(&text, ink, bold)),
+            );
+        }
         let arrows = format!(
             "{}{}",
             hint(app, "dialog.select.prev"),

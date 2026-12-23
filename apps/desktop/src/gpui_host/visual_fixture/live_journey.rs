@@ -201,6 +201,59 @@ impl Journey {
         check(
             self.update(cx, |desktop, _, _| desktop.draft.text() == DRAFT)?,
             || "Live control changed the composer draft".into(),
+        )?;
+        self.double_escape_stops(cx).await
+    }
+
+    async fn double_escape_stops(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+        use objc2::{
+            msg_send,
+            runtime::{AnyObject, Bool},
+            sel,
+        };
+        let generation =
+            crate::interaction::Generation("cf3aa01e-85ca-42fd-af3a-dd706075cb34".into());
+        let mut active = (*self.fixture.snapshot()).clone();
+        let view = active.interaction.as_mut().ok_or("Missing live view")?;
+        view.status = Read::Ready(Status::Active {
+            platform: crate::interaction::Platform::Macos,
+            generation: generation.clone(),
+            label: "Synthetic window".into(),
+        });
+        *self.fixture.state.borrow_mut() = Arc::new(active);
+        self.until(cx, "active control", |desktop| {
+            desktop.live_view().and_then(View::stoppable).is_some()
+        })
+        .await?;
+        MIRROR_COMPOSER.set(false);
+        self.update(cx, |desktop, window, cx| {
+            window.focus(&desktop.composer.focus_handle(cx), cx);
+        })?;
+        self.until(cx, "composer focus", |desktop| {
+            desktop.composer.is_native_first_responder()
+        })
+        .await?;
+        for _ in 0..2 {
+            let handled: Bool = self.update(cx, |desktop, _, _| {
+                let native = desktop.composer.native_window().cast::<AnyObject>();
+                unsafe {
+                    let editor: *mut AnyObject = msg_send![native, firstResponder];
+                    let delegate: *mut AnyObject = msg_send![editor, delegate];
+                    msg_send![delegate, textView: editor, doCommandBySelector: sel!(cancelOperation:)]
+                }
+            })?;
+            check(handled.as_bool(), || {
+                "The composer did not take Escape".into()
+            })?;
+        }
+        let fixture = self.fixture.clone();
+        self.until(cx, "Stop from double Escape", move |_| {
+            !fixture.executed().is_empty()
+        })
+        .await?;
+        check(
+            self.fixture.executed() == [Command::Stop(generation)],
+            || "Double Escape must send exactly one Stop".into(),
         )
     }
 }
@@ -242,6 +295,7 @@ pub fn live_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Strin
             "machine": "Synthetic Mac"
         }))),
         pill_action: None,
+        last_engaged: None,
     });
     let fixture = Rc::new(LiveFixture {
         state: RefCell::new(Arc::new(state)),

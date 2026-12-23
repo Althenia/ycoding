@@ -51,6 +51,9 @@ pub fn capabilities(info: &model::Info, safety_margin_tokens: i64) -> Capabiliti
 }
 
 pub fn hard_input_cap_tokens(capabilities: &Capabilities) -> i64 {
+    if capabilities.context_window_tokens <= 0 {
+        return i64::MAX;
+    }
     capabilities.context_window_tokens - capabilities.context_safety_margin_tokens
 }
 
@@ -202,6 +205,9 @@ pub fn breakdown(usage: Usage) -> Breakdown {
 }
 
 pub fn level(capabilities: &Capabilities, policy: &Resolved, estimate: i64) -> Level {
+    if capabilities.context_window_tokens <= 0 {
+        return Level::Normal;
+    }
     let cap = hard_input_cap_tokens(capabilities);
     if cap <= 0 || estimate >= cap {
         return Level::Mandatory;

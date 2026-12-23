@@ -46,7 +46,7 @@ async fn eventually(mut done: impl FnMut() -> bool) {
 fn macos_inhibitor_holds_display_and_idle_sleep_for_the_owner_pid() {
     let command = macos_inhibitor(4242);
     assert_eq!(command.program, "/usr/bin/caffeinate");
-    assert_eq!(command.args, ["-d", "-i", "-w", "4242"]);
+    assert_eq!(command.args, ["-d", "-i", "-s", "-w", "4242"]);
     assert!(matches!(command.stdin, Input::Ignore));
     assert!(matches!(command.stdout, Output::Ignore));
     assert!(matches!(command.stderr, Output::Ignore));

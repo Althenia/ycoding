@@ -593,6 +593,10 @@ Report concrete defects with file and symbol evidence.`,
             text: "`model_context_window_tokens` is a global setting that defaults to `500000`. It caps larger catalog and discovered context windows, including Antigravity ACP capacity, before YCoding budgets a Session or displays the model limit. Smaller model windows stay unchanged. Project configuration cannot change this value, while an explicit `providers.<id>.models.<id>.limit.context` remains the final per-model override.",
           },
           {
+            kind: "paragraph",
+            text: "A model with no known `limit.context`, such as a local model that no catalog lists, is sent without YCoding's input budget check. Nothing compacts it automatically or retries a request the provider refuses as too long; the error shows the provider's message and the setting to add. `/compact` asks you to set the limit, no output cap is sent without `limit.output`, and its window reads as unknown.",
+          },
+          {
             kind: "code",
             language: "jsonc",
             label: "Global ycoding.jsonc",

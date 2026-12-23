@@ -33,3 +33,8 @@
 @media (max-width: 600px) {
   .projects.projects--focused .project-member > .project-actions { grid-column: 1 / -1; grid-row: auto; }
 }
+.projects.projects--focused .project-member:has(> .project-member__icon) { grid-template-columns: auto minmax(0, 1fr) auto; }
+.projects.projects--focused .project-member > .project-member__icon { grid-column: 1; grid-row: 1; align-self: center; }
+.projects.projects--focused .project-member:has(> .project-member__icon) > :not(.project-member__icon, .project-member__head, .project-actions) { grid-column: 2 / -1; }
+.projects.projects--focused .project-member:has(> .project-member__icon) > .project-member__head { grid-column: 2; }
+.projects.projects--focused .project-member:has(> .project-member__icon) > .project-actions { grid-column: 3; grid-row: 1; flex-wrap: nowrap; }

@@ -130,7 +130,7 @@ type DashboardView = {
   visible: boolean
   waiting: boolean
   trailing: boolean
-  readonly flights: Set<{ readonly restore: () => void; readonly publication: boolean; readonly supersededBy: (keys: readonly string[]) => boolean }>
+  readonly flights: Set<{ readonly restore: () => void; readonly publication: boolean; readonly quiet: boolean; readonly supersededBy: (keys: readonly string[]) => boolean }>
 }
 
 const dashboardView = (): DashboardView => ({ input: {}, keys: [], visible: false, waiting: false, trailing: false, flights: new Set() })
@@ -260,6 +260,10 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
         const usage = input.operation.startsWith("usage.") || input.operation.startsWith("providerUsage.")
         const withSignal = (request: RemoteTransportRequest) => usage ? { ...request, signal } : request
         let outcome = await link.request(scope, input.operation, withSignal(input.request(refresh)))
+        for (let attempt = 1; attempt <= 3 && !signal.aborted && outcome.status === "unavailable" && (outcome.reason === "request-limit" || outcome.reason === "in-flight-limit"); attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, attempt * 1_000))
+          outcome = await link.request(scope, input.operation, withSignal(input.request(refresh)))
+        }
         if (usage && (signal.aborted || outcome.status === "unavailable" && outcome.reason === "cancelled")) {
           throw new Error(describeOutcome({ status: "unavailable", reason: "cancelled" }, input.label))
         }
@@ -380,6 +384,14 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
       view.trailing = true
       return
     }
+    const quiet = reason === "reconnect" && target === "quota"
+    if (reason === "refresh" || reason === "retry" && (target === undefined || target === "quota")) {
+      view.flights.forEach((flight) => {
+        if (!flight.quiet) return
+        view.flights.delete(flight)
+        flight.restore()
+      })
+    }
     const current = owner.state.data ?? { reports: {} }
     const wants = (section: UsageSectionName, previous: UsageSection<unknown> | undefined) => {
       if (target !== undefined && section !== target || previous?.phase === "loading") return false
@@ -397,7 +409,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     })
     if (!overview && !quota && reports.length === 0) return
 
-    const refresh = reason === "entry" || reason === "refresh" || reason === "filter" || reason === "stats" || reason === "retry" && reports.length > 0
+    const refresh = reason === "refresh" || reason === "retry"
     const requestKey = JSON.stringify(reports.map(({ key }) => key))
     const pendingRead = settling ? cache.pending.get(requestKey) : undefined
     if (pendingRead !== undefined) {
@@ -414,6 +426,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     const previousReports = reports.map(({ key }) => [key, current.reports[key]] as const)
     const controller = new AbortController()
     const flight = {
+      quiet,
       publication: settling || published || reason === "entry" || reason === "refresh" || reason === "reconnect",
       supersededBy: (keys: readonly string[]) => reason !== "retry" || reports.some(({ key }) => !keys.includes(key)),
       restore: () => {
@@ -433,7 +446,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     const loading = <T>(previous: UsageSection<T> | undefined): UsageSection<T> => ({ ...previous, phase: "loading", message: undefined })
     owner.setData({
       overview: overview ? loading(current.overview) : current.overview,
-      quota: quota ? loading(current.quota) : current.quota,
+      quota: quota && !quiet ? loading(current.quota) : current.quota,
       reports: cache.update(current.reports, previousReports.map(([key, section]) => [key, loading(section)])),
     })
 
@@ -552,6 +565,13 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
   const refetchFresh = async (keys: readonly (readonly unknown[])[]) => {
     keys.forEach((key) => refreshing.add(JSON.stringify(key)))
     await Promise.all(keys.map((queryKey) => client.refetchQueries({ queryKey, type: "all" })))
+  }
+
+  const rereadUsage = async (scope: QueryScope) => {
+    await Promise.all(
+      [remoteKeys.usageSummary(scope), remoteKeys.usageForecast(scope), remoteKeys.usageProviders(scope)]
+        .map((queryKey) => client.refetchQueries({ queryKey, type: "all" }, { cancelRefetch: false })),
+    )
   }
 
   const refreshUsage = async (scope: QueryScope) => {
@@ -1172,7 +1192,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
 
   return {
     coordination, projectWork, controlProjectTasks, projectContinuity, swarmBoard, refreshCoordination, changeCoordination, deleteProjectSession, createProjectSession, projectCandidates, childSnapshot, childTeam,
-    usageProviders, usageSummary, usageForecast, usageReport, usageStage, selectUsageDashboardInput, releaseUsageDashboard, loadUsageDashboard, refreshUsage, retryUsageReport,
+    usageProviders, usageSummary, usageForecast, usageReport, usageStage, selectUsageDashboardInput, releaseUsageDashboard, loadUsageDashboard, refreshUsage, rereadUsage, retryUsageReport,
     incidentReport, incidentRecent, incidentGuidance, clearIncidentGuidance, retryIncidentReport, retryIncidentRecent, retryIncidentGuidance,
     monitoring, request: link.request, sessionDefaults, sessionDefaultsMutation, machineUpdate, keepAwake, keepAwakeMutation, toggleKeepAwake, workspaces, browseDirectory, openWorkspace,
   }

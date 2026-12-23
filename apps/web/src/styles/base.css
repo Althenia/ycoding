@@ -37,6 +37,23 @@ html {
 
 }
 
+:where(button) {
+  appearance: none;
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-control);
+  background: var(--yc-plane-sheet);
+  color: inherit;
+  font: inherit;
+}
+
+:where(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select, textarea) {
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-control);
+  background: var(--yc-plane-recess);
+  color: inherit;
+  font: inherit;
+}
+
 :where(.code-block pre, .table-scroll, .usage-table-wrap, .team-view__output pre, .file-change-card__diff, .transcript pre) {
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { createInteractionControl, createSteerDraft, createSteerField, InteractionRejected, interactionMachineLabel, interactionTaskLabel, interactionViewLabel, readInteractionStatus, type InteractionStatus, type InteractionView } from "./interaction-control"
+import { createInteractionControl, stopNotSent, interactionControlVisible, createSteerDraft, createSteerField, InteractionRejected, interactionMachineLabel, interactionTaskLabel, interactionViewLabel, readInteractionStatus, type InteractionStatus, type InteractionView } from "./interaction-control"
 
 const generation = "cf3aa01e-85ca-42fd-af3a-dd706075cb34"
 const attended = {
@@ -550,4 +550,117 @@ test("115: Mac setup filters capabilities strictly to the selected features", as
   )
   expect(chromeOnly.map((row) => row.key)).toEqual(["extensionAttended"])
   expect(chromeOnly[0]?.statusLabel).toBe("Available")
+})
+
+test("Stop control stays offered and sendable after Pause, Stop action, Resume and a correction until the status is read", async () => {
+  const paused = { ...attended, state: "paused", reason: "user_takeover" }
+  for (const [initial, act] of [
+    [attended, (live: ReturnType<typeof harness>) => live.control.pause(generation)],
+    [attended, (live: ReturnType<typeof harness>) => live.control.stopAction(generation)],
+    [paused, (live: ReturnType<typeof harness>) => live.control.resume(generation)],
+    [attended, (live: ReturnType<typeof harness>) => void live.control.steer(generation, "Show me only")],
+  ] as const) {
+    const live = harness(initial)
+    await settled()
+    live.setStatus(undefined)
+    act(live)
+    live.release()
+    await settled()
+    const view = live.view()
+    if (!view) throw new Error("view")
+    expect(view.status).toBe("error")
+    expect(view.held).toBe(generation)
+    expect(interactionControlVisible(view)).toBe(true)
+    live.control.stop(generation)
+    expect(live.calls.at(-1)).toEqual({ operation: "stop", input: { generation } })
+  }
+})
+
+test("an accepted Stop control stays offered until a status read reports the end", async () => {
+  const live = harness(attended)
+  await settled()
+  live.setStatus(undefined)
+  live.control.stop(generation)
+  live.release()
+  await settled()
+  expect(live.view()?.held).toBe(generation)
+  live.setStatus({ state: "stopped", platform: "macos", generation, reason: "stopped", cleanup: "complete", control: "attended" })
+  await live.control.refresh()
+  await settled()
+  expect(live.view()?.held).toBeUndefined()
+  live.setStatus(undefined)
+  live.control.change(generation)
+  await settled()
+  expect(live.view()?.held).toBeUndefined()
+})
+
+test("a grant that replaced the shown one, or was never read, can still be stopped when its status read fails", async () => {
+  const replacement = "b6559809-6be6-4483-a5a1-5c6046cdfd7b"
+  for (const initial of [attended, undefined]) {
+    const live = harness(initial)
+    await settled()
+    live.setStatus(undefined)
+    live.control.change(replacement)
+    await settled()
+    expect(live.view()?.held).toBe(replacement)
+    live.control.stop(generation)
+    expect(live.calls).toEqual([])
+    live.control.stop(replacement)
+    expect(live.calls).toEqual([{ operation: "stop", input: { generation: replacement } }])
+  }
+})
+
+test("a late event naming a replaced grant leaves Stop control on the live one through a failed read", async () => {
+  const replacement = "b6559809-6be6-4483-a5a1-5c6046cdfd7b"
+  const live = harness(attended)
+  await settled()
+  live.setStatus({ ...attended, generation: replacement })
+  live.control.change(replacement)
+  await settled()
+  live.setStatus(undefined)
+  live.control.change(generation)
+  await settled()
+  expect(live.view()?.held).toBe(replacement)
+  live.control.stop(replacement)
+  expect(live.calls).toEqual([{ operation: "stop", input: { generation: replacement } }])
+})
+
+test("a late event naming a grant that ended before a reconnect offers no Stop control", async () => {
+  const live = harness({ state: "stopped", platform: "macos", generation, reason: "stopped", cleanup: "complete", control: "attended" })
+  await settled()
+  live.control.setSource(undefined, { preserve: true })
+  live.control.setSource({
+    status: async () => "error",
+    preview: async () => undefined,
+    stop: async () => undefined,
+  }, { preserve: true })
+  live.control.change(generation)
+  await settled()
+  expect(live.view()?.held).toBeUndefined()
+})
+
+test("Stop control while disconnected says it was not sent and keeps the control shown", async () => {
+  const live = harness(attended)
+  await settled()
+  live.control.setSource(undefined, { preserve: true })
+  live.control.stop(generation)
+  expect(live.calls).toEqual([])
+  expect(live.view()?.notice).toBe(stopNotSent)
+  expect(live.view()?.status).toMatchObject({ state: "active", generation })
+})
+
+test("a reconnect whose status read fails still offers Stop control for the same Session", async () => {
+  const live = harness(attended)
+  await settled()
+  const sent: string[] = []
+  live.control.setSource(undefined, { preserve: true })
+  live.control.setSource({
+    status: async () => "error",
+    preview: async () => undefined,
+    stop: async (value) => { sent.push(value) },
+  }, { preserve: true })
+  await settled()
+  expect(live.view()?.held).toBe(generation)
+  live.control.stop(generation)
+  expect(sent).toEqual([generation])
 })

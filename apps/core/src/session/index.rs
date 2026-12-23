@@ -63,6 +63,46 @@ pub fn is_recovering(error: &Error) -> bool {
     matches!(error, Error::Domain { kind, .. } if *kind == PROJECTION_RECOVERING)
 }
 
+const RECOVERY_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const RECOVERY_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+pub(crate) struct RecoveryWait {
+    progress: u64,
+    moved: std::time::Instant,
+}
+
+impl RecoveryWait {
+    pub(crate) fn new() -> Self {
+        Self {
+            progress: journal::progress(),
+            moved: std::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn progressing(&mut self) -> bool {
+        let progress = journal::progress();
+        if progress != self.progress {
+            self.progress = progress;
+            self.moved = std::time::Instant::now();
+        }
+        self.moved.elapsed() < RECOVERY_STALL_LIMIT
+    }
+}
+
+pub(crate) async fn once_recovered<T>(
+    mut read: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut wait = RecoveryWait::new();
+    loop {
+        match read() {
+            Err(error) if is_recovering(&error) && wait.progressing() => {
+                crate::exec::sleep(RECOVERY_POLL).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 fn cause(error: &Error) -> &'static str {
     match error {
         Error::SnapshotLimit => "snapshot_limit",
@@ -1826,6 +1866,7 @@ type DegradedObserver = dyn Fn() -> bool + Send + Sync;
 pub struct Recovery {
     pub recovered: bool,
     pub more: bool,
+    pub reason: Option<&'static str>,
 }
 
 #[must_use]
@@ -1852,6 +1893,7 @@ pub struct SessionIndex {
     /// agree on which commits the backlog must carry.
     needs_recovery: AtomicBool,
     backlog: Mutex<Backlog>,
+    commit_gate: Mutex<()>,
     recovery_read: Mutex<Weak<Snapshot>>,
     degraded_observers: Mutex<Vec<Arc<DegradedObserver>>>,
     state: Mutex<()>,
@@ -1897,6 +1939,7 @@ impl SessionIndex {
             current: ArcSwapOption::empty(),
             needs_recovery: AtomicBool::new(true),
             backlog: Mutex::default(),
+            commit_gate: Mutex::default(),
             recovery_read: Mutex::default(),
             degraded_observers: Mutex::default(),
             state: Mutex::new(()),
@@ -1960,6 +2003,10 @@ impl SessionIndex {
                 let Some(index) = weak.upgrade() else {
                     return false;
                 };
+                let gate = index
+                    .commit_gate
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 if index.needs_recovery.load(AtomicOrdering::Acquire) {
                     let mut backlog = index
                         .backlog
@@ -1991,6 +2038,7 @@ impl SessionIndex {
                 }))
                 .unwrap_or(Err(Error::Rejected("session index projection panicked")));
                 drop(guard);
+                drop(gate);
                 if let Err(error) = applied {
                     index.degrade(&error);
                 }
@@ -2130,8 +2178,8 @@ impl SessionIndex {
         };
         if plan.rebuild_partitions > 0 {
             {
+                self.stage_rebuild();
                 let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                *self.backlog.lock().unwrap_or_else(PoisonError::into_inner) = Backlog::default();
                 self.hydrate_locked(&mut guard, client)?;
                 self.catch_up_locked(&mut guard, client)?;
             }
@@ -2150,6 +2198,7 @@ impl SessionIndex {
                 held_partitions: 0,
                 build_epoch: plan.next_build_epoch,
                 has_more: ingest_more,
+                rebuild_reason: plan.rebuild_reason,
             });
         }
         let mut report = journal::ReplayReport {
@@ -2160,6 +2209,7 @@ impl SessionIndex {
             held_partitions: 0,
             build_epoch: plan.current_build_epoch,
             has_more: ingest_more,
+            rebuild_reason: None,
         };
         journal::apply_pending(
             client,
@@ -2173,6 +2223,23 @@ impl SessionIndex {
             },
         )?;
         Ok(report)
+    }
+
+    fn stage_rebuild(&self) {
+        let _gate = self
+            .commit_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut backlog = self.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        *backlog = Backlog::default();
+        self.needs_recovery.store(true, AtomicOrdering::Release);
+    }
+
+    pub fn retirement_hold(&self, client: &Client) -> Result<Option<i64>, Error> {
+        if !journal::supported(client) {
+            return Ok(None);
+        }
+        journal::position(&client.snapshot()?).map(Some)
     }
 
     fn apply_journal_entry_locked(
@@ -2229,6 +2296,14 @@ impl SessionIndex {
         journal::publish_changes(client, changes, limits)
     }
 
+    pub fn recover_if_needed_observed(
+        &self,
+        client: &Client,
+        progress: std::rc::Rc<dyn Fn()>,
+    ) -> Result<Recovery, Error> {
+        journal::observe_writes(progress, || self.recover_if_needed(client))
+    }
+
     /// Rebuilds a degraded index from committed rows, then re-applies the
     /// changes committed while it rebuilt. Commands are never replayed.
     pub fn recover_if_needed(&self, client: &Client) -> Result<Recovery, Error> {
@@ -2245,6 +2320,7 @@ impl SessionIndex {
                     let report = self.sync_durable_journal(client)?;
                     recovery.recovered = report.rebuilt_partitions > 0 || report.applied > 0;
                     recovery.more = report.has_more;
+                    recovery.reason = report.rebuild_reason;
                 }
             }
         } else {
@@ -2261,10 +2337,13 @@ impl SessionIndex {
                     self.hydrate_locked(&mut guard, client)?;
                     self.catch_up_locked(&mut guard, client)?;
                     recovery.recovered = true;
+                    recovery.reason = Some("degraded");
                 }
             }
             if recovery.recovered && journal::supported(client) {
-                recovery.more = self.sync_durable_journal(client)?.has_more;
+                let report = self.sync_durable_journal(client)?;
+                recovery.more = report.has_more;
+                recovery.reason = recovery.reason.or(report.rebuild_reason);
             }
         }
         let skills = crate::session::skill_status::recover_durable_if_needed(client)?;
@@ -2272,6 +2351,7 @@ impl SessionIndex {
         Ok(Recovery {
             recovered: recovery.recovered || skills.recovered || incidents.recovered,
             more: recovery.more || skills.more || incidents.more,
+            reason: recovery.reason.or(skills.reason).or(incidents.reason),
         })
     }
 
@@ -2474,6 +2554,7 @@ impl SessionIndex {
         if self.support.event && self.support.session {
             let session_ids: Vec<LosslessString> = sessions.by_id.keys().cloned().collect();
             for sid in &session_ids {
+                journal::read_rows(1);
                 let (items, last_seq) = review_fold::fold_session(&db_snap, sid)?;
                 if !items.is_empty() {
                     reviews.reviews_by_session.insert(
@@ -2544,6 +2625,7 @@ impl SessionIndex {
         let mut boards = Boards::default();
         if self.support.group && self.support.event {
             visit::<ycoding_store::coordination::GroupTable>(&db_snap, |row| {
+                journal::read_rows(1);
                 boards.load(&db_snap, &row.id)
             })?;
         }
@@ -3313,6 +3395,7 @@ fn load_undelivered_notifications(
             return Ok(());
         };
         after = Some(last.cursor.clone());
+        journal::read_rows(page.len());
         for entry in page {
             let notice = entry.record;
             let is_lost = check_events
@@ -3398,9 +3481,11 @@ fn visit<T: TableSpec>(
             return Ok(());
         };
         after = Some(T::primary_key(last));
+        let read = page.len();
         for row in page {
             visit(row)?;
         }
+        journal::read_rows(read);
     }
 }
 
@@ -5324,6 +5409,207 @@ mod tests {
         assert!(restored_entry.removed.is_none());
 
         drop((archived_snap, removed_snap, restored_snap, service));
+        store.shutdown().unwrap();
+    }
+
+    fn journal_store(identity: u8) -> Store {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(DatabaseKind::Core),
+            Metadata::new([identity; 16], 1),
+        )
+        .unwrap();
+        seed_idx_project(&store);
+        store
+    }
+
+    fn consume_views(client: &Client) {
+        while ycoding_store::workspace_view::consume(client)
+            .unwrap()
+            .position
+            .behind()
+            > 0
+        {}
+        while ycoding_store::usage_cells::consume(client)
+            .unwrap()
+            .position
+            .behind()
+            > 0
+        {}
+    }
+
+    fn retire(client: &Client, held: Option<i64>) -> i64 {
+        use ycoding_store::analytics::facts;
+        consume_views(client);
+        while let facts::Retirement::Retired(_) =
+            facts::retire_batch(client, 1, held, |_| Ok(u64::MAX)).unwrap()
+        {}
+        facts::retained_floor(&client.snapshot().unwrap()).unwrap()
+    }
+
+    fn recover(index: &SessionIndex, client: &Client) -> Vec<&'static str> {
+        let mut reasons = Vec::new();
+        loop {
+            let recovery = index.recover_if_needed(client).unwrap();
+            reasons.extend(recovery.reason);
+            if !recovery.more {
+                return reasons;
+            }
+        }
+    }
+
+    async fn create_sessions(service: &Service, prefix: &str, count: usize) {
+        for first in (0..count).step_by(32) {
+            let created = (first..count.min(first + 32)).map(|n| {
+                service.create(create_event(&format!("{prefix}_{n}"), None, "Before", 100))
+            });
+            for result in futures_util::future::join_all(created).await {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[compio::test]
+    async fn commits_from_several_sessions_beside_retirement_rebuild_nothing() {
+        let store = journal_store(71);
+        let client = store.client();
+        let service = Service::new(client.clone());
+        let index = SessionIndex::for_client(&client);
+        create_sessions(&service, "ses_first", 3).await;
+        assert_eq!(
+            retire(&client, index.retirement_hold(&client).unwrap()),
+            0,
+            "retired facts the journal never read"
+        );
+        recover(&index, &client);
+
+        for round in 0..8 {
+            create_sessions(&service, &format!("ses_round_{round}"), 3).await;
+            retire(&client, index.retirement_hold(&client).unwrap());
+            assert_eq!(recover(&index, &client), Vec::<&str>::new(), "{round}");
+        }
+        assert!(retire(&client, index.retirement_hold(&client).unwrap()) > 0);
+        assert_eq!(index.snapshot().unwrap().sessions.by_id.len(), 27);
+        drop((service, index));
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn a_journal_that_retirement_passed_rebuilds_once() {
+        let store = journal_store(72);
+        let client = store.client();
+        let service = Service::new(client.clone());
+        let index = SessionIndex::for_client(&client);
+        create_sessions(&service, "ses_first", 3).await;
+        recover(&index, &client);
+        create_sessions(&service, "ses_passed", 3).await;
+        retire(&client, None);
+
+        assert_eq!(recover(&index, &client), vec!["journal_behind_retirement"]);
+        create_sessions(&service, "ses_after", 3).await;
+        retire(&client, index.retirement_hold(&client).unwrap());
+        assert_eq!(recover(&index, &client), Vec::<&str>::new());
+        assert_eq!(index.snapshot().unwrap().sessions.by_id.len(), 9);
+        drop((service, index));
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn a_checkpoint_of_another_database_generation_rebuilds_once() {
+        let store = journal_store(73);
+        let client = store.client();
+        let service = Service::new(client.clone());
+        let index = SessionIndex::for_client(&client);
+        create_sessions(&service, "ses_first", 3).await;
+        recover(&index, &client);
+        journal::write_checkpoint_for_test(
+            &client,
+            &journal::PartitionCheckpoint {
+                consumer: SESSION_INDEX_CONSUMER.to_owned(),
+                schema_version: SESSION_INDEX_SCHEMA_VERSION,
+                partition: 0,
+                database_id: String::new(),
+                database_generation: 9,
+                build_epoch: 1,
+                applied_offset: 0,
+                gap_from: None,
+                rebuild_required: false,
+                last_fact_seq: 0,
+            },
+        )
+        .unwrap();
+        create_sessions(&service, "ses_next", 1).await;
+
+        assert_eq!(recover(&index, &client), vec!["database_changed"]);
+        create_sessions(&service, "ses_after", 1).await;
+        assert_eq!(recover(&index, &client), Vec::<&str>::new());
+        drop((service, index));
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn a_commit_settles_while_a_rebuild_is_held_and_the_index_shows_it_afterwards() {
+        let store = journal_store(74);
+        let client = store.client();
+        let service = Service::new(client.clone());
+        let index = SessionIndex::for_client(&client);
+        recover(&index, &client);
+        create_sessions(&service, "ses_held", 300).await;
+        retire(&client, None);
+
+        let settled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let progress: std::rc::Rc<dyn Fn()> = {
+            let settled = settled.clone();
+            let index = index.clone();
+            let client = client.clone();
+            std::rc::Rc::new(move || {
+                if settled.get() || index.state.try_lock().is_ok() {
+                    return;
+                }
+                let writer = client.clone();
+                let (send, receive) = std::sync::mpsc::channel();
+                thread::spawn(move || {
+                    let result = writer
+                        .submit(|tx| {
+                            let mut row =
+                                tx.get::<SessionTable>(&key(&"ses_held_0".into()))?.unwrap();
+                            row.title = "Retitled".into();
+                            SessionTable::put(tx, &row)
+                        })
+                        .unwrap()
+                        .wait();
+                    let _ = send.send(result.is_ok());
+                });
+                assert_eq!(
+                    receive.recv_timeout(std::time::Duration::from_secs(10)),
+                    Ok(true),
+                    "a commit waited for the rebuild"
+                );
+                retire(&client, index.retirement_hold(&client).unwrap());
+                settled.set(true);
+            })
+        };
+        let report =
+            journal::observe_writes(progress, || index.sync_durable_journal(&client)).unwrap();
+
+        assert_eq!(report.rebuilt_partitions, journal::PARTITIONS);
+        assert!(
+            settled.get(),
+            "the rebuild reported no progress while it read"
+        );
+        retire(&client, index.retirement_hold(&client).unwrap());
+        let next = index.sync_durable_journal(&client).unwrap();
+        assert_eq!(next.rebuilt_partitions, 0);
+        assert_eq!(
+            index
+                .snapshot()
+                .unwrap()
+                .get(&"ses_held_0".into())
+                .unwrap()
+                .title_text,
+            "Retitled"
+        );
+        drop((service, index));
         store.shutdown().unwrap();
     }
 }

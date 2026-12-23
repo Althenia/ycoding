@@ -453,6 +453,26 @@ describe("remote team facts", () => {
     } finally { await test.stop() }
   })
 
+  test("a side chat reply is sent once to the chosen chat, and a Session that is not a side chat of the open one is refused", async () => {
+    const h = await setup(() => ({ ok: true, value: { data: [task("ses_child")], summary: { total: 1, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined,
+      (request) => {
+        if (request.operation === "session.side-chat.list") return { ok: true, value: { data: [{ id: "ses_btw", title: "First", updatedAt: 3 }, { id: "ses_btw_2", title: "Second", updatedAt: 4 }], cursor: {} } }
+        return "default"
+      })
+    try {
+      h.store.watchTeam(true); await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.status === "ready")
+      await h.store.loadTeamControls()
+      await waitFor(() => h.store.state().team?.sideChats.length === 2)
+      expect(await h.store.replyInSession("ses_btw_2", "  Which branch?  ")).toBeUndefined()
+      for (const [sessionID, text] of [["ses_child", "no"], ["ses_elsewhere", "no"], ["ses_a", "no"], ["ses_btw", "   "]] as const)
+        expect(await h.store.replyInSession(sessionID, text)).toBe("Choose a side chat of this Session.")
+      const prompts = h.relay.requests.filter((request) => request.operation === "session.prompt")
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]).toMatchObject({ sessionID: "ses_btw_2", input: { text: "Which branch?", delivery: "steer" } })
+    } finally { await h.stop() }
+  })
+
   test("a background team refresh keeps every task's usage and never raises the older-page loading flag", async () => {
     const held = Promise.withResolvers<RelayHandlerOutcome>()
     let reads = 0
@@ -610,6 +630,16 @@ describe("remote team facts", () => {
       await waitFor(() => test.store.state().familyActivity?.status === "unsupported")
       expect(test.store.state().familyActivity?.members).toEqual([])
       expect(test.store.state().team?.tasks).toMatchObject([{ sessionID: "ses_child" }])
+    } finally { await test.stop() }
+  })
+  test("a connector without subagent reads is reported as unsupported, not as a failed load", async () => {
+    const test = await setup(() => ({ ok: false, code: "unknown_operation", message: "Unknown operation" }))
+    try {
+      test.store.watchTeam(true)
+      await test.store.selectSession("ses_a")
+      await waitFor(() => test.store.state().team?.status !== "loading")
+      expect(test.store.state().team?.status).toBe("unsupported")
+      expect(test.store.state().team?.tasks).toEqual([])
     } finally { await test.stop() }
   })
   test("a transient family activity error stays retryable rather than asking for an update", async () => {

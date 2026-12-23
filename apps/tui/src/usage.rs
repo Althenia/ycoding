@@ -22,6 +22,7 @@ use ycoding_client::wording::{self, PriceCoverage};
 use ycoding_client::{Client, Location, Scope};
 
 mod controls;
+mod dashboard;
 pub(crate) use controls::Jump;
 
 /// The leading rows the Usage page hides under the top bar: the blank row and the title row.
@@ -59,6 +60,7 @@ const RANGES: [&str; 6] = [
 ];
 const RANGE_ERROR: &str = "Enter valid From..To UTC dates (YYYY-MM-DD..YYYY-MM-DD).";
 const PAGE_SIZE: usize = 100;
+const PAGE_ROWS: usize = 400;
 const REPORT_ATTEMPTS: u8 = 30;
 const STATS_PAGE_SIZE: usize = 200;
 const RECENT_LIMIT: usize = 20;
@@ -326,12 +328,14 @@ enum Click {
     Key(Key),
     Row(String),
     Incident(String),
+    Metric(usize),
 }
 
 #[derive(Clone, Copy)]
 enum Tag {
     Header(usize),
     Details,
+    Metrics,
 }
 
 enum Load {
@@ -357,8 +361,6 @@ struct Incidents {
     clear_token: u64,
     clear_key: Option<String>,
     table_scroll: Cell<usize>,
-    detail_scroll: Cell<usize>,
-    detail_viewport: Cell<usize>,
 }
 
 impl Incidents {
@@ -380,8 +382,6 @@ impl Incidents {
             clear_token: 0,
             clear_key: None,
             table_scroll: Cell::new(0),
-            detail_scroll: Cell::new(0),
-            detail_viewport: Cell::new(0),
         }
     }
 
@@ -549,12 +549,17 @@ pub(crate) struct Usage {
     report: Report,
     report_token: u64,
     report_scroll: Cell<usize>,
+    page_step: Cell<usize>,
+    confirm_shown: Cell<bool>,
     paging: Option<Paging>,
     incidents: Option<Incidents>,
     hits: RefCell<Vec<(usize, usize, usize, Click)>>,
     size: Cell<(usize, usize)>,
     now: Cell<f64>,
     controls: controls::Controls,
+    metric: usize,
+    table: bool,
+    pub(crate) quota_interval: Option<String>,
 }
 
 fn default_sort(view: usize) -> (Sort, bool) {
@@ -623,15 +628,70 @@ impl Usage {
             report: Report::default(),
             report_token: 0,
             report_scroll: Cell::new(0),
+            page_step: Cell::new(0),
+            confirm_shown: Cell::new(false),
             paging: None,
             incidents: None,
             hits: RefCell::new(Vec::new()),
             size: Cell::new((0, 0)),
             now: Cell::new(0.0),
+            metric: 0,
+            table: false,
+            quota_interval: None,
             controls: Default::default(),
         };
         let request = usage.refresh(false, false);
         (usage, request.into_iter().collect())
+    }
+
+    /// The overview and daily reads behind the side panel's Usage page.
+    pub(crate) fn for_side_panel() -> (Self, Vec<Request>) {
+        let (mut usage, mut requests) = Self::open();
+        if let Some(daily) = VIEWS.iter().position(|view| *view == "daily") {
+            requests.extend(usage.select_view(daily));
+        }
+        (usage, requests)
+    }
+
+    /// The newest seven recorded days with their input and output tokens.
+    pub(crate) fn recent_days(&self) -> Vec<(String, f64)> {
+        let mut days = self
+            .report
+            .report
+            .as_ref()
+            .and_then(|report| report["rows"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let label = wire::field(row, "label")?.to_owned();
+                let tokens = &row["tokens"];
+                Some((label, number(&tokens["input"]) + number(&tokens["output"])))
+            })
+            .collect::<Vec<_>>();
+        days.sort_by(|a, b| b.0.cmp(&a.0));
+        days.truncate(7);
+        days.reverse();
+        days
+    }
+
+    /// Each reported provider with the share left in its tightest window.
+    pub(crate) fn quota_left(&self) -> Vec<(String, Option<f64>)> {
+        visible_snapshots(&self.snapshots)
+            .into_iter()
+            .map(|snapshot| {
+                let name = wire::field(snapshot, "label")
+                    .unwrap_or_default()
+                    .to_owned();
+                let used = snapshot["windows"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(quota_ratio)
+                    .filter(|ratio| ratio.is_finite())
+                    .max_by(f64::total_cmp);
+                (name, used.map(|used| (100.0 - used).clamp(0.0, 100.0)))
+            })
+            .collect()
     }
 
     fn refresh(&mut self, force: bool, quiet: bool) -> Option<Request> {
@@ -1154,7 +1214,34 @@ impl Usage {
                 return Some(self.select_view((self.view + VIEWS.len() - 1) % VIEWS.len()));
             }
             Key::Right | Key::Tab => return Some(self.select_view((self.view + 1) % VIEWS.len())),
-            key if self.incidents.is_some() => requests.extend(self.incident_key(key)),
+            Key::Char(dashboard::METRIC_KEY)
+                if self.view == 0
+                    || matches!(VIEWS[self.view], "stats" | "incidents")
+                    || self.table_view().is_some() =>
+            {
+                self.metric = (self.metric + 1) % dashboard::METRICS.len();
+            }
+            Key::Char(dashboard::TABLE_KEY) if self.table_view().is_some() => {
+                self.table = !self.table;
+                self.report_scroll.set(0);
+            }
+            Key::PageUp | Key::PageDown
+                if self.incidents.is_some() || VIEWS[self.view] == "stats" =>
+            {
+                let step = self.page_step.get().max(1);
+                let scroll = self.scroll.get();
+                self.scroll.set(if key == Key::PageUp {
+                    scroll.saturating_sub(step)
+                } else {
+                    scroll + step
+                });
+            }
+            key if self.incidents.is_some() => {
+                if matches!(key, Key::Up | Key::Down | Key::Home | Key::End) {
+                    self.scroll.set(0);
+                }
+                requests.extend(self.incident_key(key));
+            }
             key if self.table_view().is_some() => requests.extend(self.report_key(key)),
             key if self.report_view().is_none() => self.simple_key(key),
             _ => {}
@@ -1188,6 +1275,10 @@ impl Usage {
                 Some(Vec::new())
             }
             Some(Click::Incident(key)) => Some(self.select_incident(Some(key))),
+            Some(Click::Metric(metric)) => {
+                self.metric = metric;
+                Some(Vec::new())
+            }
         }
     }
 
@@ -1236,6 +1327,10 @@ impl Usage {
         }
     }
 
+    pub(crate) fn on_quota(&self) -> bool {
+        self.view == 1
+    }
+
     fn select_view(&mut self, view: usize) -> Vec<Request> {
         let mounted = self.reports_mounted();
         let incidents = self.incidents.is_some();
@@ -1265,12 +1360,20 @@ impl Usage {
         requests.extend(self.load_report());
         self.leave_controls();
         requests.extend(self.chart_request(view, 0));
+        if matches!(VIEWS[view], "stats" | "incidents") {
+            requests.extend(self.chart_request(0, 0));
+        }
         requests
     }
 
     fn simple_key(&mut self, key: Key) {
         let content = self.simple_rows().0.len();
-        let viewport = self.simple_viewport();
+        let space = self.simple_viewport();
+        let viewport = if VIEWS[self.view] == "usage" && content > space && space > 1 {
+            space - 1
+        } else {
+            space
+        };
         let limit = content.saturating_sub(viewport);
         let scroll = self.scroll.get();
         let next = match key {
@@ -1743,14 +1846,10 @@ impl Usage {
                 None => Vec::new(),
             };
         }
-        let page = state.detail_viewport.get().max(1);
-        let scroll = state.detail_scroll.get();
         let offset = state.offset;
         let next = state.next_offset();
         let range = state.range.index();
         match key {
-            Key::PageUp => state.detail_scroll.set(scroll.saturating_sub(page)),
-            Key::PageDown => state.detail_scroll.set(scroll + page),
             Key::Char('[') => return self.incident_page(offset.saturating_sub(PAGE_SIZE)),
             Key::Char(']') => {
                 return next
@@ -1791,7 +1890,7 @@ impl Usage {
         if state.clearing || !ready {
             return Vec::new();
         }
-        if !state.confirming {
+        if !state.confirming || !self.confirm_shown.replace(false) {
             state.clear_failed = false;
             state.confirming = true;
             return Vec::new();
@@ -1984,6 +2083,7 @@ impl Usage {
         self.now.set(now);
         self.hits.borrow_mut().clear();
         let (width, height) = size;
+        self.confirm_shown.set(false);
         let mut canvas = Canvas::new(width, height);
         if width == 0 || height == 0 {
             return canvas.frame();
@@ -2022,9 +2122,15 @@ impl Usage {
         } else if self.table_view().is_some() {
             self.draw_report(&mut canvas, top, bottom);
         } else if self.incidents.is_some() {
-            self.draw_incidents(&mut canvas, top, bottom, height);
+            let confirm = self.clear_confirmation();
+            self.confirm_shown.set(confirm.is_some() && bottom > top);
+            self.draw_paged(&mut canvas, top, bottom, confirm, |tall| {
+                self.draw_incidents(tall, top, bottom, height);
+            });
         } else {
-            self.draw_stats(&mut canvas, top, bottom);
+            self.draw_paged(&mut canvas, top, bottom, None, |tall| {
+                self.draw_stats(tall, top, bottom);
+            });
         }
         let mut frame = canvas.frame();
         if let Some(panel) = self.dialog_panel(size, keymap) {
@@ -2186,6 +2292,9 @@ impl Usage {
         ));
         if self.table_view().is_some() {
             items.push(("enter", "details"));
+            if !self.table {
+                items.push(("v", "table"));
+            }
         }
         items.extend([("r", "refresh"), ("esc", "back")]);
         let rows = wrap(&hints(&items), width.saturating_sub(6).max(1))
@@ -2259,15 +2368,100 @@ impl Usage {
         }
     }
 
+    /// Draws a page of any height and shows the part that fits, naming what is left.
+    fn draw_paged(
+        &self,
+        canvas: &mut Canvas,
+        top: usize,
+        bottom: usize,
+        confirm: Option<String>,
+        draw: impl FnOnce(&mut Canvas),
+    ) {
+        let mut tall = Canvas::new(canvas.width, top + PAGE_ROWS);
+        let first_hit = self.hits.borrow().len();
+        draw(&mut tall);
+        let used = tall
+            .rows
+            .iter()
+            .rposition(|row| {
+                row.iter()
+                    .any(|(glyph, bg)| *bg != BACKGROUND || !glyph.text.trim().is_empty())
+            })
+            .map_or(top, |row| row + 1)
+            .saturating_sub(top);
+        let space = bottom - top;
+        let view = if used > space {
+            space.saturating_sub(1)
+        } else {
+            space
+        };
+        let offset = self.scroll.get().min(used.saturating_sub(view));
+        self.scroll.set(offset);
+        self.page_step.set(view);
+        for (row, cells) in tall
+            .rows
+            .into_iter()
+            .skip(top + offset)
+            .take(view)
+            .enumerate()
+        {
+            canvas.rows[top + row] = cells;
+        }
+        if let Some(confirm) = confirm
+            && space > 0
+        {
+            canvas.rows[bottom - 1] = Canvas::new(canvas.width, 1).rows.remove(0);
+            canvas.draw(3, bottom - 1, canvas.width, &[span(&confirm, WARNING)]);
+        } else if used > space && space > 0 {
+            let below = used - offset - view;
+            let hint = if below > 0 {
+                format!("↓ {below} more lines · PgUp PgDn scroll")
+            } else {
+                "↑ more above · PgUp PgDn scroll".to_owned()
+            };
+            canvas.draw(3, bottom - 1, canvas.width, &[span(&hint, SUBDUED)]);
+        }
+        let mut hits = self.hits.borrow_mut();
+        let added = hits.split_off(first_hit);
+        hits.extend(added.into_iter().filter_map(|(y, from, to, click)| {
+            let row = y.checked_sub(top + offset).filter(|row| *row < view)?;
+            Some((top + row, from, to, click))
+        }));
+    }
+
+    /// The second-press prompt, shown in the row that is always on screen.
+    fn clear_confirmation(&self) -> Option<String> {
+        let state = self.incidents.as_ref()?;
+        let row = state.selected_row().filter(|_| state.confirming)?;
+        Some(format!(
+            "Press ctrl+d again to clear guidance for {}/{}",
+            wire::field(row, "providerID").unwrap_or(""),
+            wire::field(row, "modelID").unwrap_or("")
+        ))
+    }
+
     fn draw_simple(&self, canvas: &mut Canvas, top: usize, bottom: usize) {
         let (rows, tags) = self.simple_rows();
-        let viewport = bottom - top;
+        let space = bottom - top;
+        let long = VIEWS[self.view] == "usage" && rows.len() > space && space > 1;
+        let viewport = if long { space - 1 } else { space };
+        self.page_step.set(viewport);
         let scroll = self.scroll.get().min(rows.len().saturating_sub(viewport));
         for (index, row) in rows.iter().skip(scroll).take(viewport).enumerate() {
             let mut line = vec![Glyph::blank(); 3];
             line.extend(row.iter().cloned());
             line.truncate(canvas.width - 3);
             canvas.place(top + index, &line);
+        }
+        if long {
+            let scroll = self.scroll.get().min(rows.len() - viewport);
+            let below = rows.len() - scroll - viewport;
+            let hint = if below > 0 {
+                format!("↓ {below} more lines · PgUp PgDn scroll")
+            } else {
+                "↑ more above · PgUp PgDn scroll".to_owned()
+            };
+            canvas.draw(3, bottom - 1, canvas.width, &[span(&hint, SUBDUED)]);
         }
         for (row, tag) in tags {
             let Some(y) = row
@@ -2284,6 +2478,13 @@ impl Usage {
                     canvas.width.saturating_sub(4),
                     Click::Key(Key::Char('d')),
                 ),
+                Tag::Metrics => {
+                    for (metric, (from, to)) in
+                        dashboard::tabs(self.metric).1.into_iter().enumerate()
+                    {
+                        self.hit(y, 3 + from, 3 + to, Click::Metric(metric));
+                    }
+                }
                 Tag::Header(measure) => {
                     let Some(columns) = OverviewColumns::new(measure) else {
                         continue;
@@ -2300,7 +2501,7 @@ impl Usage {
         }
         if rows.len() > viewport && viewport > 0 {
             let column = canvas.width - 4;
-            for y in top..bottom {
+            for y in top..top + viewport {
                 canvas.put(column, y, Glyph::blank());
             }
             let track = viewport * 2;
@@ -2331,13 +2532,31 @@ impl Usage {
     fn simple_layout(&self, measure: usize, draw: usize) -> (Vec<Vec<Glyph>>, Vec<(usize, Tag)>) {
         let mut blocks = Vec::new();
         let width = self.size.get().0;
-        if self.view <= 1 {
+        if self.view == 1 {
             self.chart_blocks(self.view, measure, &mut blocks);
         }
         if self.view == 0 {
             match &self.summary {
                 Some(summary) => {
-                    for row in figures(&overview_figures(summary), measure) {
+                    let [spend, tokens, steps, cache] = overview_figures(summary);
+                    let shown = |value: String| {
+                        if value.is_empty() {
+                            "not reported".to_owned()
+                        } else {
+                            value
+                        }
+                    };
+                    for row in dashboard::noted_cards(
+                        &[
+                            ("Total spend", shown(spend.value.clone())),
+                            ("Recorded steps", shown(steps.value.clone())),
+                        ],
+                        &[&spend.note],
+                        measure,
+                    ) {
+                        blocks.push(Block::Text(row));
+                    }
+                    for row in figures(&[tokens, cache], measure) {
                         blocks.push(Block::Text(row));
                     }
                 }
@@ -2362,6 +2581,8 @@ impl Usage {
                     blocks.extend(empty(title, message, ink).map(Block::Text));
                 }
             }
+            blocks.push(Block::Blank);
+            self.chart_blocks(0, measure, &mut blocks);
             if let Some(live) = &self.live {
                 self.live_blocks(live, measure, &mut blocks);
             }
@@ -2473,7 +2694,7 @@ impl Usage {
         items.extend(models);
         blocks.push(Block::Blank);
         blocks.push(Block::Text(ruled(
-            glyphs(&[span("MODELS · retained by model", LABEL)]),
+            glyphs(&[span("BREAKDOWN · retained by model", LABEL)]),
             measure,
         )));
         let Some(columns) = OverviewColumns::new(measure) else {
@@ -2567,6 +2788,21 @@ impl Usage {
 
     fn quota_blocks(&self, width: usize, blocks: &mut Vec<Block>) {
         let now = self.now();
+        let providers = visible_snapshots(&self.snapshots)
+            .iter()
+            .filter_map(|snapshot| wire::field(snapshot, "providerID"))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let mut reads = visible_snapshots(&self.snapshots)
+            .iter()
+            .map(|snapshot| snapshot["updatedAt"].as_f64().filter(|at| *at > 0.0))
+            .collect::<Vec<_>>();
+        reads.dedup_by_key(|at| at.map(|at| ((now - at) / 60_000.0).floor() as i64));
+        let shared_read = match reads[..] {
+            [] => Some(None),
+            [read] => Some(read),
+            _ => None,
+        };
         let link = if self.details {
             "hide details"
         } else {
@@ -2575,6 +2811,9 @@ impl Usage {
         let mut heading = glyphs(&[span("PROVIDER QUOTAS   ", LABEL)]);
         heading.extend(hints(&[("d", link)]));
         blocks.push(Block::Tagged(Tag::Details, heading));
+        if let Some(message) = &self.quota_error {
+            blocks.push(Block::text(&[span(message, ERROR)]));
+        }
         let forecast = self.forecast.as_ref();
         let quotas = forecast.and_then(|forecast| forecast["quotas"].as_array());
         if !self.quota_preparing && self.quota_error.is_none() && quotas.is_none() {
@@ -2583,7 +2822,14 @@ impl Usage {
         let as_of = forecast.and_then(|forecast| forecast["asOf"].as_f64());
         let snapshots = visible_snapshots(&self.snapshots);
         for &snapshot in &snapshots {
-            self.quota_section(snapshot, quotas, as_of.unwrap_or(now), width, blocks);
+            self.quota_section(
+                snapshot,
+                quotas,
+                as_of.unwrap_or(now),
+                shared_read.is_none(),
+                width,
+                blocks,
+            );
         }
         if self.quota_error.is_none() && snapshots.is_empty() {
             let (title, message, ink) = if self.quota_preparing {
@@ -2606,12 +2852,72 @@ impl Usage {
             blocks.extend(empty(title, message, ink).map(Block::Text));
         }
         blocks.push(Block::Blank);
+        for row in dashboard::cards(
+            &[
+                (
+                    "Quota checks",
+                    self.quota_interval
+                        .clone()
+                        .filter(|interval| interval != "Not loaded")
+                        .unwrap_or_else(|| "not reported".to_owned()),
+                ),
+                (
+                    "Providers",
+                    if providers == 0 {
+                        "not reported".to_owned()
+                    } else {
+                        providers.to_string()
+                    },
+                ),
+            ],
+            width,
+        ) {
+            blocks.push(Block::Text(row));
+        }
+        let shown = visible_snapshots(&self.snapshots);
+        for &snapshot in &shown {
+            let tightest = snapshot["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|window| {
+                    quota_ratio(window)
+                        .filter(|ratio| ratio.is_finite())
+                        .map(|ratio| (ratio, window))
+                })
+                .max_by(|left, right| left.0.total_cmp(&right.0));
+            let note = tightest
+                .and_then(|(_, window)| relative_deadline(window["resetAt"].as_f64(), now))
+                .unwrap_or_else(|| "reset time not reported".to_owned());
+            let mut name = wire::field(snapshot, "label").unwrap_or("").to_owned();
+            if let Some(profile) = wire::field(snapshot, "profile") {
+                name = format!("{name} · {profile}");
+            }
+            let left = tightest.map(|(ratio, _)| (100.0 - ratio).clamp(0.0, 100.0));
+            for row in dashboard::limit_card(&name, left, &note, width) {
+                blocks.push(Block::Text(row));
+            }
+        }
+        blocks.push(Block::Text(hints(&[
+            ("r", "Refresh quotas"),
+            ("i", "Refresh interval"),
+        ])));
+        if let Some(read) = shared_read {
+            blocks.push(Block::text(&[span(
+                &dashboard::last_success(read, now),
+                SUBDUED,
+            )]));
+        }
+        blocks.push(Block::Blank);
         blocks.push(Block::Text(ruled(
             glyphs(&[span("RECORDED CONSUMPTION · YCoding backend", LABEL)]),
             width,
         )));
-        if let Some(message) = &self.quota_error {
-            blocks.push(Block::text(&[span(message, ERROR)]));
+        if self.quota_error.is_some() {
+            blocks.push(Block::text(&[span(
+                "Recorded consumption not available",
+                SUBDUED,
+            )]));
         } else if self.quota_preparing {
             blocks.push(Block::text(&[span(
                 "Preparing recorded consumption...",
@@ -2631,6 +2937,7 @@ impl Usage {
         snapshot: &Value,
         quotas: Option<&Vec<Value>>,
         as_of: f64,
+        each_read: bool,
         width: usize,
         blocks: &mut Vec<Block>,
     ) {
@@ -2659,6 +2966,13 @@ impl Usage {
             span(&format!("{profile} · "), SUBDUED),
             span(&fresh, if healthy { SUBDUED } else { WARNING }),
         ]));
+        if healthy && each_read {
+            let read = snapshot["updatedAt"].as_f64().filter(|at| *at > 0.0);
+            blocks.push(Block::Indented(
+                2,
+                glyphs(&[span(&dashboard::last_success(read, now), SUBDUED)]),
+            ));
+        }
         if self.details {
             blocks.push(Block::Indented(
                 2,
@@ -2921,7 +3235,7 @@ impl Usage {
         if group == "task" {
             rows.extend(wrap(
                 &glyphs(&[span(
-                    "Inclusive task rows overlap; do not add them for a family total.",
+                    "Inclusive task rows overlap; do not add them for a family total. Duration runs from first start to last end and includes idle time.",
                     SUBDUED,
                 )]),
                 inner,
@@ -3005,6 +3319,10 @@ impl Usage {
             }
             return;
         };
+        if !self.table {
+            self.draw_dashboard(canvas, view, report, top, bottom);
+            return;
+        }
         let group = self.group_of(view);
         let (sort, ascending) = self.sort_of(view);
         let (head, places) = self.report_head(view, report, inner);
@@ -3276,9 +3594,10 @@ impl Usage {
         let cell = if available >= 52 * 3 { 3 } else { 2 };
         let weeks = (available / cell).clamp(1, 52);
         let mut y = top;
+        let end = canvas.rows.len();
         let line = |canvas: &mut Canvas, y: &mut usize, cells: Vec<Glyph>| {
             for row in wrap(&cells, inner) {
-                if *y < bottom {
+                if *y < end {
                     let mut line = vec![Glyph::blank(); 3];
                     line.extend(row);
                     canvas.place(*y, &line);
@@ -3377,8 +3696,32 @@ impl Usage {
                 note: format!("longest {}", day_count(longest)),
             },
         ];
+        let performance = dashboard::performance(total);
+        for row in dashboard::cards(
+            &[
+                ("Median response", performance[0].1.clone()),
+                ("Cache hit", dashboard::cache_hit(total)),
+            ],
+            inner,
+        ) {
+            line(canvas, &mut y, row);
+        }
+        if bottom.saturating_sub(top) >= 30 {
+            for row in self.activity(inner) {
+                line(canvas, &mut y, row);
+            }
+        }
         for row in figures(&strip, inner) {
             line(canvas, &mut y, row);
+        }
+        y += 1;
+        line(canvas, &mut y, glyphs(&[bold("Breakdown", TEXT)]));
+        for (label, value) in &performance {
+            line(
+                canvas,
+                &mut y,
+                glyphs(&[span(&format!("{label}   "), SUBDUED), span(value, TEXT)]),
+            );
         }
         y += 1;
         line(
@@ -3493,7 +3836,7 @@ impl Usage {
             for (label, value) in stats {
                 let cells = glyphs(&[span(&pad_end(label, 16), LABEL), span(value, TEXT)]);
                 for row in wrap(&cells, half.saturating_sub(2).max(1)) {
-                    if at < bottom {
+                    if at < end {
                         canvas.place_from(3 + column * half, at, &row);
                     }
                     at += 1;
@@ -3515,11 +3858,12 @@ impl Usage {
             return;
         };
         let width = canvas.width;
+        let end = canvas.rows.len();
         let inner = width.saturating_sub(6).max(1);
         let mut y = top;
         let line = |canvas: &mut Canvas, y: &mut usize, cells: Vec<Glyph>| {
             for row in wrap(&cells, inner) {
-                if *y < bottom {
+                if *y < end {
                     let mut line = vec![Glyph::blank(); 3];
                     line.extend(row);
                     canvas.place(*y, &line);
@@ -3546,6 +3890,28 @@ impl Usage {
         };
         let group = state.group;
         let count = |value: &Value| format_number(number(value));
+        let shown = state.rows();
+        let recovered = if report["groups"].as_u64() == Some(shown.len() as u64) {
+            format_number(shown.iter().map(|row| number(&row["fallbacks"])).sum())
+        } else {
+            "not reported".to_owned()
+        };
+        for row in dashboard::cards(
+            &[
+                ("Model incidents", count(&report["groups"])),
+                ("Recovered", recovered),
+            ],
+            inner,
+        ) {
+            line(canvas, &mut y, row);
+        }
+        let charted = height >= 40;
+        if charted {
+            for row in self.activity(inner) {
+                line(canvas, &mut y, row);
+            }
+        }
+        line(canvas, &mut y, glyphs(&[bold("Incident details", TEXT)]));
         line(
             canvas,
             &mut y,
@@ -3628,7 +3994,8 @@ impl Usage {
                 );
             }
             let per = if fits { 1 } else { 2 };
-            let viewport = (rows.len() * per).min((height.saturating_sub(22) / 2).max(3));
+            let reserved = if charted { 31 } else { 22 };
+            let viewport = (rows.len() * per).min((height.saturating_sub(reserved) / 2).max(3));
             let selected = rows
                 .iter()
                 .position(|row| Some(incident_key(row)) == state.selected);
@@ -3704,7 +4071,7 @@ impl Usage {
                         .checked_sub(scroll)
                         .filter(|line| *line < viewport)
                         .map(|line| y + line)
-                        .filter(|target| *target < bottom)
+                        .filter(|target| *target < end)
                     else {
                         continue;
                     };
@@ -3723,21 +4090,12 @@ impl Usage {
                 }
             }
             y += viewport + 1;
-            let detail_bottom = bottom.saturating_sub(footer).max(y + 4);
             let detail = self.incident_detail(state, inner);
-            let room = detail_bottom - y;
-            let scroll = state
-                .detail_scroll
-                .get()
-                .min(detail.len().saturating_sub(room));
-            state.detail_scroll.set(scroll);
-            state.detail_viewport.set(room);
-            for (index, row) in detail.into_iter().skip(scroll).take(room).enumerate() {
-                if y + index < bottom {
-                    let mut cells = vec![Glyph::blank(); 3];
-                    cells.extend(row);
-                    canvas.place(y + index, &cells);
-                }
+            let detail_bottom = bottom.saturating_sub(footer).max(y + detail.len().max(4));
+            for (index, row) in detail.into_iter().enumerate() {
+                let mut cells = vec![Glyph::blank(); 3];
+                cells.extend(row);
+                canvas.place(y + index, &cells);
             }
             y = detail_bottom;
         }
@@ -3745,12 +4103,9 @@ impl Usage {
             canvas,
             &mut y,
             glyphs(&[span(
-                &truncate(
-                    &format!(
-                        "Counts are exact retained incidents · LAST and recent times are {} · FALLBACKS model fallbacks · ESCALATED/REJECTED guardrail reviews",
-                        self.controls.zone.word()
-                    ),
-                    inner,
+                &format!(
+                    "Counts are exact retained incidents · LAST and recent times are {} · FALLBACKS model fallbacks · ESCALATED/REJECTED guardrail reviews",
+                    self.controls.zone.word()
                 ),
                 SUBDUED,
             )]),
@@ -3767,7 +4122,7 @@ impl Usage {
             );
         }
         for row in pager {
-            if y < bottom {
+            if y < end {
                 let mut cells = vec![Glyph::blank(); 3];
                 cells.extend(row);
                 canvas.place(y, &cells);
@@ -3809,16 +4164,6 @@ impl Usage {
                     )]);
                 }
             }
-        }
-        if state.confirming {
-            push(&[span(
-                &format!(
-                    "Press ctrl+d again to clear guidance for {}/{}",
-                    wire::field(row, "providerID").unwrap_or(""),
-                    wire::field(row, "modelID").unwrap_or("")
-                ),
-                WARNING,
-            )]);
         }
         if state.clearing {
             push(&[span("Clearing guidance...", WARNING)]);
@@ -3925,7 +4270,9 @@ impl Usage {
             viewport + 2,
             panel,
             &[span(
-                if self.controls.on && matches!(group, "session" | "project" | "task" | "prompt") {
+                if self.controls.on && group == "task" {
+                    "Page Up/Page Down scroll · j open · u owner · Escape close"
+                } else if self.controls.on && matches!(group, "session" | "project" | "prompt") {
                     "Page Up/Page Down scroll · j open · Escape close"
                 } else {
                     "Page Up/Page Down scroll · Escape close"
@@ -4052,6 +4399,23 @@ fn labelled(label: &str, value: Option<String>) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn task_duration(row: &Value) -> String {
+    let Some(milliseconds) = row["duration"]["milliseconds"].as_f64() else {
+        return "not reported".to_owned();
+    };
+    let elapsed = crate::composer::duration(milliseconds as u64);
+    let elapsed = if row["duration"]["running"] == true {
+        format!("{elapsed} so far, running")
+    } else {
+        elapsed
+    };
+    if row["duration"]["resumed"] == true {
+        format!("{elapsed}, resumed, includes idle time")
+    } else {
+        elapsed
+    }
+}
+
 fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
     let tokens = &row["tokens"];
     let speed = &row["speed"];
@@ -4110,6 +4474,9 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
                 TEXT,
             ),
         ]);
+    }
+    if group == "task" {
+        lines.push((format!("Duration: {}", task_duration(row)), SUBDUED));
     }
     let cost = if group == "task" {
         "Cost (inclusive)"
@@ -5843,6 +6210,7 @@ mod tests {
         let exchanges = script["exchanges"].as_array().unwrap();
         let mut used = vec![false; exchanges.len()];
         let (mut usage, requests) = Usage::open();
+        usage.table = !name.starts_with("usage-dashboard-");
         serve(name, exchanges, &mut used, &mut usage, requests);
         for key_name in script["keys"].as_array().unwrap() {
             usage.frame((width, height), now, &keymap);
@@ -5899,6 +6267,44 @@ mod tests {
     }
 
     #[test]
+    fn a_task_detail_reads_its_duration_as_finished_running_or_not_reported() {
+        let text = |duration: Value| {
+            let row = json!({"key":"task","label":"Verify","logical":1,"dimensions":{"sessionID":"ses_task"},"duration":duration});
+            details_lines(&row, "task")
+                .into_iter()
+                .map(|(line, _)| line)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            text(json!({"milliseconds":3_900_000,"running":false})).contains("Duration: 1h 5m")
+        );
+        assert!(
+            text(json!({"milliseconds":65_000,"running":true}))
+                .contains("Duration: 1m05s so far, running")
+        );
+        assert!(
+            text(json!({"milliseconds":65_000,"running":false,"resumed":true}))
+                .contains("Duration: 1m05s, resumed, includes idle time")
+        );
+        assert!(text(json!(null)).contains("Duration: not reported"));
+    }
+
+    #[test]
+    fn a_task_detail_says_duration_is_not_reported_and_no_other_group_does() {
+        let row = json!({"key":"task","label":"Verify","logical":1,"dimensions":{"sessionID":"ses_task"}});
+        let text = |group| {
+            details_lines(&row, group)
+                .into_iter()
+                .map(|(line, _)| line)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text("task").contains("Duration: not reported"));
+        assert!(!text("session").contains("Duration"));
+    }
+
+    #[test]
     fn usage_overview_opens_on_a_metric_strip_and_metered_breakdown() {
         let (_, frame) = rendered("usage-overview-160x40");
         let grid = crate::testing::grid(&frame);
@@ -5909,16 +6315,16 @@ mod tests {
             rows[2]
         );
         assert_eq!(grid[(3, 2)].fg, crate::testing::rgb(LABEL));
-        let (strip, captions) = row_of(&rows, "SPEND");
-        for caption in ["TOKENS", "STEPS", "CACHE READ"] {
-            assert!(captions.contains(caption), "{captions}");
-        }
+        let (strip, captions) = row_of(&rows, "Total spend");
+        assert!(captions.contains("Recorded steps"), "{captions}");
         let spend = column_of(&rows[strip + 1], "$48.13");
-        assert_eq!(spend, column_of(captions, "SPEND"));
+        assert_eq!(spend, column_of(captions, "Total spend"));
         assert!(grid[(spend, u16::try_from(strip + 1).unwrap())].bold);
+        let (_, figures) = row_of(&rows, "TOKENS");
+        assert!(figures.contains("CACHE READ"), "{figures}");
         let (live, line) = row_of(&rows, "LIVE");
         assert!(live > strip + 2 && line.contains("2 active"), "{line}");
-        let (models, heading) = row_of(&rows, "MODELS");
+        let (models, heading) = row_of(&rows, "BREAKDOWN");
         assert!(models > live && heading.contains("───"), "{heading}");
         let bar = |model: &str| {
             let (at, _) = row_of(&rows[models..], model);
@@ -5940,11 +6346,29 @@ mod tests {
         let (usage, _) = rendered("usage-overview-80x24");
         let frame = usage.frame((70, 24), 1_800_000_000_000.0, &Keymap::default());
         let rows = crate::testing::grid(&frame).rows();
-        let (_, captions) = row_of(&rows, "SPEND");
-        assert!(
-            captions.contains("TOKENS") && !captions.contains("STEPS"),
-            "{captions}"
-        );
+        let (_, captions) = row_of(&rows, "Total spend");
+        assert!(captions.contains("Recorded steps"), "{captions}");
+    }
+
+    #[test]
+    fn the_total_spend_card_says_it_is_an_estimate_and_not_a_bill() {
+        for (name, size) in [
+            ("usage-overview-160x40", None),
+            ("usage-overview-80x24", Some((70, 24))),
+        ] {
+            let (usage, frame) = rendered(name);
+            let frame = size.map_or(frame, |size| {
+                usage.frame(size, 1_800_000_000_000.0, &Keymap::default())
+            });
+            let rows = crate::testing::grid(&frame).rows();
+            let (strip, captions) = row_of(&rows, "Total spend");
+            assert_eq!(
+                column_of(&rows[strip + 2], "estimate · not a bill"),
+                column_of(captions, "Total spend"),
+                "{name}:\n{}",
+                rows.join("\n")
+            );
+        }
     }
 
     #[test]
@@ -6013,6 +6437,7 @@ mod tests {
     #[test]
     fn review_tui_reconnect_replaces_interrupted_dashboard_and_rejects_old_reply() {
         let (mut usage, mut pending) = Usage::open();
+        usage.table = true;
         assert!(usage.event("session.usage.updated").is_none());
         let mut replacements = usage.reconnect();
         assert_eq!(replacements.len(), 1);
@@ -6050,6 +6475,7 @@ mod tests {
     #[test]
     fn review_tui_unmounted_stats_cannot_continue_paging() {
         let (mut usage, _) = Usage::open();
+        usage.table = true;
         let stats = VIEWS.iter().position(|name| *name == "stats").unwrap();
         let request = usage.select_view(stats).pop().unwrap();
         usage.select_view(0);
@@ -6077,6 +6503,7 @@ mod tests {
     #[test]
     fn review_tui_overfull_report_next_page_starts_at_first_omitted_row() {
         let (mut usage, _) = Usage::open();
+        usage.table = true;
         usage.view = 2;
         for offset in [0, PAGE_SIZE] {
             usage.page = Some((usage.view, offset));
@@ -6113,6 +6540,7 @@ mod tests {
     fn stream_performance_usage_bounds_pages_and_rejects_unmounted_results() {
         let (_, mut pending) = Usage::open();
         let (mut usage, _) = Usage::open();
+        usage.table = true;
         usage.apply(Response {
             request: pending.pop().unwrap(),
             result: Ok(json!({"status":"ready", "summary":{"logical":7}})),
@@ -6189,6 +6617,7 @@ mod tests {
     fn usage_states_read_as_notices_and_titled_empty_regions() {
         let keymap = Keymap::default();
         let (mut usage, _) = Usage::open();
+        usage.table = true;
         let grid = crate::testing::grid(&usage.frame((110, 40), 0.0, &keymap));
         let rows = grid.rows();
         let (title, _) = row_of(&rows, "Loading usage");
@@ -6220,6 +6649,7 @@ mod tests {
     fn a_failed_refresh_shows_how_old_the_last_good_usage_is() {
         let keymap = Keymap::default();
         let (mut usage, _) = Usage::open();
+        usage.table = true;
         usage.view = 2;
         usage.settle_report(Ok(json!({
             "status": "ready", "asOf": 1_000.0, "breakdown": {"rows": [], "total": {}}
@@ -6276,6 +6706,7 @@ mod tests {
                 .any(|(line, _)| line == "1 of 2 requests priced")
         );
         let (mut usage, _) = Usage::open();
+        usage.table = true;
         usage.view = 2;
         usage.report.report =
             Some(json!({"rows":[mixed,unknown,free],"total":row("All",Some(438.37),2,2)}));
@@ -6312,6 +6743,7 @@ mod tests {
     #[test]
     fn usage_report_renders_token_coverage_without_filling_missing_usage() {
         let (mut usage, _) = Usage::open();
+        usage.table = true;
         usage.view = 2;
         usage.report.report = Some(json!({"rows":[
             {"label":"No sample","logical":1,"usageReportedRequests":0,"tokens":{"input":0}},
@@ -6404,6 +6836,7 @@ mod tests {
     #[test]
     fn usage_renders_a_paired_forecast_without_requiring_the_summary_timestamp() {
         let (mut usage, _) = Usage::open();
+        usage.table = true;
         usage.view = 1;
         let now = 600_001.0;
         let quota = json!({
@@ -6419,6 +6852,110 @@ mod tests {
         usage.settle_dashboard(false, Ok(json!({"status":"ready", "quota":quota})));
         let frame = || usage.frame((110, 40), now, &Keymap::default());
         assert!(encode(&frame(), (0, 0, 110, 40)).contains("Quota burn 10 percentage points/hour"));
+    }
+
+    #[test]
+    fn long_usage_pages_reach_their_last_line_at_80_by_24_and_say_more_is_below() {
+        for (name, expected) in [
+            (
+                "usage-incidents-80x24",
+                &["DETAIL", "Counts are exact", "Range:", "previous", "next"][..],
+            ),
+            ("usage-stats-80x40", &["HIGHLIGHTS", "Longest streak"][..]),
+        ] {
+            let (mut usage, _) = rendered(name);
+            let mut seen = String::new();
+            for step in 0..20 {
+                let shown = crate::testing::grid(&usage.frame((80, 24), 0.0, &Keymap::default()))
+                    .rows()
+                    .join("\n");
+                seen.push_str(&shown);
+                if !shown.contains("more lines") {
+                    break;
+                }
+                assert!(step < 19, "{name} never reached the end:\n{shown}");
+                usage.key(Key::PageDown, &Keymap::default());
+            }
+            let footnote: &[&str] = if name.contains("incidents") {
+                &["model fallbacks", "ESCALATED/REJECTED", "reviews"]
+            } else {
+                &[]
+            };
+            for text in expected.iter().chain(footnote) {
+                assert!(seen.contains(text), "{name} {text}:\n{seen}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_clear_is_confirmed_only_while_its_prompt_is_on_screen() {
+        let (mut usage, _) = rendered("usage-incidents-80x24");
+        let keys = Keymap::default();
+        let shown = |usage: &Usage| {
+            crate::testing::grid(&usage.frame((80, 24), 0.0, &Keymap::default()))
+                .rows()
+                .join("\n")
+        };
+        shown(&usage);
+        assert!(
+            usage
+                .key(Key::Ctrl('d'), &keys)
+                .unwrap_or_default()
+                .is_empty()
+        );
+        assert!(
+            usage
+                .key(Key::Ctrl('d'), &keys)
+                .unwrap_or_default()
+                .is_empty(),
+            "an unseen prompt cleared guidance"
+        );
+        let text = shown(&usage);
+        assert!(
+            text.contains("Press ctrl+d again to clear guidance for anthropic/claude-opus-4-1"),
+            "{text}"
+        );
+        assert_eq!(
+            usage.key(Key::Ctrl('d'), &keys).unwrap_or_default().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_failed_quota_lookup_reads_under_the_quota_heading() {
+        let (usage, _) = rendered("usage-quota-error-110x40");
+        let text = crate::testing::grid(&usage.frame((110, 40), 0.0, &Keymap::default()))
+            .rows()
+            .join("\n");
+        let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}:\n{text}"));
+        assert!(
+            at("PROVIDER QUOTAS") < at("Provider quota lookup failed"),
+            "{text}"
+        );
+        assert!(
+            at("Provider quota lookup failed") < at("RECORDED CONSUMPTION"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_long_quota_page_says_more_is_below_and_reaches_it() {
+        let (mut usage, _) = rendered("usage-quota-details-110x40");
+        let keys = Keymap::default();
+        let shown = |usage: &Usage| {
+            crate::testing::grid(&usage.frame((110, 40), 0.0, &Keymap::default()))
+                .rows()
+                .join("\n")
+        };
+        let mut seen = shown(&usage);
+        assert!(seen.contains("more lines · PgUp PgDn scroll"), "{seen}");
+        for _ in 0..20 {
+            usage.key(Key::PageDown, &keys);
+            seen.push_str(&shown(&usage));
+        }
+        for text in ["more above", "Refresh quotas", "RECORDED CONSUMPTION"] {
+            assert!(seen.contains(text), "{text}:\n{seen}");
+        }
     }
 
     #[test]
@@ -6465,6 +7002,7 @@ mod tests {
     fn mouse_leaves_the_route_and_drives_dialogs() {
         let keymap = Keymap::default();
         let (mut usage, _) = Usage::open();
+        usage.table = true;
         usage.frame((110, 40), 0.0, &keymap);
         assert!(
             usage
@@ -6860,6 +7398,7 @@ mod tests {
     fn usage_supports_today_and_four_week_presets_with_period_stepping() {
         let now = 1_790_000_000_000.0;
         let (mut usage, _) = Usage::open();
+        usage.table = true;
         usage.now.set(now);
         usage.view = 2;
 
@@ -6926,10 +7465,14 @@ mod tests {
         let exchanges = script["exchanges"].as_array().unwrap();
         let mut used = vec![false; exchanges.len()];
         let (mut usage, requests) = Usage::open();
+        usage.table = true;
         serve(name, exchanges, &mut used, &mut usage, requests);
         let frame = usage.frame((160, 40), now, &Keymap::default());
         let rows = crate::testing::grid(&frame).rows();
-        let (_, total) = row_of(&rows, "Total");
+        let total = rows
+            .iter()
+            .find(|row| row.contains("Total") && !row.contains("Total spend"))
+            .unwrap();
         assert!(total.contains("\u{2265}987,654/0"), "{total}");
     }
 }

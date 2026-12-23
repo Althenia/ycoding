@@ -276,6 +276,7 @@ pub struct Recording<'a> {
     pub items: Vec<recall::Item>,
     pub elapsed_ms: i64,
     pub budget: Option<usize>,
+    pub abstention: Option<recall::Abstention>,
 }
 
 fn count(value: i64) -> Result<NonNegativeInt, Error> {
@@ -336,7 +337,9 @@ pub fn recorded(recording: Recording<'_>, now: i64) -> Result<(String, NewEvent)
         .filter_map(|item| item.tokens)
         .map(|tokens| tokens.get())
         .sum::<i64>();
-    let abstained = (outcome == recall::Outcome::Abstained).then(|| abstention(&items));
+    let given = recording.abstention.filter(|_| items.is_empty());
+    let abstained = (outcome == recall::Outcome::Abstained)
+        .then(|| given.unwrap_or_else(|| abstention(&items)));
     let canonical = items
         .iter()
         .map(|item| {
@@ -551,6 +554,7 @@ pub(super) async fn publish(
             elapsed_ms: trace.started.elapsed().as_millis() as i64,
             budget: (trigger != recall::Trigger::Explicit)
                 .then_some(super::recall::AUTOMATIC_TOKEN_LIMIT),
+            abstention: None,
         },
         now,
     )
@@ -664,6 +668,7 @@ mod tests {
                     items: injected(vec![item]),
                     elapsed_ms: 3,
                     budget: Some(2048),
+                    abstention: None,
                 },
                 1,
             )
@@ -759,6 +764,7 @@ mod tests {
                 items: vec![rejected],
                 elapsed_ms: 0,
                 budget: Some(8),
+                abstention: None,
             },
             1,
         )

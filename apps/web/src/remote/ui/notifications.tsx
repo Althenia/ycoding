@@ -544,7 +544,7 @@ export function NotificationsInboxPage(props: {
       <div class="request__actions">
         <button type="button" class="button button--secondary button--small" disabled={view().unread === 0} onClick={() => markAllRead(notifications())}>Mark all read</button>
         <button type="button" class="button button--ghost button--small" onClick={props.onOpenSettings}>Notification settings</button>
-        <Show when={view().unread > 0}><span class="yc-notification-panel__new">{view().unread} unread</span></Show>
+        <Show when={view().unread > 0}><span class="visually-hidden">{view().unread} unread</span></Show>
       </div>
       <NotificationFeed
         notifications={notifications}

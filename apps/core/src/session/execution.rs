@@ -487,7 +487,9 @@ impl Execution {
         admission: crate::dots::Admission,
         paths: Vec<super::attachment_admission::VerifiedPath>,
     ) -> Result<AdmissionReceipt, Error> {
-        admission.validate(&self.store, Some(&request.session_id))?;
+        admission
+            .validate(&self.store, Some(&request.session_id))
+            .await?;
         self.prompt_checked(
             request,
             resume,
@@ -554,7 +556,9 @@ impl Execution {
                 .admission(&request.session_id, &request.id, kind)?
         {
             if let Some(super::pending::CheckedAdmission::Native(native)) = &admission {
-                native.validate(&self.store, Some(&request.session_id))?;
+                native
+                    .validate(&self.store, Some(&request.session_id))
+                    .await?;
             }
             return Ok(receipt);
         }
@@ -645,7 +649,7 @@ impl Execution {
                 ..
             })) if allow_receipt_fallback => {
                 if let Some(native) = &native_check {
-                    native.validate(&self.store, Some(&id))?;
+                    native.validate(&self.store, Some(&id)).await?;
                 }
                 if let Some(receipt) = self.store.admission(&id, &input_id, kind)? {
                     return Ok(receipt);
@@ -951,7 +955,15 @@ impl Drain for RuntimeDrain {
                 None => outcome,
             };
             let terminal = terminal(&outcome);
-            let advanced = if !matches!(terminal, Terminal::Interrupted(_)) {
+            let handback = {
+                let store = store.clone();
+                let id = id.clone();
+                let successors = successors.clone();
+                crate::exec::spawn_read_blocking(move || hands_back(&store, &id, &successors))
+                    .await
+                    .map_err(|_| Error::Closed)??
+            };
+            let advanced = if !handback && !matches!(terminal, Terminal::Interrupted(_)) {
                 match steer {
                     Some(steer) => {
                         let result = async {
@@ -1261,6 +1273,25 @@ fn latest_assistant_text(
             Ok(text)
         })
         .map(Some)
+}
+
+fn hands_back(
+    store: &Service,
+    id: &session::Id,
+    successors: &Mutex<SuccessorDrain>,
+) -> Result<bool, ycoding_store::Error> {
+    let running = store
+        .client
+        .snapshot()?
+        .get::<TaskTable>(&super::key(id.as_lossless()))?
+        .is_some_and(|task| task.state.as_str() == Some("running"));
+    Ok(running
+        && !successors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .woken
+            .contains(id)
+        && pending_input_ids(store, id)?.is_empty())
 }
 
 async fn settle_task(

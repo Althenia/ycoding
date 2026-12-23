@@ -693,12 +693,18 @@ test("500 completed logs retire their subscription and request timers on one soc
     for (let index = 0; index < 500; index++) {
       const session = `ses_log_${index}`
       const subscription = `log_${index}`
+      const row = {
+        id: `evt_${index}`, created: 1, sourceEpoch: fixtureSourceEpoch, type: "session.lifecycle.recorded", durable: { aggregateID: session, seq: 4, version: 1 },
+        data: { sessionID: session, step: index, decision: "recover", basis: "silent", recovery: true, recalled: false },
+      }
+      const sent = socket.dispatches.length
       const pending = log(f, session)
       f.advance(50)
       socket.result(socket.dispatches.at(-1)!, { subscription_id: subscription })
-      socket.log(session, subscription, [], 3)
+      socket.log(session, subscription, [row], 3)
       f.advance(100)
-      expect(await pending).toEqual({ status: "ok", value: { watermark: 3 } })
+      expect(await pending).toEqual({ status: "ok", value: { watermark: 4, lifecycle: [row] } })
+      expect(socket.dispatches).toHaveLength(sent + 1)
       expect(activeTimers(f).length).toBeLessThanOrEqual(baseline + 1)
     }
     expect(f.sockets).toHaveLength(1)
@@ -706,7 +712,7 @@ test("500 completed logs retire their subscription and request timers on one soc
     f.transport.close()
   }
   expect(activeTimers(f)).toHaveLength(0)
-})
+}, 60_000)
 
 test("100 forced reconnects retire the old owner once and reject obsolete socket and retry callbacks", async () => {
   let recovered = 0

@@ -97,7 +97,8 @@ fn model_services(locations: WeakLocations, sessions: store::Service) -> ModelSe
         Box::pin(async move {
             let current = locations.upgrade().ok_or_else(unavailable)?;
             let (_, held) = current
-                .session(&id)
+                .session_async(&id)
+                .await
                 .map_err(|failure| session_failure(&id, failure))?;
             if !current.is_current(&held) {
                 return Err(unavailable());
@@ -296,10 +297,10 @@ impl MemberCreator for Creator {
                     "The current Location is not inside a Git repository".to_owned(),
                 ),
             };
-            let repository = leaf
-                .paths
-                .git
-                .discover(&source)
+            let git = leaf.paths.git.clone();
+            let repository = ycoding_core::exec::spawn_blocking(move || git.discover(&source))
+                .await
+                .map_err(|_| unavailable())?
                 .map_err(|_| Error::refused("Unable to inspect the current Git repository"))?
                 .ok_or_else(|| Error::refused(missing))?;
             let name = name
@@ -336,11 +337,14 @@ impl MemberCreator for Creator {
                             create_project_directory(&leaf, &path).await?;
                         }
                         let current = locations.upgrade().ok_or_else(unavailable)?;
-                        let info = current.info(directory.as_lossless(), None).map_err(|_| {
-                            Error::refused(format!(
-                                "Project directory {path} could not be opened or created"
-                            ))
-                        })?;
+                        let info = current
+                            .info_async(directory.as_lossless(), None)
+                            .await
+                            .map_err(|_| {
+                                Error::refused(format!(
+                                    "Project directory {path} could not be opened or created"
+                                ))
+                            })?;
                         current
                             .record(&info, true)
                             .await
@@ -368,9 +372,11 @@ impl MemberCreator for Creator {
                             convert::readable(location.directory.as_lossless())
                         ))
                     };
-                    let target = path
-                        .and_then(|path| leaf.paths.resolve(&path, true).ok())
-                        .ok_or_else(refused)?;
+                    let target = match path {
+                        Some(path) => leaf.paths.resolve_off_core(&path, true).await.ok(),
+                        None => None,
+                    }
+                    .ok_or_else(refused)?;
                     target
                         .authorize_external(&leaf.policy, &leaf.context)
                         .await
@@ -384,7 +390,7 @@ impl MemberCreator for Creator {
 struct Leaf {
     _lease: Arc<crate::locations::LocationServices>,
     home: std::path::PathBuf,
-    paths: Paths,
+    paths: Arc<Paths>,
     policy: LeafPolicy,
     context: Context,
 }
@@ -411,11 +417,11 @@ impl Creator {
         Ok(Leaf {
             _lease: held,
             home,
-            paths: Paths {
+            paths: Arc::new(Paths {
                 directory,
                 data,
                 git,
-            },
+            }),
             policy,
             context: Context::new(
                 &context
@@ -443,12 +449,18 @@ impl Creator {
 }
 
 async fn create_project_directory(leaf: &Leaf, path: &str) -> Result<(), Error> {
-    let target = leaf.paths.resolve(path, true).map_err(|error| {
-        Error::refused(match error.kind() {
-            std::io::ErrorKind::NotADirectory => format!("Project path {path} is not a directory"),
-            _ => format!("Project directory {path} could not be opened or created"),
-        })
-    })?;
+    let target = leaf
+        .paths
+        .resolve_off_core(path, true)
+        .await
+        .map_err(|error| {
+            Error::refused(match error.kind() {
+                std::io::ErrorKind::NotADirectory => {
+                    format!("Project path {path} is not a directory")
+                }
+                _ => format!("Project directory {path} could not be opened or created"),
+            })
+        })?;
     target
         .authorize_external(&leaf.policy, &leaf.context)
         .await
@@ -505,7 +517,8 @@ fn validate_model(locations: WeakLocations) -> ValidateModel {
             Box::pin(async move {
                 let current = locations.upgrade().ok_or_else(unavailable)?;
                 let (info, held) = current
-                    .session(&id)
+                    .session_async(&id)
+                    .await
                     .map_err(|failure| session_failure(&id, failure))?;
                 let refused = || {
                     Error::refused(format!(
@@ -1064,16 +1077,19 @@ async fn detach(
     let runtime = runtime(&invocation)?;
     let id = convert::identifier::<c::GroupId>(&request.params.group_id)?;
     let group = runtime.get(&id).await.map_err(failure)?;
-    let removed = runtime
-        .remove(
-            &group.master.session_id,
-            MemberInput {
-                session_id: convert::identifier::<session::Id>(&request.params.session_id)?,
-            },
-            Some(&id),
-        )
-        .await
-        .map_err(failure)?;
+    let input = MemberInput {
+        session_id: convert::identifier::<session::Id>(&request.params.session_id)?,
+    };
+    let removed = if request.params.stop == Some(true) {
+        runtime
+            .stop_and_remove(&group.master.session_id, input, Some(&id))
+            .await
+    } else {
+        runtime
+            .remove(&group.master.session_id, input, Some(&id))
+            .await
+    }
+    .map_err(failure)?;
     result(&ObjectEncoder::new().field("data", &removed).finish())
 }
 fn runtime(invocation: &Invocation) -> Result<&Runtime, Failure> {

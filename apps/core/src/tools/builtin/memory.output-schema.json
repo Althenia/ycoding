@@ -21,6 +21,9 @@
         "knowledgeRoot": {
           "type": "string"
         },
+        "embedding": {
+          "type": "string"
+        },
         "repository": {
           "type": "object",
           "properties": {

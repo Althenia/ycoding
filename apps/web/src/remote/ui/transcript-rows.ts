@@ -10,7 +10,26 @@ export function rowKey(message: RemoteMessageView): string {
   return message.kind === "compaction" && message.jobID ? message.jobID : message.id
 }
 
-export function transcriptRows(messages: readonly RemoteMessageView[], decisions: readonly GuardrailDecisionView[], previous: readonly TranscriptRow[] = []): readonly TranscriptRow[] {
+export const noAnswer = "The model finished without writing an answer."
+
+export function sessionWorking(status: string | undefined, tasks: readonly { readonly state: string }[], shells: readonly { readonly status: string }[]): boolean {
+  return status === "running"
+    || tasks.some((task) => ["starting", "running", "supervising", "cancelling"].includes(task.state))
+    || shells.some((shell) => shell.status === "running")
+}
+
+export function unansweredID(messages: readonly RemoteMessageView[], working: boolean): string | undefined {
+  if (working) return undefined
+  const last = messages.findLast((message) => message.kind === "assistant")
+  if (last?.kind !== "assistant" || last.completed === undefined || last.error !== undefined) return undefined
+  if (last.finish !== "stop" && last.finish !== "length" && last.finish !== "content-filter") return undefined
+  const answered = last.parts.some((part) => part.kind === "text" && part.text.trim() !== "")
+  const unsettled = last.parts.some((part) => part.kind === "tool" && part.status !== "completed" && part.status !== "failed")
+  return answered || unsettled ? undefined : last.id
+}
+
+export function transcriptRows(messages: readonly RemoteMessageView[], decisions: readonly GuardrailDecisionView[], previous: readonly TranscriptRow[] = [], working = false): readonly TranscriptRow[] {
+  const unanswered = unansweredID(messages, working)
   const checkpoint = (message: RemoteMessageView) => message.kind === "compaction" && message.status === "completed" || message.kind === "synthetic" && message.metadata?.compactionCheckpoint !== undefined
   const pending = (message: RemoteMessageView) => message.kind === "user" && message.state === "pending" || message.kind === "synthetic" && message.pending === true
   const first = messages.find((message) => message.kind !== "compaction" && !checkpoint(message) && !pending(message) && "created" in message && message.created !== undefined)
@@ -31,6 +50,7 @@ export function transcriptRows(messages: readonly RemoteMessageView[], decisions
       rows.push({ kind: "message", id: rowKey(message), message, continued: false })
       continue
     }
+    if (message.parts.length === 0 && message.completed !== undefined && !message.error && message.id !== unanswered) continue
     let start = 0
     let time = message.created
     for (let index = 0; index < message.parts.length; index++) {

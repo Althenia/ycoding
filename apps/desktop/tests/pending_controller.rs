@@ -4,7 +4,7 @@ use maitake_sync::WaitQueue;
 use serde_json::json;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use workspace_support::{Script, get, json_domain, operation, request_data, success};
 use ycoding_desktop::{
@@ -12,7 +12,7 @@ use ycoding_desktop::{
     pending::PendingAnswer,
     ui::{Allow, AnswerValue, Decision, ReviewDecision},
 };
-use ycoding_protocol::v5;
+use ycoding_protocol::{domain_json, v5};
 
 fn permission(revision: u64) -> PendingAnswer {
     PendingAnswer {
@@ -310,4 +310,115 @@ async fn pending_preserves_always_patterns_sorts_oldest_first_and_omits_awaiting
             ycoding_desktop::ui::DisplayValue::Text("python *".into())
         ]))
     );
+}
+
+fn refusing_form(refusals: usize, lost: bool) -> (Arc<Script>, PendingAnswer) {
+    let left = Arc::new(AtomicUsize::new(refusals));
+    let client = Script::new(move |request| {
+        let left = left.clone();
+        Box::pin(async move {
+            Ok(match operation(&request).diagnostic_name.as_str() {
+                "session.form.list" => success(
+                    request,
+                    json!({"data":[{"id":"form_exact","sessionID":"ses_selected","title":"Release","fields":[{"key":"version","type":"string","required":true}]}]}),
+                ),
+                "session.form.reply" | "session.form.cancel" => {
+                    let refuse = left
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_ok();
+                    if !refuse {
+                        success(request, json!({"data":{}}))
+                    } else {
+                        let operation = operation(&request);
+                        let type_name = "ycoding.v5.FormInvalidAnswerError";
+                        let payload = domain_json::encode(
+                            type_name,
+                            &json_domain(json!({
+                                "_tag": "FormInvalidAnswerError",
+                                "id": "form_exact",
+                                "message": "Missing required form field",
+                            })),
+                            1024 * 1024,
+                        )
+                        .expect("refusal fixture");
+                        v5::Result {
+                            request_id: request.request_id,
+                            operation_id: operation.operation_id,
+                            settlement: operation.settlement,
+                            outcome: (!lost).then(|| {
+                                v5::result::Outcome::Error(v5::TypedPayload {
+                                    type_name: type_name.into(),
+                                    payload,
+                                })
+                            }),
+                        }
+                    }
+                }
+                operation => panic!("unexpected {operation}"),
+            })
+        })
+    });
+    let answer = PendingAnswer {
+        request_id: "form_exact".into(),
+        decision: Decision::Form(
+            [("version".into(), AnswerValue::Text("1.2".into()))]
+                .into_iter()
+                .collect(),
+        ),
+        ..permission(1)
+    };
+    (client, answer)
+}
+
+#[compio::test]
+async fn a_refused_empty_required_field_is_followed_by_one_accepted_answer() {
+    let (client, answer) = refusing_form(1, false);
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    let empty = PendingAnswer {
+        decision: Decision::Form(Default::default()),
+        ..answer.clone()
+    };
+    let error = workspace.answer(empty).await.unwrap_err();
+    assert!(error.never_applied(), "{error}");
+    assert!(
+        error.to_string().contains("Missing required form field"),
+        "{error}"
+    );
+    workspace.answer(answer).await.unwrap();
+    let replies = client
+        .calls()
+        .into_iter()
+        .filter(|call| operation(call).diagnostic_name == "session.form.reply")
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(
+        get(
+            get(get(&request_data(&replies[1]), "payload"), "answer"),
+            "version"
+        ),
+        &json_domain(json!("1.2"))
+    );
+}
+
+#[compio::test]
+async fn a_form_can_be_cancelled_after_a_refusal() {
+    let (client, mut answer) = refusing_form(1, false);
+    let workspace = Workspace::default();
+    workspace.connect(1, client).unwrap();
+    assert!(workspace.answer(answer.clone()).await.is_err());
+    answer.decision = Decision::CancelForm;
+    workspace.answer(answer).await.unwrap();
+}
+
+#[compio::test]
+async fn a_form_reply_with_no_result_stays_not_confirmed() {
+    let (client, answer) = refusing_form(1, true);
+    let workspace = Workspace::default();
+    workspace.connect(1, client).unwrap();
+    let error = workspace.answer(answer).await.unwrap_err();
+    assert!(matches!(error, WorkspaceError::NotConfirmed(_)), "{error}");
+    assert!(!error.never_applied());
 }

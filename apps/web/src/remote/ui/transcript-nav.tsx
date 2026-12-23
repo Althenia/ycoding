@@ -13,7 +13,7 @@ import { previewBlocked } from "../artifact"
 import { ArtifactPreview, type PreviewTarget } from "./artifact-preview"
 import { MessageRow } from "./conversation"
 import { GuardrailDecisionRows } from "./decision-grades"
-import { transcriptRows, type TranscriptRow } from "./transcript-rows"
+import { sessionWorking, transcriptRows, type TranscriptRow } from "./transcript-rows"
 export { rowKey } from "./transcript-rows"
 import { LoadingPlaceholder } from "./loading"
 import { createRowVirtualizer, sameKeys } from "./virtual-rows"
@@ -90,7 +90,11 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     setHeldActivityHeight(undefined)
   })
   const decisions = createMemo(() => props.decisions)
-  const rows = createMemo<readonly TranscriptRow[]>((previous) => transcriptRows(messages(), decisions() ?? [], previous), [])
+  const working = createMemo(() => {
+    const state = remote.state()
+    return sessionWorking(state.view?.status, state.team?.tasks ?? [], state.team?.shells ?? []) || (state.view !== undefined && state.sessionStatus?.running.has(state.view.id) === true)
+  })
+  const rows = createMemo<readonly TranscriptRow[]>((previous) => transcriptRows(messages(), decisions() ?? [], previous, working()), [])
   const visibleDocument = createDocumentVisibility()
   const live = () => spineLive({ active: props.active !== false, visible: visibleDocument(), running: status() === "running", waiting: props.waiting === true })
   const checkpoint = createMemo(() => hasCompactionCheckpoint(messages()))
@@ -673,7 +677,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       const target = rendered ?? (row ? resolveTranscriptScreenTarget<HTMLElement>(row, screen) : undefined)
       if (!target) {
         releaseTool()
-        setScreenNotice(sessionToolPrerequisite(screen))
+        setScreenNotice(sessionToolPrerequisite(screen, remote.state().view?.recall))
         noticeTimer = setTimeout(() => setScreenNotice(undefined), 6_000)
         return
       }

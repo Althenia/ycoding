@@ -483,6 +483,77 @@ export function writeFilter(storage: StorageLike | null | undefined, filter: Not
   return writeStored(storage, FILTER_STORAGE_KEY, JSON.stringify(normalizeFilter(filter)))
 }
 
+export const PROJECT_FILTER_STORAGE_KEY = "ycoding.remote.notification-filter.projects"
+
+export type ProjectFilters = Readonly<Record<string, NotificationFilter>>
+
+export function readProjectFilters(storage: StorageLike | null | undefined = browserStorage()): ProjectFilters {
+  return readStored(storage, PROJECT_FILTER_STORAGE_KEY, (raw) => {
+    try {
+      const value: unknown = JSON.parse(raw)
+      return record(value) ? Object.fromEntries(Object.entries(value).map(([id, filter]) => [id, normalizeFilter(filter)])) : undefined
+    } catch { return undefined }
+  }) ?? {}
+}
+
+export function writeProjectFilter(storage: StorageLike | null | undefined, projectID: string, filter: NotificationFilter): boolean {
+  return writeStored(storage, PROJECT_FILTER_STORAGE_KEY, JSON.stringify({ ...readProjectFilters(storage), [projectID]: normalizeFilter(filter) }))
+}
+
+export function projectDelivery(input: {
+  readonly fallback: NotificationFilter
+  readonly projects: ProjectFilters
+  readonly groups: readonly ProjectBundle[] | undefined
+  readonly parentOf: (sessionID: string) => string | undefined
+  readonly sessionID: string | undefined
+  readonly kind: ExternalKind | undefined
+}) {
+  const masters = input.groups === undefined ? undefined : new Set(input.groups.map((group) => group.detail.master.sessionID))
+  const lineage = input.sessionID === undefined ? [] : [input.sessionID]
+  while (lineage.length > 0 && lineage.length < 16 && !projectOf(input.groups, lineage[lineage.length - 1]!)) {
+    const parent = input.parentOf(lineage[lineage.length - 1]!)
+    if (parent === undefined || lineage.includes(parent)) break
+    lineage.push(parent)
+  }
+  const owner = lineage[lineage.length - 1]
+  const project = owner === undefined ? undefined : projectOf(input.groups, owner)
+  const own = project === undefined ? undefined : input.projects[project.detail.id]
+  return own === undefined
+    ? externalDelivery(input.fallback, masters, input.sessionID, input.kind)
+    : externalDelivery(own, masters, owner, input.kind)
+}
+
+export const PROJECT_MEMBERS_STORAGE_KEY = "ycoding.remote.notification-filter.members"
+
+function readProjectMembers(storage: StorageLike | null | undefined): Readonly<Record<string, readonly string[]>> {
+  return readStored(storage, PROJECT_MEMBERS_STORAGE_KEY, (raw) => {
+    try {
+      const value: unknown = JSON.parse(raw)
+      return record(value) ? Object.fromEntries(Object.entries(value).flatMap(([id, list]) => Array.isArray(list) ? [[id, list.filter(sessionID)]] : [])) : undefined
+    } catch { return undefined }
+  }) ?? {}
+}
+
+export function writeProjectMembers(storage: StorageLike | null | undefined, projectID: string, masterFirst: readonly string[]): boolean {
+  return writeStored(storage, PROJECT_MEMBERS_STORAGE_KEY, JSON.stringify({ ...readProjectMembers(storage), [projectID]: [...new Set(masterFirst)].slice(0, 128) }))
+}
+
+export function pushProjectChoices(storage: StorageLike | null | undefined = browserStorage()) {
+  const members = readProjectMembers(storage)
+  const chosen = Object.entries(readProjectFilters(storage)).flatMap(([id, filter]) => members[id]?.length ? [{ filter, sessions: members[id]! }] : []).slice(0, 32)
+  if (chosen.length === 0) return undefined
+  const projects = chosen.map(({ filter, sessions }) => {
+    const master = sessions[0]!
+    const allowed = filter.scope === "all" ? sessions : filter.scope === "coordinators" || filter.sessionIDs?.includes(master) ? [master] : []
+    return { sessionIDs: [...sessions], allowedSessionIDs: [...allowed], ...(filter.categories === undefined ? {} : { categories: [...filter.categories] }) }
+  })
+  const every = [readFilter(storage), ...chosen.map((entry) => entry.filter)]
+  const scope: NotificationScope = every.some((filter) => filter.scope === "all") ? "all" : every.some((filter) => filter.scope === "coordinators") ? "coordinators" : "selected"
+  const categories = every.some((filter) => filter.categories === undefined) ? undefined : externalKinds.filter((kind) => every.some((filter) => filter.categories!.includes(kind)))
+  const widest = pushFilterWire({ scope, ...(scope === "selected" ? { sessionIDs: [...new Set(every.flatMap((filter) => filter.sessionIDs ?? []))].slice(0, maxMasterSelection) } : {}), ...(categories === undefined ? {} : { categories }) })
+  return { projects, widest }
+}
+
 export type SwarmTask = { readonly parentID: string; readonly state: SwarmState; readonly description: string; readonly agent?: string }
 export type SwarmLedger = {
   readonly sessions: Readonly<Record<string, { readonly title: string; readonly agent?: string }>>

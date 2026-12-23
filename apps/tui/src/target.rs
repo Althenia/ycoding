@@ -63,19 +63,23 @@ pub(crate) fn is_auto(app: &App) -> bool {
 }
 
 pub(crate) fn model(app: &App) -> Option<Value> {
+    model_ref(app).cloned()
+}
+
+pub(crate) fn model_ref(app: &App) -> Option<&Value> {
     if app.id.is_some() {
         match app.preferred_models.get(&app.id) {
-            Some(pending) if !pending.is_null() => return Some(pending.clone()),
+            Some(pending) if !pending.is_null() => return Some(pending),
             Some(_) => {}
             None if field(&app.transcript.info["model"], "providerID").is_some() => {
-                return Some(app.transcript.info["model"].clone());
+                return Some(&app.transcript.info["model"]);
             }
             None => {}
         }
     }
     let preferred = app.preferred_models.get(&None).filter(|_| app.id.is_none());
     if let Some(model) = preferred.filter(|model| model["providerID"] == "antigravity") {
-        return Some(model.clone());
+        return Some(model);
     }
     let configured = agent(app)
         .map(|agent| &agent["model"])
@@ -84,7 +88,6 @@ pub(crate) fn model(app: &App) -> Option<Value> {
         .into_iter()
         .flatten()
         .find(|model| model.get("profile").is_some_and(Value::is_string) || valid(app, model))
-        .cloned()
 }
 
 pub(crate) fn is_ready(app: &App) -> bool {

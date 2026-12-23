@@ -1,6 +1,14 @@
 use super::*;
 
 thread_local! {
+    pub(super) static OVERLAY_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn overlay_hidden() -> bool {
+    OVERLAY_HIDDEN.get()
+}
+
+thread_local! {
     static ACTIVATION_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -54,12 +62,46 @@ mod real_backend;
 pub use real_backend::real_backend_journey;
 mod review;
 pub use review::review_journey;
+mod screens;
 mod scroll;
 pub use scroll::scroll_journey;
 mod workbench_journey;
 pub use workbench_journey::workbench_journey;
 
 const REFERENCE: (u16, u16) = (1440, 900);
+
+thread_local! {
+    static SEALED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn seal() {
+    SEALED.set(true);
+}
+
+pub(super) fn sealed() -> bool {
+    SEALED.get()
+}
+
+pub(super) fn sample_account() -> ycoding_client::account::Overview {
+    use ycoding_client::account::{Device, DeviceState, Overview};
+    let device = |id: &str, name: &str, state| Device {
+        id: id.into(),
+        name: name.into(),
+        alias: None,
+        state,
+        created_at: HOME_NOW - 86_400_000,
+        last_seen_at: Some(HOME_NOW - 60_000),
+        revoked_at: None,
+    };
+    Overview {
+        account: "sample-owner".into(),
+        session_expires_at: HOME_NOW + 86_400_000,
+        devices: vec![
+            device("dev_sample", "Studio Mac", DeviceState::Online),
+            device("dev_laptop", "Travel laptop", DeviceState::Offline),
+        ],
+    }
+}
 
 type Geometry = BTreeMap<String, [f32; 4]>;
 thread_local! {
@@ -1727,6 +1769,12 @@ pub fn capture_frames(
             return Err("Focus inspector scenes capture single native frames".into());
         }
         return focus::capture(scene, output, viewport);
+    }
+    if let Some(screen) = scene_name.strip_prefix("screen-") {
+        if frames.is_some() {
+            return Err("Screen scenes capture single native frames".into());
+        }
+        return screens::capture(screen, output, viewport);
     }
     let (base, animated) = scene_name
         .strip_suffix("-motion")
@@ -3950,7 +3998,7 @@ pub fn landing_click_journey(viewport: Option<&str>) -> Result<(), String> {
             }
             if !clicked {
                 let facts = desktop.footer_facts();
-                if facts.model.as_deref() != Some("fixture/Fixture model")
+                if facts.model.as_deref() != Some("Auto · fixture/Fixture model")
                     || facts.effort.as_deref() != Some("high")
                     || desktop.requested_models.as_ref() != Some(&(1, desktop.model_source()))
                 {

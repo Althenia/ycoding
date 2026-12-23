@@ -375,11 +375,13 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
               <button type="button" class="button button--ghost button--small" onClick={() => { if (adoptSnapshot(props.scope, viewing()!)) { setStatus("Working copy created from the saved scenario"); setFailure("") } else setFailure("Could not apply the saved scenario.") }}>Edit as new working copy</button>
             </>}>
               <Show when={rollout()}><span class="rollout-panel__footer-note">Simulation only</span></Show>
+              <button type="button" class="button button--secondary button--small" data-action="save" onClick={save}>Save scenario</button>
+              <details class="scenario__more" classList={{ "scenario__more--inline": !rollout() }} open={!rollout() || undefined}><summary>More</summary>
               <button type="button" class="button button--ghost button--small" disabled={!!memory().baseline && sameState(stateFor(spec(), memory().baseline), working())} onClick={() => updateBlock(props.scope, { baseline: working() }, true)}>Set baseline</button>
               <Show when={memory().baseline}><button type="button" class="button button--ghost button--small" onClick={() => updateBlock(props.scope, { baseline: undefined }, true)}>Clear baseline</button></Show>
-              <button type="button" class="button button--secondary button--small" data-action="save" onClick={save}>Save scenario</button>
               <Show when={source()}>{origin => <button type="button" class="button button--ghost button--small" data-ask="scenario" onClick={() => attachChip(scenarioChip(origin(), working()))}>Ask about this scenario</button>}</Show>
               <button type="button" class="button button--ghost button--small" disabled={!memory().history.length} onClick={undo}><Icon name="undo" size={16} />Undo</button>
+              </details>
               <Show when={!rollout()}><button type="button" class="button button--ghost button--small" disabled={sameState(working(), AtelierEval.defaults(spec()))} onClick={() => { live.begin(); updateBlock(props.scope, { values: AtelierEval.defaults(spec()) }, true); live.commit() }}>Reset</button></Show>
             </Show>
             <span role="status" class="scenario__note">{status()}</span>

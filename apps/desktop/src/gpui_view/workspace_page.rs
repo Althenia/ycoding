@@ -34,6 +34,7 @@ pub struct WorkspaceActions {
     pub add_folder: Option<Rc<dyn Fn()>>,
     pub new_chat: Option<Rc<dyn Fn(String)>>,
     pub open_screen: Option<Rc<dyn Fn(usize)>>,
+    pub new_chat_location: bool,
 }
 
 fn icon_label(glyph: Icon, label: &'static str, color: u32) -> Div {
@@ -244,7 +245,7 @@ fn shell(
                 .pt_6()
                 .pb_8()
                 .overflow_y_scroll()
-                .child(heading(palette))
+                .child(heading(palette, actions.new_chat_location))
                 .child(body),
         )
         .into_any_element()
@@ -259,13 +260,18 @@ fn mono_label(text: &'static str, color: u32) -> Div {
         .child(text)
 }
 
-fn heading(palette: ShellPalette) -> Div {
+fn heading(palette: ShellPalette, new_chat_location: bool) -> Div {
+    let (kicker, title) = if new_chat_location {
+        ("SESSION TOOLS", "New chat location")
+    } else {
+        ("PROJECT COORDINATION", "Workspaces")
+    };
     div()
         .flex()
         .flex_col()
         .min_w_0()
         .gap(px(crate::presentation::tokens::TIGHT))
-        .child(mono_label("PROJECT COORDINATION", palette.secondary_ink))
+        .child(mono_label(kicker, palette.secondary_ink))
         .child(
             div()
                 .font_family(desk::SERIF)
@@ -273,7 +279,7 @@ fn heading(palette: ShellPalette) -> Div {
                 .line_height(px(crate::presentation::tokens::PAGE_TITLE.line))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.ink))
-                .child("Workspaces"),
+                .child(title),
         )
 }
 
@@ -412,6 +418,8 @@ fn catalog(
     );
     let details_open = window.use_keyed_state("workspace-details-open", cx, |_, _| false);
     let expanded = *details_open.read(cx);
+    let more = window.use_keyed_state("workspace-more-open", cx, |_, _| false);
+    let more_open = *more.read(cx);
     let selected_row = &rows[list.selected];
     let selected_dir = directory(selected_row);
     let home = std::env::home_dir();
@@ -583,18 +591,36 @@ fn catalog(
             .debug_selector(|| "workspace-new-project".into()),
         )
         .child(
-            bordered_action(
-                super::action_button(
-                    "workspace-refresh".into(),
-                    "Refresh".into(),
-                    "Refresh workspaces".into(),
-                    None,
-                    Rc::new(move || refresh_submit(Intent::Refresh)),
-                ),
+            desk::pill_with_context(
+                "workspace-more".into(),
+                "⌘",
+                desk::Tone::Quiet,
+                38.,
                 palette,
+                Rc::new(move |cx| {
+                    more.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                }),
             )
-            .debug_selector(|| "workspace-refresh".into()),
-        );
+            .aria_label("More"),
+        )
+        .when(more_open, |bar| {
+            bar.child(
+                bordered_action(
+                    super::action_button(
+                        "workspace-refresh".into(),
+                        "Refresh".into(),
+                        "Refresh workspaces".into(),
+                        None,
+                        Rc::new(move || refresh_submit(Intent::Refresh)),
+                    ),
+                    palette,
+                )
+                .debug_selector(|| "workspace-refresh".into()),
+            )
+        });
 
     let toggle_state = details_open.clone();
     let toggle_label = if expanded {
@@ -653,7 +679,7 @@ fn catalog(
         .child(hero_card(selected_row, connection, palette))
         .child(register)
         .child(action_bar)
-        .child(disclosure)
+        .when(more_open, |page| page.child(disclosure))
 }
 
 fn detail(

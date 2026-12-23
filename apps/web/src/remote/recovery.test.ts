@@ -1,7 +1,8 @@
 import { Session_Message_InfoSchema } from "../../../shared/src/protocol/generated/v5/ycoding/v5/session_pb"
 import { describe, expect, test } from "bun:test"
-import { encodeStrict, isRemoteLatencySample, remotePayloadCodecs, type Decision } from "@ycoding-ai/remote"
+import { create, encodeLossless, encodeStrict, isRemoteLatencySample, remotePayloadCodecs, ResultSchema, TypedPayloadSchema, type Decision } from "@ycoding-ai/remote"
 import { writeWireMessage } from "@ycoding-ai/remote/wire"
+import { Connector_Error_code, Connector_ErrorSchema } from "../../../shared/src/protocol/v5/index"
 import { MOQ_PUBLISH_DONE_GOING_AWAY, MOQ_REQUEST_ERROR_DOES_NOT_EXIST } from "../../../shared/src/protocol/v5/moq"
 import { storeTracksFixture, type TracksTask } from "../../test/tracks-store"
 import { fixtureSession, fixtureSourceEpoch, type BinarySocket } from "../../test/wire-peer"
@@ -778,5 +779,119 @@ test.each(["source", "location"])("instant slash replaces a delayed catalog on a
     full[1]!("dev:new")
     await f.advance(10)
     expect(f.store.state().catalogs["session:ses_a"]).toMatchObject({ status: "ready", commands: [{ name: "dev:new" }] })
+  } finally { f.cleanup() }
+})
+
+const catalogFailure = (peer: BinarySocket, dispatch: Dispatch, code: Connector_Error_code, message: string) =>
+  peer.body({
+    case: "result",
+    value: create(ResultSchema, {
+      requestId: dispatch.requestID,
+      operationId: dispatch.operation.operationId,
+      settlement: dispatch.operation.settlement,
+      outcome: {
+        case: "error",
+        value: create(TypedPayloadSchema, {
+          typeName: Connector_ErrorSchema.typeName,
+          payload: encodeStrict(Connector_ErrorSchema, create(Connector_ErrorSchema, { code, message: encodeLossless(message) })),
+        }),
+      },
+    }),
+  })
+
+const listedCatalog = { data: { agents: [], models: [{ providerID: "fixture", id: "scripted", name: "Scripted fixture", variants: [] }], commands: [], skills: [], references: [], resources: [] } }
+
+function failingCatalog(answer: (read: number) => "lost" | "refused" | "listed" | "silent") {
+  const reads: number[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation !== "catalog.get") return false
+    if (request.input?.commandsOnly === true) {
+      peer.result(dispatch, listedCatalog)
+      return true
+    }
+    reads.push(f.clock.now)
+    const outcome = answer(reads.length)
+    if (outcome === "listed") peer.result(dispatch, listedCatalog)
+    if (outcome === "lost") catalogFailure(peer, dispatch, Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, "agent-lost: The machine could not take this request")
+    if (outcome === "refused") catalogFailure(peer, dispatch, Connector_Error_code.CONNECTOR_ERROR_CODE_FORBIDDEN, "You do not have permission to read this catalog")
+    return true
+  } })
+  return { f, reads, catalog: () => f.store.state().catalogs["session:ses_a"] }
+}
+
+test("a model list lost with the machine appears by itself once the machine answers, on the same socket", async () => {
+  const { f, reads, catalog } = failingCatalog((read) => read === 1 ? "lost" : "listed")
+  try {
+    await f.flushMicrotasks()
+    await f.store.selectSession("ses_a")
+    void f.store.loadCatalog({ sessionID: "ses_a" })
+    await f.advance(10)
+    expect(catalog()).toMatchObject({ status: "error", message: "Catalog: agent-lost: The machine could not take this request" })
+    await f.advance(1_000)
+    expect(reads).toHaveLength(2)
+    expect(catalog()).toMatchObject({ status: "ready", models: [{ id: "scripted" }] })
+    expect(f.sockets).toHaveLength(1)
+  } finally { f.cleanup() }
+})
+
+test("a model list that keeps failing is read after 1, 2, 4, 8 and then every 15 seconds, with the error still shown", async () => {
+  const { f, reads, catalog } = failingCatalog(() => "lost")
+  try {
+    await f.flushMicrotasks()
+    await f.store.selectSession("ses_a")
+    void f.store.loadCatalog({ sessionID: "ses_a" })
+    await f.advance(10)
+    for (const [wait, count] of [[900, 1], [200, 2], [2_000, 3], [4_000, 4], [8_000, 5], [15_000, 6], [15_000, 7]] as const) {
+      await f.advance(wait)
+      expect(reads).toHaveLength(count)
+      expect(catalog()?.status).toBe("error")
+    }
+  } finally { f.cleanup() }
+})
+
+test.each([
+  ["a refused read", "refused", false],
+  ["leaving the machine", "lost", true],
+] as const)("%s ends the automatic model list reads", async (_name, outcome, leave) => {
+  const { f, reads } = failingCatalog(() => outcome)
+  try {
+    await f.flushMicrotasks()
+    await f.store.selectSession("ses_a")
+    void f.store.loadCatalog({ sessionID: "ses_a" })
+    await f.advance(10)
+    if (leave) f.store.disconnect()
+    await f.advance(60_000)
+    expect(reads).toHaveLength(1)
+  } finally { f.cleanup() }
+})
+
+test("a machine that stays away ends the automatic model list reads until it reports its lists again", async () => {
+  let back = false
+  const { f, reads, catalog } = failingCatalog(() => back ? "listed" : "lost")
+  try {
+    await f.flushMicrotasks()
+    await f.store.selectSession("ses_a")
+    void f.store.loadCatalog({ sessionID: "ses_a" })
+    await f.advance(10)
+    for (let second = 0; second < 300; second++) await f.advance(1_000)
+    expect(reads).toHaveLength(13)
+    expect(catalog()).toMatchObject({ status: "error", message: "Catalog: agent-lost: The machine could not take this request" })
+    back = true
+    f.sockets[0]!.control({ case: "inventoryInvalidated", value: {} })
+    await f.advance(1_000)
+    expect(reads).toHaveLength(14)
+    expect(catalog()).toMatchObject({ status: "ready", models: [{ id: "scripted" }] })
+    expect(f.sockets).toHaveLength(1)
+  } finally { f.cleanup() }
+})
+
+test("an unanswered automatic read is the only model list read in flight", async () => {
+  const { f, reads } = failingCatalog((read) => read === 1 ? "lost" : "silent")
+  try {
+    await f.flushMicrotasks()
+    await f.store.selectSession("ses_a")
+    void f.store.loadCatalog({ sessionID: "ses_a" })
+    await f.advance(9_000)
+    expect(reads).toHaveLength(2)
   } finally { f.cleanup() }
 })

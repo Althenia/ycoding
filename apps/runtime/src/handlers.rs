@@ -58,6 +58,8 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("keepAwake.set", crate::keep_awake::set)?;
     dispatcher.handle("integration.switches.get", crate::integration_switches::get)?;
     dispatcher.handle("integration.switches.set", crate::integration_switches::set)?;
+    dispatcher.handle("agent.settings.get", crate::agent_settings::get)?;
+    dispatcher.handle("agent.settings.set", crate::agent_settings::set)?;
     dispatcher.handle("autonomyDefaults.get", crate::autonomy_defaults::get)?;
     dispatcher.handle("autonomyDefaults.set", crate::autonomy_defaults::set)?;
     crate::connector::operations::register(&mut dispatcher)?;
@@ -1102,7 +1104,8 @@ async fn session_interrupt(
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
     core.coordination
-        .pause_master(&id)
+        .pause_master_async(&id)
+        .await
         .map_err(|_| Failure::Unavailable("Project pause unavailable".into()))?;
     if request.params.signal_only == Some(true) {
         core.execution.request_interrupt(&id)
@@ -1137,7 +1140,7 @@ async fn session_remove(
             removal_family(core.locations.client(), &core.sessions, &id, initial).await?;
         family.sort_unstable();
         for member in &family {
-            let _ = core.coordination.pause_master(member);
+            let _ = core.coordination.pause_master_async(member).await;
             let _ = core.execution.request_interrupt(member);
         }
         let mut guards = Vec::with_capacity(family.len());

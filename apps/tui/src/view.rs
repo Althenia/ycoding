@@ -391,55 +391,15 @@ pub(crate) fn captured_picker_rows(
     rows
 }
 
-fn interleaved(app: &App) -> Vec<&Value> {
-    let mut messages = app.transcript.messages.iter().collect::<Vec<_>>();
-    for entry in crate::recall::resident_entries(app) {
-        let created = entry["time"]["created"].as_u64().unwrap_or_default();
-        let linked = field(&entry["cue"], "messageID").and_then(|id| {
-            messages
-                .iter()
-                .position(|message| field(message, "id") == Some(id))
-                .map(|at| {
-                    let mut next = at + 1;
-                    while next < messages.len()
-                        && field(&messages[next]["cue"], "messageID") == Some(id)
-                    {
-                        next += 1;
-                    }
-                    next
-                })
-        });
-        let at = linked.unwrap_or_else(|| {
-            messages
-                .iter()
-                .position(|message| {
-                    message["time"]["created"]
-                        .as_u64()
-                        .is_some_and(|time| time > created)
-                })
-                .unwrap_or(messages.len())
-        });
-        messages.insert(at, entry);
-    }
-    messages
-}
-
 fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let resident = &app.transcript.messages;
-    let interleaved = (!app.recall.entries.is_empty()).then(|| interleaved(app));
-    let count = interleaved.as_ref().map_or(resident.len(), Vec::len);
-    let message = |index: usize| match &interleaved {
-        Some(all) => all[index],
-        None => &resident[index],
-    };
+    let sequence = crate::recall::Sequence::new(app);
+    let count = sequence.len();
+    let message = |index: usize| sequence.get(index);
     let start = match app.transcript.anchor.as_ref() {
         Some(anchor) if anchor.id == HISTORY_STATUS => 0,
         anchor => anchor
-            .and_then(|anchor| {
-                (0..count)
-                    .rev()
-                    .find(|&i| field(message(i), "id") == Some(&anchor.id))
-            })
+            .and_then(|anchor| sequence.position(&anchor.id))
             .map_or(count.saturating_sub(WINDOW), |index| {
                 index.saturating_sub(WINDOW / 2)
             }),
@@ -1637,6 +1597,7 @@ pub(crate) fn hotspots(app: &App, size: (usize, usize)) -> Vec<crate::atelier::H
 
 pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     let now = std::time::Instant::now();
+    app.page_spots.borrow_mut().clear();
     let mut frame = if let Modal::Image(preview) = &app.modal {
         crate::image_view::preview_frame(app, preview, size)
     } else if let Modal::Files(files) = &app.modal {
@@ -1662,7 +1623,7 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
             selection.highlight(&mut frame);
         }
         crate::message_menu::overlay(app, &mut frame, size);
-        if !modal_overlay_open(app) {
+        if !modal_overlay_open(app) || app.history.diff.is_some() {
             crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
         }
     }
@@ -1680,6 +1641,12 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     } else {
         crate::theme::apply(&mut frame, crate::history::theme(app));
     }
+    crate::theme::accent(
+        &mut frame,
+        app.settings.accent(),
+        crate::history::theme(app),
+        crate::system::mode(app) == "light",
+    );
     if reconnect.is_none() {
         if let Some(selection) = app
             .text_selection
@@ -1694,10 +1661,29 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     frame
 }
 
+/// The message waiting to steer the running turn, which the Board shows nowhere else.
+fn steering_notice(app: &App) -> Option<String> {
+    app.transcript
+        .pending
+        .iter()
+        .rev()
+        .filter(|item| {
+            field(item, "type") == Some("user")
+                && field(item, "delivery") == Some("steer")
+                && !field(item, "id").is_some_and(|id| id.starts_with("msg_goal_"))
+        })
+        .find_map(|item| field(&item["data"], "text"))
+        .map(|text| {
+            let line = terminal::safe(text).replace('\n', " ");
+            format!("Steering the running turn · {line}")
+        })
+}
+
 fn modal_overlay_open(app: &App) -> bool {
     let modal = match &app.modal {
         Modal::None | Modal::Mcp(_) => false,
         Modal::Workspaces(state) => state.overlay_open(),
+        Modal::Tool(page) => page.popup(),
         Modal::Service(dialog) => !matches!(
             dialog.as_ref(),
             crate::services::Dialog::Settings { .. }
@@ -2090,17 +2076,19 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
             {
                 footer.push(format!("Location Forms: {}", terminal::safe(error)));
             }
-            footer.push("↑↓ select · Enter open · a read all · d dismiss".into());
-            footer.push("h history · Ctrl+R refresh · Esc close".into());
-            return Some(crate::dialog::grouped_panel(
-                "Pending decisions",
+            footer.push("↑↓ select · Enter open · a Mark all read · d dismiss".into());
+            footer.push("s Notification settings · h history · Ctrl+R refresh · Esc close".into());
+            let mut compact = crate::dialog::grouped_panel(
+                "Notifications inbox",
                 &options,
                 &groups,
                 selected,
                 empty,
                 &footer,
                 size,
-            ));
+            );
+            compact.panel = compact.panel.paged(size);
+            return Some(compact);
         }
         Modal::Pending(_) => {
             let selected = app
@@ -2119,7 +2107,7 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
                 .get(selected)
                 .is_some_and(crate::transcript::pending_editable);
             (
-                "Pending inputs",
+                "Pending messages",
                 app.transcript
                     .pending
                     .iter()
@@ -2144,9 +2132,9 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
                 selected,
                 "No pending inputs",
                 if editable {
-                    "↑↓ select · e edit · s steer · d withdraw · Esc close"
+                    "↑↓ · e edit · s send now · d withdraw · a add draft · Esc open composer"
                 } else {
-                    "↑↓ select · s steer · d withdraw · Esc close"
+                    "↑↓ · s send now · d withdraw · a add draft · Esc open composer"
                 },
             )
         }
@@ -2156,14 +2144,12 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
         .into_iter()
         .map(crate::dialog::CompactOption::from)
         .collect();
-    Some(crate::dialog::compact_panel(
-        title,
-        &options,
-        selected,
-        empty,
-        &[footer.into()],
-        size,
-    ))
+    let mut compact =
+        crate::dialog::compact_panel(title, &options, selected, empty, &[footer.into()], size);
+    if matches!(app.modal, Modal::Pending(_)) {
+        compact.panel = compact.panel.paged(size);
+    }
+    Some(compact)
 }
 
 pub(crate) fn legacy_dialog_geometry(
@@ -2238,7 +2224,13 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
     } else {
         legacy_dialog(app, size)
     };
-    let page = page_name(app).filter(|_| compact.is_none() && !docked && size.1 >= 8);
+    let paged = matches!(app.modal, Modal::Decisions(_) | Modal::Pending(_));
+    let page = page_name(app).filter(|_| {
+        !matches!(app.modal, Modal::Tool(_))
+            && (compact.is_none() || paged)
+            && !docked
+            && size.1 >= 8
+    });
     let mut frame = match page {
         Some(name) => {
             let tick = crate::ink::step(app.presentation_time());
@@ -2274,10 +2266,10 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
         confirm.overlay(&mut frame, size);
     }
     if let Some(compact) = compact {
-        crate::dialog::overlay(&mut frame, compact.panel);
+        place(&mut frame, compact.panel);
     }
     if let Some(panel) = picker_panel(app, size) {
-        crate::dialog::overlay(&mut frame, panel);
+        place(&mut frame, panel);
         return frame;
     }
     match &app.modal {
@@ -2421,7 +2413,8 @@ fn page_name(app: &App) -> Option<&'static str> {
         Modal::SessionMemory(_) => "Memory",
         Modal::Service(dialog) => match dialog.as_ref() {
             Dialog::Settings { .. } => "Settings",
-            Dialog::Status(_) | Dialog::Debug { .. } => "System",
+            Dialog::Status(_) | Dialog::Monitor(_) | Dialog::Debug { .. } => "System",
+            Dialog::States(_) | Dialog::Examples(_) => "Component states",
             Dialog::Plugins(_) => "Plugins",
             Dialog::Dots(_) => "Dots",
             Dialog::Connect(_) => "Providers",
@@ -2434,6 +2427,11 @@ fn page_name(app: &App) -> Option<&'static str> {
             },
             Dialog::IsolatedBrowser(_) => "Browser",
         },
+        Modal::Tool(page) if !page.popup() => page.heading(),
+        Modal::Sessions(_) => "Session library",
+        Modal::Decisions(_) => "Notifications inbox",
+        Modal::Pending(_) => "Pending messages",
+        Modal::None if crate::history::timeline_open(app) => "Prompt map",
         Modal::None if crate::skills::dialog_open(app) => "Skills",
         _ => return None,
     })
@@ -2463,6 +2461,25 @@ fn reconnecting_frame((width, height): (usize, usize), elapsed_ms: u128, animate
     let mut lines = vec![Line::new("", Ink::Normal); height];
     if let Some(line) = lines.get_mut(height.saturating_sub(1) / 2) {
         *line = Line::new(format!("{}{label}", " ".repeat(left)), Ink::Subdued);
+    }
+    if height >= 12 {
+        let middle = height.saturating_sub(1) / 2;
+        for (row, text, ink) in [
+            (middle - 3, "Connection interrupted", Ink::Primary),
+            (
+                middle - 2,
+                "Your draft is saved. Checking the last confirmed action.",
+                Ink::Normal,
+            ),
+            (
+                middle + 2,
+                "Reconnecting automatically · Ctrl+C quits",
+                Ink::Subdued,
+            ),
+        ] {
+            let left = width.saturating_sub(text.chars().count()) / 2;
+            lines[row] = Line::new(format!("{}{text}", " ".repeat(left)), ink);
+        }
     }
     Frame {
         width,
@@ -2600,6 +2617,12 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             };
             return crate::atelier::page_frame(app, size, title, page_tick, body, 0);
         }
+        Modal::Tool(page) if page.popup() => {
+            let mut frame = frame_for(app, &Modal::None, size);
+            crate::tool_page::popup(app, page, &mut frame);
+            return frame;
+        }
+        Modal::Tool(page) => return crate::tool_page::frame(app, page, size, tick),
         Modal::Operations(page) => {
             let body = crate::operations::render(
                 page,
@@ -2607,7 +2630,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 crate::atelier::page_body(size, 0),
                 now,
             );
-            return crate::atelier::page_frame(app, size, "Running", tick, body, 0);
+            return crate::atelier::page_frame(app, size, page.heading(), tick, body, 0);
         }
         Modal::Workspaces(state) => {
             let home = std::env::var("HOME").ok();
@@ -3055,6 +3078,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Meeting
         | Modal::Swarm(_)
         | Modal::Operations(_)
+        | Modal::Tool(_)
         | Modal::Workspaces(_)
         | Modal::Sessions(_)
         | Modal::DotThreads(_)
@@ -3111,6 +3135,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Meeting
             | Modal::Swarm(_)
             | Modal::Operations(_)
+            | Modal::Tool(_)
             | Modal::Workspaces(_)
             | Modal::Usage(_)
             | Modal::Scrap
@@ -3250,7 +3275,17 @@ pub(crate) fn resolved_session_agent(app: &App) -> Option<&str> {
 
 pub(crate) fn session_identity(app: &App) -> chrome::Identity<'_> {
     let info = app.session_info();
-    let model = app.preferred_models.get(&app.id).unwrap_or(&info["model"]);
+    let own = app.preferred_models.get(&app.id).unwrap_or(&info["model"]);
+    let model = Some(own)
+        .filter(|model| field(model, "providerID").is_some())
+        .or_else(|| {
+            app.transcript
+                .info
+                .is_object()
+                .then(|| crate::target::model_ref(app))
+                .flatten()
+        })
+        .unwrap_or(own);
     chrome::Identity {
         agent: resolved_session_agent(app).map(|agent| {
             (
@@ -3479,12 +3514,20 @@ pub(crate) fn rail_hit(
     let placement = crate::rail::placement(app, size.0)?;
     let cols = crate::rail::columns(placement, size.0);
     let header = session_header_rows(app, size.1);
-    if !(size.0 - cols..size.0).contains(&col)
+    let start = if crate::rail::docked_left(app, size.0) {
+        0
+    } else {
+        size.0 - cols
+    };
+    if !(start..start + cols).contains(&col)
         || !(header..size.1.saturating_sub(bar_rows(size.1))).contains(&row)
     {
         return None;
     }
     let rows = size.1.saturating_sub(header + bar_rows(size.1));
+    if row == header + 1 {
+        return crate::rail::tab_at(app.rail.tab, cols, col - start).map(crate::rail::Target::Tab);
+    }
     let rail = crate::rail::render(app, cols, crate::rail::width(size.0), rows);
     rail.targets
         .into_iter()
@@ -3542,6 +3585,7 @@ pub(crate) fn decision_dock_budget(
     (width, height): (usize, usize),
 ) -> Option<DecisionDock> {
     if !matches!(app.modal, Modal::Decision)
+        || app.decision_page && crate::review_dialog::page::fits((width, height))
         || app.id.is_none()
         || app.frontend_route().is_some()
         || width == 0
@@ -3863,8 +3907,17 @@ fn child_question_lines(
 fn track(app: &App, width: usize) -> std::ops::Range<usize> {
     let placement = crate::rail::placement(app, width);
     let right = placement.map_or(0, |placement| crate::rail::columns(placement, width));
-    let end = session_main_width(width, placement, right);
-    let inset = crate::rail::inset(app, width);
+    let left = if crate::rail::docked_left(app, width) {
+        right
+    } else {
+        0
+    };
+    let end = if left > 0 {
+        width
+    } else {
+        session_main_width(width, placement, right)
+    };
+    let inset = crate::rail::inset(app, width) + left;
     let available = end.saturating_sub(inset);
     let start = inset + available.saturating_sub(148) / 2;
     start..start + available.min(148)
@@ -3925,7 +3978,11 @@ pub(crate) fn chrome_selection_plane(
         return Some((footer_start..height, 0..width));
     }
     let placement = crate::rail::placement(app, width).filter(|_| height >= 14 && !landing)?;
-    let rail = width - crate::rail::columns(placement, width);
+    let cols = crate::rail::columns(placement, width);
+    if crate::rail::docked_left(app, width) {
+        return (col + 1 < cols).then_some((header..footer_start, 0..cols.saturating_sub(1)));
+    }
+    let rail = width - cols;
     let content = rail.saturating_add(1).min(width);
     (col >= content).then_some((header..footer_start, content..width))
 }
@@ -4372,7 +4429,16 @@ fn board_screen(
     let cursor = panel_cursor
         .or_else(|| composing.then(|| ((area.left + caret.0) as u16, (area.top + caret.1) as u16)));
     if !deciding || docked_composer_rows(height) > 0 {
-        let mut body = vec![chrome::empty(width)];
+        let mut body = vec![
+            crate::undo::notice(app)
+                .or_else(|| steering_notice(app))
+                .map_or_else(
+                    || chrome::empty(width),
+                    |notice| {
+                        chrome::body(&notice, chrome::INFO, crate::atelier::TEXT_COLUMN, width)
+                    },
+                ),
+        ];
         append_draft(app, &mut body, draft, width, area.viewport);
         body.resize_with(area.rows + 1, || chrome::empty(width));
         let (sheet, sheet_spots) =
@@ -4791,6 +4857,9 @@ fn session_body(
             }
             let line = &mut lines[header_rows + index];
             *line = match placement {
+                crate::rail::Placement::Docked if crate::rail::docked_left(app, width) => {
+                    crate::rail::join_left(line, rail_line, width, rail_cols)
+                }
                 crate::rail::Placement::Docked => {
                     crate::rail::join(line.clone(), rail_line, width - rail_cols)
                 }
@@ -5180,6 +5249,67 @@ mod tests {
                 "5"
             );
         }
+    }
+
+    #[test]
+    fn twenty_thousand_resident_recall_receipts_keep_their_places_without_slowing_a_frame() {
+        let receipt = |id: String, created: u64, message: Option<&str>| {
+            let mut entry = json!({"id":id,"type":"recall","created":created,"time":{"created":created},"data":{"key":id,"trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"facts/one","stage":"injected","method":"bm25","source":{"id":"seed","revision":"1"}}],"elapsedMs":3,"injectedTokens":12}});
+            if let Some(message) = message {
+                entry["cue"] = json!({"messageID":message});
+            }
+            entry
+        };
+        let user = |id: &str, created: u64| json!({"id":id,"type":"user","text":id,"time":{"created":created,"consumed":created}});
+        let mut app = crate::browse::sample();
+        app.changes.clear();
+        app.transcript.messages = vec![user("first", 10), user("second", 30)];
+        app.recall.entries = vec![
+            receipt("before".into(), 5, None),
+            receipt("linked".into(), 15, Some("first")),
+            receipt("between".into(), 20, None),
+            receipt("after".into(), 40, None),
+            receipt("late_link".into(), 50, Some("first")),
+        ];
+        let order = transcript(&app, 90)
+            .blocks
+            .iter()
+            .map(|block| block.id.to_string())
+            .filter(|id| {
+                [
+                    "before",
+                    "first",
+                    "linked",
+                    "late_link",
+                    "between",
+                    "second",
+                    "after",
+                ]
+                .contains(&id.as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            ["first", "linked", "late_link", "between", "second", "after"]
+        );
+
+        app.transcript.messages = (0..200)
+            .map(|index| user(&format!("m{index}"), index * 100 + 1))
+            .collect();
+        app.recall.entries = (0..20_000)
+            .map(|index| {
+                let linked = (index % 100 == 50).then(|| format!("m{}", index / 100));
+                receipt(format!("r{index}"), index + 2, linked.as_deref())
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let layout = transcript(&app, 90);
+        let elapsed = started.elapsed();
+        assert!(layout.blocks.iter().any(|block| block.id == "r19999"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "frame took {elapsed:?}"
+        );
     }
 
     #[test]

@@ -43,9 +43,9 @@ function ShellOutput(props: { readonly shell: TeamShell; readonly close: () => v
     <Show when={pending()}><p role="status">Reading shell output…</p></Show>
     <Show when={failure()}><p role="alert">{failure()}</p></Show>
     <Show when={failure() || page()?.truncated || page() && page()!.cursor < page()!.size}>
-      <button type="button" disabled={pending()} onClick={() => void read()}>{failure() ? "Retry" : "Load more shell output"}</button>
+      <button class="button button--secondary button--small" type="button" disabled={pending()} onClick={() => void read()}>{failure() ? "Retry" : "Load more shell output"}</button>
     </Show>
-    <button type="button" onClick={props.close}>Close shell output</button>
+    <button class="button button--secondary button--small" type="button" onClick={props.close}>Close shell output</button>
   </div>
 }
 
@@ -92,7 +92,7 @@ export function FocusActivity(props: { readonly onOpenSession: (sessionID: strin
   </>
   return <div class="focus-activity" classList={{ "focus-activity--running": props.running }}>
     <div class="focus-row focus-heading"><h3>{props.running ? "Live work" : "History"}</h3>
-      <button type="button" disabled={refreshing() || remote.state().connection.kind !== "connected"} onClick={() => void refresh()}>{refreshing() ? "Refreshing…" : "Refresh"}</button>
+      <button class="button button--secondary button--small" type="button" disabled={refreshing() || remote.state().connection.kind !== "connected"} onClick={() => void refresh()}>{refreshing() ? "Refreshing…" : "Refresh"}</button>
     </div>
     <Show when={live()}>{(current) => <section class="focus-row" aria-labelledby="focus-live-control" data-live-state={current().state}>
       <h3 id="focus-live-control">Live control</h3>
@@ -107,7 +107,7 @@ export function FocusActivity(props: { readonly onOpenSession: (sessionID: strin
       <div class="focus-row focus-totals">Subagents<Show when={totals()}><span class="focus-meta">{totals()}</span></Show></div>
       {group("Active", active)}
       <Show when={!props.running}>{group("Done", done)}</Show>
-      <Show when={team()?.next}><div class="focus-row"><button type="button" disabled={team()?.pageLoading} onClick={() => void remote.store.loadMoreTeam()}>Load more subagents</button></div></Show>
+      <Show when={team()?.next}><div class="focus-row"><button class="button button--secondary button--small" type="button" disabled={team()?.pageLoading} onClick={() => void remote.store.loadMoreTeam()}>Load more subagents</button></div></Show>
     </Show>
     <Show when={team()}>
       <h3 class="focus-meta">Shells</h3>
@@ -127,7 +127,7 @@ export function FocusActivity(props: { readonly onOpenSession: (sessionID: strin
             <button ref={trigger} type="button" class="focus-task" aria-expanded={open()} aria-controls={body} onClick={() => props.onOutput(open() ? undefined : id)}>
               <Icon name={open() ? "chevron-down" : "chevron-right"} size={14} /><span>{shell().command}</span>{status}
             </button>}>
-            <div class="focus-heading"><span>{shell().command} {status}</span><button type="button" onClick={() => props.onOutput(id)}>Open output</button></div>
+            <div class="focus-heading"><span>{shell().command} {status}</span><button class="button button--secondary button--small" type="button" onClick={() => props.onOutput(id)}>Open output</button></div>
           </Show></div>
           <Show when={!props.running}><Collapsible id={body} open={open()}><Show when={open()}><ShellOutput shell={shell()} close={close} /></Show></Collapsible></Show>
         </section>
@@ -137,10 +137,10 @@ export function FocusActivity(props: { readonly onOpenSession: (sessionID: strin
     <Show when={!props.running}>
       <h3 class="focus-meta">Child sessions</h3>
       <Show when={team()?.sideChatStatus === "ready" && !team()?.sideChats.length}><p class="focus-row">No side chats.</p></Show>
-      <For each={team()?.sideChats}>{chat => <div class="focus-row"><button type="button" onClick={() => props.onOpenSession(chat.id)}>{chat.title}</button></div>}</For>
-      <Show when={team()?.sideChatStatus === "loading"}><div class="focus-row"><button type="button" onClick={() => void remote.store.loadTeamControls()}>Load side chats</button></div></Show>
+      <For each={team()?.sideChats}>{chat => <div class="focus-row"><button class="button button--secondary button--small" type="button" onClick={() => props.onOpenSession(chat.id)}>{chat.title}</button></div>}</For>
+      <Show when={team()?.sideChatStatus === "loading"}><div class="focus-row"><button class="button button--secondary button--small" type="button" onClick={() => void remote.store.loadTeamControls()}>Load side chats</button></div></Show>
       <Show when={team()?.sideChatStatus === "unsupported" || team()?.sideChatStatus === "error"}><p class="focus-row">Side chats unavailable.</p></Show>
-      <Show when={team()?.sideChatNext}><div class="focus-row"><button type="button" disabled={team()?.sideChatLoading} onClick={() => void remote.store.loadMoreSideChats()}>Load more side chats</button></div></Show>
+      <Show when={team()?.sideChatNext}><div class="focus-row"><button class="button button--secondary button--small" type="button" disabled={team()?.sideChatLoading} onClick={() => void remote.store.loadMoreSideChats()}>Load more side chats</button></div></Show>
     </Show>
     <div class="focus-row focus-heading"><h3>Bridge activity</h3><span>Not sent by this machine</span></div>
     <Show when={!props.running && history().length}><h3 class="focus-meta">Recorded activity</h3>

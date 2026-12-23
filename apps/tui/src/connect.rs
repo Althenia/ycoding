@@ -1,7 +1,7 @@
 use crate::{
     actions::{Variant, toast},
-    dialog::Panel,
-    listing::{Glyph, Item, List, Outcome, Spec, item},
+    dialog::{PANEL, Panel, style},
+    listing::{CardRow, Glyph, Item, List, Outcome, Spec, item},
     services::{Dialog, Next, call},
     session::{App, Modal},
     terminal::{Editor, Key},
@@ -61,6 +61,11 @@ pub(crate) enum Stage {
         error: Option<String>,
     },
     Reconnect(Value, Value, List),
+    Rename {
+        integration: Value,
+        connection: Value,
+        input: Editor,
+    },
     Authorize(Box<crate::authorize::Authorize>),
 }
 
@@ -83,6 +88,7 @@ pub(crate) enum Request {
         model_origin: Option<u64>,
     },
     Credential(&'static str, String, String),
+    Rename(String, String),
     Authorize(crate::authorize::Request),
 }
 
@@ -367,6 +373,7 @@ enum Choice {
     Add,
     Default,
     Activate(Value),
+    Rename(Value),
     Refresh(Value),
     Reconnect(Value),
     Replace(Value, Value),
@@ -396,7 +403,7 @@ fn manage(integration: &Value) -> (Vec<Item>, Vec<Choice>) {
         rows.push(if connection["active"] == true {
             (
                 item(label(connection))
-                    .describe("Default profile")
+                    .describe(format!("Active profile · {}", connector(integration)))
                     .footer(state_label(connection))
                     .state(Some(Glyph::Connected))
                     .details(details),
@@ -442,6 +449,12 @@ fn manage(integration: &Value) -> (Vec<Item>, Vec<Choice>) {
             Choice::Remove(connection.clone()),
         ));
     }
+    for connection in &credentials {
+        rows.push((
+            item(format!("Rename {}", label(connection))).describe("Change the display name"),
+            Choice::Rename(connection.clone()),
+        ));
+    }
     rows.into_iter().unzip()
 }
 
@@ -457,6 +470,109 @@ fn fallback(integration: &Value) -> String {
         .map(|index| format!("profile-{index}"))
         .find(|candidate| !taken.contains(candidate))
         .unwrap_or_default()
+}
+
+fn accounts_title(integration: &Value) -> String {
+    format!("Provider accounts · {}", connector(integration))
+}
+
+fn account_card(integration: &Value, choice: &Choice) -> Vec<CardRow> {
+    let connections = credentials(integration);
+    let chosen = match choice {
+        Choice::Default => connections
+            .iter()
+            .find(|connection| connection["active"] == true),
+        Choice::Activate(connection)
+        | Choice::Rename(connection)
+        | Choice::Refresh(connection)
+        | Choice::Remove(connection)
+        | Choice::Reconnect(connection)
+        | Choice::Replace(_, connection) => Some(connection),
+        Choice::Add => None,
+    };
+    let Some(connection) = chosen else {
+        return Vec::new();
+    };
+    let soft = style(crate::chrome::SUBDUED, PANEL, false);
+    let plain = style(crate::chrome::TEXT, PANEL, false);
+    let method = match connection["kind"].as_str() {
+        Some("oauth") => "Sign in",
+        Some("key") => "API key",
+        _ => "not reported",
+    };
+    let mut rows = vec![
+        vec![
+            ("Display name".to_owned(), soft),
+            (label(connection), plain),
+        ],
+        vec![
+            ("Connection method".to_owned(), soft),
+            (method.to_owned(), plain),
+        ],
+        vec![(
+            if connection["active"] == true {
+                "Active profile".to_owned()
+            } else {
+                "Not the default profile".to_owned()
+            },
+            soft,
+        )],
+    ];
+    if method == "Sign in" {
+        rows.push(vec![(
+            "Sign-in continues in the provider's window.".to_owned(),
+            soft,
+        )]);
+    }
+    rows
+}
+
+fn provider_card(service: &Service<'_>, row: &Item) -> Vec<CardRow> {
+    let heading = style(crate::chrome::INFO, PANEL, true);
+    let soft = style(crate::chrome::SUBDUED, PANEL, false);
+    let button = style(crate::chrome::TEXT, crate::chrome::RAISED, false);
+    let linked = row.state == Some(Glyph::Connected);
+    let detail = match service {
+        Service::Integration(integration) => {
+            let mut parts = vec![summary(integration)];
+            parts.extend(
+                methods(integration)
+                    .iter()
+                    .filter_map(|method| wire::field(method, "label").map(str::to_owned)),
+            );
+            parts.retain(|part| !part.is_empty());
+            parts.join(" · ")
+        }
+        Service::Antigravity | Service::Custom => row.description.clone().unwrap_or_default(),
+    };
+    vec![
+        vec![(row.title.clone(), heading)],
+        vec![(
+            if detail.is_empty() {
+                "not reported".to_owned()
+            } else {
+                detail
+            },
+            soft,
+        )],
+        vec![
+            (" Manage accounts · enter ".into(), button),
+            (" Choose model · ctrl+o ".into(), button),
+        ],
+        vec![(
+            if linked {
+                "Connected  [ ✓ ]"
+            } else {
+                "Not connected  [   ]"
+            }
+            .into(),
+            if linked {
+                style(crate::chrome::SUCCESS, PANEL, false)
+            } else {
+                soft
+            },
+        )],
+    ]
 }
 
 fn spec<'a>(title: &'a str, items: &'a [Item]) -> Spec<'a> {
@@ -595,7 +711,10 @@ fn advance(
         Stage::List(mut list) => {
             let services = services(connect);
             let items = list_items(&services, connect.cli_connected);
-            match list.key(key, &spec("Connect a service", &items), size) {
+            if key == Key::Ctrl('o') {
+                return (None, Next::Command(crate::palette::Command::Models));
+            }
+            match list.key(key, &spec("Provider registry", &items), size) {
                 Outcome::Close => (None, Next::None),
                 Outcome::Submit(index) => {
                     let integration = match services[index] {
@@ -762,7 +881,7 @@ fn advance(
         }
         Stage::Manage(integration, mut list) => {
             let (items, choices) = manage(&integration);
-            let title = connector(&integration);
+            let title = accounts_title(&integration);
             match list.key(key, &spec(&title, &items), size) {
                 Outcome::Close => (None, Next::None),
                 Outcome::Submit(index) => {
@@ -786,6 +905,18 @@ fn advance(
                             (open(integration, methods), Next::None)
                         }
                         Choice::Default => (Some(Stage::Manage(integration, list)), Next::None),
+                        Choice::Rename(connection) => {
+                            let mut input = Editor::default();
+                            input.insert(&label(&connection));
+                            (
+                                Some(Stage::Rename {
+                                    integration,
+                                    connection,
+                                    input,
+                                }),
+                                Next::None,
+                            )
+                        }
                         Choice::Activate(connection) => {
                             let next = credential("credential.activate", &connection);
                             (None, next)
@@ -854,6 +985,46 @@ fn advance(
             let (keep, next) = crate::authorize::key(app, &mut authorize, key, size);
             (keep.then_some(Stage::Authorize(authorize)), next)
         }
+        Stage::Rename {
+            integration,
+            connection,
+            mut input,
+        } => match key {
+            Key::Escape => (
+                Some(Stage::Manage(integration, List::default())),
+                Next::None,
+            ),
+            Key::Enter => {
+                let name = input.text().trim().to_owned();
+                if name.is_empty() || name == label(&connection) {
+                    return (
+                        Some(Stage::Manage(integration, List::default())),
+                        Next::None,
+                    );
+                }
+                (
+                    None,
+                    Next::Requests(vec![crate::services::Request::Connect(Request::Rename(
+                        wire::field(&connection, "id").unwrap_or_default().into(),
+                        name,
+                    ))]),
+                )
+            }
+            key => {
+                match key {
+                    Key::Paste(text) => input.insert(text.trim()),
+                    key => input.edit(key),
+                }
+                (
+                    Some(Stage::Rename {
+                        integration,
+                        connection,
+                        input,
+                    }),
+                    Next::None,
+                )
+            }
+        },
         Stage::Profile {
             integration,
             method,
@@ -982,8 +1153,14 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
         }
         Stage::Authorize(authorize) => crate::authorize::panel(authorize, size),
         Stage::List(list) => {
-            let items = list_items(&services(connect), connect.cli_connected);
-            crate::listing::panel(&spec("Connect a service", &items), list, size)
+            let services = services(connect);
+            let items = list_items(&services, connect.cli_connected);
+            crate::listing::panel_with_card(
+                &spec("Provider registry", &items),
+                list,
+                size,
+                |index| provider_card(&services[index], &items[index]),
+            )
         }
         Stage::AntigravityMethods { methods, .. } => {
             let items = antigravity_methods(connect);
@@ -998,10 +1175,16 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
             crate::listing::panel(&spec(&title, &items), list, size)
         }
         Stage::Manage(integration, list) => {
-            let (items, _) = manage(integration);
-            let title = connector(integration);
-            crate::listing::panel(&spec(&title, &items), list, size)
+            let (items, choices) = manage(integration);
+            let title = accounts_title(integration);
+            crate::listing::panel_with_card(&spec(&title, &items), list, size, |index| {
+                account_card(integration, &choices[index])
+            })
         }
+        Stage::Rename {
+            connection, input, ..
+        } => crate::listing::prompt("Display name", &label(connection), input, false, None, size)
+            .paged(size),
         Stage::Profile {
             integration, input, ..
         } => crate::listing::prompt(
@@ -1099,6 +1282,18 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
         }
         Request::Authorize(request) => {
             Response::Authorize(crate::authorize::perform(client, location, request).await)
+        }
+        Request::Rename(id, name) => {
+            let message = format!("Renamed to {name}");
+            let result = call(
+                client,
+                "credential.update",
+                scope(),
+                json!({"params":{"credentialID":id},"payload":{"label":name},"query":{}}),
+                TIMEOUT,
+            )
+            .await;
+            Response::Credential("credential.update".to_owned(), message, result)
         }
         Request::Credential(operation, id, message) => {
             let result = call(
@@ -1315,6 +1510,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_registry_shows_a_card_for_the_highlighted_provider() {
+        let connect = Connect {
+            integrations: vec![
+                serde_json::json!({"id":"openai","name":"OpenAI","methods":[{"type":"key","label":"API key"}],"connections":[]}),
+            ],
+            ids: Some(vec!["openai".into()]),
+            ..Default::default()
+        };
+        let text = panel(&connect, (110, 40))
+            .lines
+            .iter()
+            .map(|line| {
+                crate::terminal::cells(line, 110)
+                    .iter()
+                    .map(|(_, text)| text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "Provider registry",
+            "Manage accounts",
+            "Choose model",
+            "Not connected",
+        ] {
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+    }
+
+    #[test]
     fn connect_displays_anthropic_and_searches_the_claude_alias() {
         let connect = Connect {
             ids: Some(vec!["openai".into(), "anthropic".into()]),
@@ -1331,7 +1556,7 @@ mod tests {
             "Claude Code account"
         );
         let size = (90, 24);
-        let spec = spec("Connect a service", &items);
+        let spec = spec("Provider registry", &items);
         let mut select = List::default();
         for key in "Claude".chars().map(Key::Char) {
             select.key(key, &spec, size);

@@ -1160,6 +1160,7 @@ pub fn request_header(
     position: Option<(usize, usize)>,
 ) -> String {
     let mut header = match &request.kind {
+        _ if request.is_question_form() => "Question".into(),
         RequestKind::Guardrail | RequestKind::Review(ReviewKind::Guardrail) => {
             let subject =
                 detail_joined(detail_field(&request.details, "ruleIDs"), ", ").or_else(|| {
@@ -1917,7 +1918,9 @@ fn transcript_part(part: &crate::ui::MessagePart, thinking: bool) -> Option<Stri
     Some(match part {
         MessagePart::Text(text) | MessagePart::Reply { text, .. } => text.clone(),
         MessagePart::Reasoning(part) if thinking => format!("Thinking:\n{}", part.text),
-        MessagePart::Reasoning(_) | MessagePart::Failure { .. } => return None,
+        MessagePart::Reasoning(_) | MessagePart::Failure { .. } | MessagePart::Unanswered => {
+            return None;
+        }
         MessagePart::Tool { .. } => build_tool_item(part)?.copy_text,
         MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
         MessagePart::Compaction(compaction) => compaction_summary(compaction),
@@ -2064,7 +2067,7 @@ pub(crate) fn transcript_blocks(
         .filter(|(_, part)| match part {
             MessagePart::Text(text) | MessagePart::Reply { text, .. } => !text.trim().is_empty(),
             MessagePart::Reasoning(part) => !part.text.trim().is_empty(),
-            MessagePart::Compaction(_) => false,
+            MessagePart::Compaction(_) | MessagePart::Unanswered => false,
             _ => true,
         })
         .collect::<Vec<_>>();
@@ -2549,6 +2552,55 @@ pub struct ReplyFooter {
     pub note: Option<String>,
 }
 
+pub const NO_ANSWER: &str = "The model finished without writing an answer.";
+
+pub(crate) fn only_silence(message: &crate::ui::Message) -> bool {
+    use crate::ui::MessagePart;
+    !message.from_user
+        && message.parts.contains(&MessagePart::Unanswered)
+        && message.parts.iter().all(|part| match part {
+            MessagePart::Unanswered => true,
+            MessagePart::Reply { text, .. } => text.trim().is_empty(),
+            _ => false,
+        })
+}
+
+pub(crate) fn unanswered(
+    state: &crate::ui::State,
+    messages: &[crate::ui::Message],
+    message: &crate::ui::Message,
+) -> bool {
+    message.parts.contains(&crate::ui::MessagePart::Unanswered)
+        && messages
+            .iter()
+            .rev()
+            .find(|row| !row.from_user && row.compaction().is_none())
+            .is_some_and(|row| row.id == message.id)
+        && !messages.iter().any(|row| row.streaming)
+        && state
+            .chat
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.running && !background_work(state, &session.id))
+}
+
+fn background_work(state: &crate::ui::State, session: &str) -> bool {
+    let companion = state
+        .companion
+        .as_ref()
+        .filter(|snapshot| snapshot.owner.session == session)
+        .is_some_and(|snapshot| {
+            matches!(&snapshot.activity, Read::Ready(activity)
+                if activity.active_total > 0
+                    || activity.shells.iter().any(|shell| shell.status == "running"))
+        });
+    companion
+        || visible(&state.team, state.connection.revision()).is_some_and(|team| {
+            team.session_id == session
+                && (team.active > 0 || team.shells.iter().any(|shell| shell.status == "running"))
+        })
+}
+
 pub fn reply_footer(
     state: &crate::ui::State,
     messages: &[crate::ui::Message],
@@ -2586,7 +2638,7 @@ pub fn reply_footer(
     let latest = messages
         .iter()
         .rev()
-        .find(|row| !row.from_user && row.compaction().is_none())
+        .find(|row| !row.from_user && row.compaction().is_none() && !only_silence(row))
         .is_some_and(|row| row.id == message.id);
     let busy = state.chat.session.as_ref().is_some_and(|row| row.running)
         || messages.iter().any(|row| row.streaming);

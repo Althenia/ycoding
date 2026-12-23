@@ -1579,6 +1579,11 @@ impl Parser {
                         json::set(&mut extra, wire, value.clone());
                     }
                 }
+                let open =
+                    get(response, "end_turn").is_some_and(|value| *value == JsonValue::Bool(false));
+                if open {
+                    json::set(&mut extra, "endTurn", JsonValue::Bool(false));
+                }
                 if self.remote {
                     json::set(
                         &mut extra,
@@ -1587,6 +1592,7 @@ impl Parser {
                     );
                 }
                 let metadata = if self.remote
+                    || open
                     || ["id", "service_tier"]
                         .iter()
                         .any(|key| string(response, key).is_some_and(|value| !value.is_empty()))

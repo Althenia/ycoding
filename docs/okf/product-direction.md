@@ -48,7 +48,7 @@ After a restart the YCoding runtime settles interrupted work as failed and never
 
 Guidance, recalled text, and prompt wording grant no authority; only permission rules, guardrail decisions, and explicit replies do.[^readme]
 
-The four records are Session history, OKF memory, Recall, and Harness² guidance, and each has its own owner and storage while none writes into another.[^readme] [Repository Memory and OKF](./memory.md), [Cue and Recall](./cue-recall.md) and [Harness² Guidance Revisions](./harness.md) describe the last three.
+The four records are Session history, OKF memory, Recall, and Harness² guidance, and each has its own owner and storage while none writes into another.[^readme] [Repository Memory and OKF](./memory.md), [Cue and Recall](./cue-recall.md) and [Harness² Lessons](./harness.md) describe the last three.
 
 ## Surfaces
 

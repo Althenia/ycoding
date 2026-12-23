@@ -20,6 +20,7 @@ use ycoding_core::{
         agent,
         catalog::{Catalog, models_dev},
         credential,
+        decision::workflows::{HarnessCandidate, HarnessSelectionInput, select_harness_resources},
         decision::{
             self,
             engine::{
@@ -36,7 +37,6 @@ use ycoding_core::{
             RetentionAssessmentInput, RetentionCandidate, assess_retention_candidates,
         },
         goal_decisions::{GoalAction, GoalActionInput, assess_goal_action},
-        harness_proposer::{HarnessCandidate, HarnessSelectionInput, select_harness_resources},
         orchestration::{DelegationAssessmentInput, DelegationRoleCandidate, assess_delegation},
         recall::{
             AUTOMATIC_TOKEN_LIMIT, RecallAssessmentInput, RecallCandidate, assess_recall_candidates,

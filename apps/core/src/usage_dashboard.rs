@@ -31,6 +31,12 @@ impl Service {
         if self.closed.load(Ordering::Acquire) {
             return failure(None, None);
         }
+        if let Some(message) = ycoding_store::analytics::stopped_reason() {
+            return domain::Info::Error {
+                message: message.into(),
+                quota: Some(quota),
+            };
+        }
         let inputs = [&input.daily, &input.monthly, &input.breakdown]
             .into_iter()
             .filter_map(Clone::clone)

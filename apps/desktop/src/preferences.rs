@@ -378,6 +378,16 @@ pub struct Attention {
     pub notifications: bool,
     pub sound: bool,
     pub volume: f64,
+    #[serde(default = "attention_on")]
+    pub needs_input: bool,
+    #[serde(default = "attention_on")]
+    pub task_complete: bool,
+    #[serde(default = "attention_on")]
+    pub task_failed: bool,
+}
+
+fn attention_on() -> bool {
+    true
 }
 
 impl Default for Attention {
@@ -387,6 +397,9 @@ impl Default for Attention {
             notifications: true,
             sound: true,
             volume: 0.5,
+            needs_input: true,
+            task_complete: true,
+            task_failed: true,
         }
     }
 }
@@ -564,7 +577,10 @@ mod tests {
                 enabled: false,
                 notifications: true,
                 sound: true,
-                volume: 0.5
+                volume: 0.5,
+                needs_input: true,
+                task_complete: true,
+                task_failed: true
             }
         );
         let changed = Attention {
@@ -574,6 +590,27 @@ mod tests {
         };
         changed.save(&path).unwrap();
         assert_eq!(Attention::load(&path).unwrap(), changed);
+        fs::write(
+            &path,
+            br#"{"enabled":true,"notifications":false,"sound":true,"volume":0.75}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Attention::load(&path).unwrap(),
+            Attention {
+                enabled: true,
+                notifications: false,
+                volume: 0.75,
+                ..defaults
+            }
+        );
+        let muted = Attention {
+            needs_input: false,
+            task_complete: false,
+            ..changed
+        };
+        muted.save(&path).unwrap();
+        assert_eq!(Attention::load(&path).unwrap(), muted);
         fs::write(&path, b"broken").unwrap();
         assert_eq!(
             Attention::load(&path),

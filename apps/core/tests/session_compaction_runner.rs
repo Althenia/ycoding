@@ -3774,3 +3774,59 @@ async fn a_mandatory_compaction_that_fails_non_deterministically_ends_the_gate_w
     assert_context_limit_failure(&store);
     coordinator.shutdown().await.unwrap();
 }
+
+fn unlisted_local(store: &ycoding_store::Store, endpoint: &str) -> Local {
+    let mut catalog = Catalog::new(Vec::new());
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"name":"OpenAI","package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}},"models":{{"gpt-reasoning":{{"name":"Unlisted","capabilities":{{"tools":true}}}}}}}}}}}}"#)).unwrap()]).unwrap();
+    let mut services = services(store, endpoint, Default::default(), None);
+    services.models = Arc::new(model::Resolver::new(catalog));
+    Local::new(services)
+}
+
+#[compio::test]
+async fn compacting_a_model_without_a_limit_says_to_set_limit_context() {
+    let store = support::store();
+    seed_context(&store);
+    seed_history(&store, "earlier answer detail.".into());
+    let refused = unlisted_local(&store, "http://127.0.0.1:1")
+        .compact(&session::Id::new("ses_one").unwrap(), None)
+        .await;
+    assert!(
+        matches!(&refused, Err(IngressError::Compaction(error)) if error.to_string().contains("limit.context")),
+        "{refused:?}"
+    );
+    assert_eq!(count(&events(&store), "session.compaction.admitted.2"), 0);
+}
+
+#[compio::test]
+async fn an_overflow_from_a_model_without_a_limit_is_not_retried_and_names_limit_context() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    seed_context(&store);
+    seed_history(&store, "earlier answer detail. ".repeat(70));
+    admit(&service, &"x".repeat(6_000)).await;
+    let (endpoint, requests, server) = scripted(vec![overflow()]).await;
+    let coordinator = Coordinator::new(Arc::new(unlisted_local(&store, &endpoint)));
+    let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
+    assert!(outcome.is_err());
+    within(server).await.unwrap();
+    within(requests.recv()).await.unwrap();
+    assert!(requests.try_recv().is_err());
+    let recorded = events(&store);
+    assert_eq!(count(&recorded, "session.compaction.admitted.2"), 0);
+    assert_eq!(count(&recorded, "session.step.failed.1"), 1);
+    let failed = recorded
+        .iter()
+        .find(|(name, _)| name == "session.step.failed.1")
+        .map(|(_, data)| text_of(data.clone()))
+        .unwrap();
+    assert!(
+        failed.contains("maximum context length is 6000 tokens"),
+        "{failed}"
+    );
+    assert!(
+        failed.contains("providers.openai.models.gpt-reasoning.limit.context"),
+        "{failed}"
+    );
+    coordinator.shutdown().await.unwrap();
+}

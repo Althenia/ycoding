@@ -286,6 +286,8 @@ describe("v3 Settings page W102, W25, and presentation contracts", () => {
     expect(positions.every((pos) => pos > -1)).toBe(true)
     expect([...positions].sort((a, b) => a - b)).toEqual(positions)
     expect(office).toContain('label="Speech bubbles"')
+    expect(office).toContain('<SelectRow id="office-bubbles"')
+    expect(office).toContain('<SelectRow id="office-quality"')
     expect(office).toMatch(/<OfficeSwitchRow[^>]*id="office-labels"/)
     expect(office).toMatch(/<OfficeSwitchRow[^>]*id="office-follow"/)
 
@@ -383,4 +385,11 @@ describe("v3 Settings page W102, W25, and presentation contracts", () => {
     expect(shortBlock).not.toContain("--yc-header-h")
     expect(screenCss).not.toMatch(/(^|[\s;{])cursor\s*:/m)
   })
+})
+
+test("on a phone, a long setting description keeps the full width and the latency consent stacks under its label", async () => {
+  const css = await Bun.file(new URL("./settings-page.css", import.meta.url)).text()
+  expect(css).toContain(".preferences__row:has(> .preferences__value) > .preferences__copy { min-inline-size: 220px; }")
+  expect(css).toContain(".preferences .settings .office-settings .list__row:has(.filters) > .list__label,")
+  expect(css).toContain(".preferences #latency-settings .defs__row { flex-direction: column;")
 })

@@ -182,17 +182,17 @@ describe("remote inventory feed", () => {
         await page.setColorScheme(theme)
         await page.setReducedMotion(reduced)
         await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=sessions&inventoryCount=240&sessionListDelay=900`)
-        for (let attempt = 0; attempt < 80 && await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`) !== 25; attempt++) await Bun.sleep(50)
-        const initial = await page.evaluate(`(() => { window.backgroundRow = document.querySelector('.sessions-table__row'); return { requests: window.remoteInventoryReport().workspaceRequests, rows: (Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1), busy: document.querySelector('.sessions-results').getAttribute('aria-busy'), enabled: !window.backgroundRow.querySelector('button').disabled }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, requests: (decodeNumber)(record["requests"]), rows: (decodeNumber)(record["rows"]), busy: (decodeNullable(decodeString))(record["busy"]), enabled: (decodeBoolean)(record["enabled"]) } })
+        for (let attempt = 0; attempt < 80 && await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`) !== 25; attempt++) await Bun.sleep(50)
+        const initial = await page.evaluate(`(() => { window.backgroundRow = document.querySelector('.sessions-table__row'); return { requests: window.remoteInventoryReport().workspaceRequests, rows: Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0), busy: document.querySelector('.sessions-results').getAttribute('aria-busy'), enabled: !window.backgroundRow.querySelector('button').disabled }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, requests: (decodeNumber)(record["requests"]), rows: (decodeNumber)(record["rows"]), busy: (decodeNullable(decodeString))(record["busy"]), enabled: (decodeBoolean)(record["enabled"]) } })
         expect(initial).toMatchObject({ requests: 1, rows: 25, busy: "false", enabled: true })
         await page.evaluate(`window.remoteInvalidateSessions()`)
         for (let attempt = 0; attempt < 60 && await page.evaluate(`window.remoteInventoryReport().workspaceRequests`, decodeNumber) <= initial.requests; attempt++) await Bun.sleep(20)
-        const pending = await page.evaluate(`(() => ({ status: window.remoteInventoryReport().listStatus, rows: (Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1), busy: document.querySelector('.sessions-results').getAttribute('aria-busy'), enabled: [...document.querySelectorAll('.sessions-table__select')].every(button => !button.disabled), connected: window.backgroundRow.isConnected }))()`)
+        const pending = await page.evaluate(`(() => ({ status: window.remoteInventoryReport().listStatus, rows: Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0), busy: document.querySelector('.sessions-results').getAttribute('aria-busy'), enabled: [...document.querySelectorAll('.sessions-table__select')].every(button => !button.disabled), connected: window.backgroundRow.isConnected }))()`)
         expect(pending).toEqual({ status: "ready", rows: 25, busy: "false", enabled: true, connected: true })
         await Bun.sleep(140)
         expect(await page.evaluate(`document.querySelector('.sessions-results').getAttribute('aria-busy') === 'false' && [...document.querySelectorAll('.sessions-table__select')].every(button => !button.disabled)`)).toBe(true)
         for (let attempt = 0; attempt < 80 && await page.evaluate(`window.remoteInventoryReport().listStatus`) !== "ready"; attempt++) await Bun.sleep(20)
-        expect(await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`)).toBeGreaterThanOrEqual(initial.rows)
+        expect(await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`)).toBeGreaterThanOrEqual(initial.rows)
         expect(await page.evaluate(`document.querySelector('.sessions-results').getAttribute('aria-busy') === 'false'`)).toBe(true)
       }
     } finally { await page.close() }
@@ -206,7 +206,7 @@ describe("remote inventory feed", () => {
         await page.setColorScheme(theme)
         await page.setReducedMotion(reduced)
         await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=sessions&inventoryCount=240&sessionListDelay=900`)
-        for (let attempt = 0; attempt < 80 && await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`) !== 25; attempt++) await Bun.sleep(50)
+        for (let attempt = 0; attempt < 80 && await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`) !== 25; attempt++) await Bun.sleep(50)
         for (let attempt = 0; attempt < 80 && await page.evaluate(`window.providerAuthState?.().carouselSessions?.length ?? 0`) !== 10; attempt++) await Bun.sleep(25)
         for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.remoteInventoryReport().listStatus === 'ready' && document.querySelector('.conversation-pane .transcript-message') !== null`); attempt++) await Bun.sleep(50)
         expect(await page.evaluate(`window.remoteInventoryReport().listStatus === 'ready' && document.querySelector('.conversation-pane .transcript-message') !== null`)).toBe(true)
@@ -214,7 +214,7 @@ describe("remote inventory feed", () => {
         await page.evaluate(`(() => { const input = document.querySelector('.sessions-page input[type=search]'); input.value = 'Inventory Session 0'; input.dispatchEvent(new InputEvent('input', { bubbles:true })); })()`)
         for (const delay of [0, 140, 360]) {
           if (delay > 0) await Bun.sleep(delay)
-          const pending = await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); const results = document.querySelector('.sessions-results'); return { rows: (Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1), connected: window.staleRow.isConnected, busy: results.getAttribute('aria-busy') === 'true', disabled: [...results.querySelectorAll('.sessions-table__select')].every(button => button.disabled), height: results.getBoundingClientRect().height, scrollHeight: root.scrollHeight, top: window.staleRow.getBoundingClientRect().top }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rows: (decodeNumber)(record["rows"]), connected: (decodeBoolean)(record["connected"]), busy: (decodeBoolean)(record["busy"]), disabled: (decodeBoolean)(record["disabled"]), height: (decodeNumber)(record["height"]), scrollHeight: (decodeNumber)(record["scrollHeight"]), top: (decodeNumber)(record["top"]) } })
+          const pending = await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); const results = document.querySelector('.sessions-results'); return { rows: Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0), connected: window.staleRow.isConnected, busy: results.getAttribute('aria-busy') === 'true', disabled: [...results.querySelectorAll('.sessions-table__select')].every(button => button.disabled), height: results.getBoundingClientRect().height, scrollHeight: root.scrollHeight, top: window.staleRow.getBoundingClientRect().top }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rows: (decodeNumber)(record["rows"]), connected: (decodeBoolean)(record["connected"]), busy: (decodeBoolean)(record["busy"]), disabled: (decodeBoolean)(record["disabled"]), height: (decodeNumber)(record["height"]), scrollHeight: (decodeNumber)(record["scrollHeight"]), top: (decodeNumber)(record["top"]) } })
           expect(pending.rows).toBe(25)
           expect(pending.connected).toBe(true)
           expect(pending.busy).toBe(true)
@@ -227,8 +227,8 @@ describe("remote inventory feed", () => {
           await page.evaluate(`window.staleRow.querySelector('button').click()`)
           expect(await page.evaluate(`location.pathname`)).toBe("/remote/sessions")
         }
-        for (let attempt = 0; attempt < 100 && await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`) !== 1; attempt++) await Bun.sleep(25)
-        expect(await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`)).toBe(1)
+        for (let attempt = 0; attempt < 100 && await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`) !== 1; attempt++) await Bun.sleep(25)
+        expect(await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`)).toBe(1)
         expect(await page.evaluate(`window.staleRow.isConnected`)).toBe(true)
         expect(await page.evaluate(`document.querySelector('.sessions-results').getAttribute('aria-busy')`)).toBe("false")
         expect(await page.evaluate(`document.querySelector('.sessions-table__select').disabled`)).toBe(false)
@@ -286,7 +286,7 @@ describe("remote inventory feed", () => {
       expect(await page.evaluate(`window.remoteInventoryReport().inputs.filter(input => input.workspace === undefined).map(input => ({ status: input.status, limit: input.limit }))`)).toEqual([
         { status: "waiting", limit: 10 }, { status: "running", limit: 10 }, { status: "idle", limit: 10 },
       ])
-      expect(await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`)).toBe(25)
+      expect(await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`)).toBe(25)
       await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); root.tabIndex = 0; root.focus(); })()`)
       await page.pressKey("End", "End", 35)
       for (let attempt = 0; attempt < 40; attempt += 1) {
@@ -299,7 +299,7 @@ describe("remote inventory feed", () => {
         await Bun.sleep(60)
       }
       expect(await page.evaluate(`window.remoteInventoryReport().workspaceRequests`)).toBeGreaterThanOrEqual(5)
-      expect(await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`)).toBeLessThanOrEqual(76)
+      expect(await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`)).toBeLessThanOrEqual(76)
       expect(await page.evaluate(`[...document.querySelectorAll('.sessions-table__row')].filter(row => row.textContent.includes('Stream remote output safely')).length`)).toBeLessThanOrEqual(1)
       expect(await page.evaluate(`(() => { const rows = [...document.querySelectorAll('.sessions-table__row')]; return new Set(rows.map(row => row.getAttribute('aria-rowindex'))).size === rows.length && rows.length < 40 })()`)).toBe(true)
       const before = await page.evaluate(`window.remoteInventoryReport().firstListed`)
@@ -309,14 +309,14 @@ describe("remote inventory feed", () => {
         await Bun.sleep(50)
       }
       expect(await page.evaluate(`window.remoteInventoryReport().firstListed`)).not.toBe(before)
-      expect(await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`)).toBeLessThanOrEqual(76)
+      expect(await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`)).toBeLessThanOrEqual(76)
       expect(await page.evaluate(`[...document.querySelectorAll('.sessions-table__row')].filter(row => row.textContent.includes('Stream remote output safely')).length`)).toBeLessThanOrEqual(1)
       await chooseWorkspace(page, "other")
       for (let attempt = 0; attempt < 40; attempt += 1) {
         if (await page.evaluate(`document.querySelector('.sessions-table__row')?.textContent?.includes('Inventory Session 1') ?? false`)) break
         await Bun.sleep(50)
       }
-      expect(await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`)).toBe(25)
+      expect(await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`)).toBe(25)
       expect(await page.evaluate(`document.querySelector('.sessions-table__row')?.textContent ?? ''`)).toContain("Inventory Session 1")
     } finally {
       await page.close()

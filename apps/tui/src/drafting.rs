@@ -905,7 +905,14 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
         Outcome::Btw(result) => {
             app.drafting.creating = false;
             match result {
-                Ok(id) => app.drafting.destination = Some(id),
+                Ok(id) => {
+                    if matches!(&app.modal, Modal::Tool(page) if page.kind == crate::tool_page::Kind::SideChats)
+                    {
+                        app.modal = Modal::None;
+                        app.composer.tab = None;
+                    }
+                    app.drafting.destination = Some(id);
+                }
                 Err(error) => {
                     actions::toast(app, Variant::Error, Some("Failed to open BTW"), error, 5000)
                 }
@@ -4008,7 +4015,12 @@ mod tests {
             })
         ));
         assert_eq!(app.drafting_key(Key::Char('n'), SIZE), None);
-        assert!(render(&app, SIZE, None).contains(" Opening side chat…"));
+        assert!(
+            view::frame(&app, SIZE)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Opening side chat…"))
+        );
         apply(&mut app, Outcome::Btw(Err("offline".into())));
         assert!(!app.drafting.creating);
         assert_eq!(

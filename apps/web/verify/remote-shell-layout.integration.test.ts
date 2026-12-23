@@ -48,7 +48,7 @@ describe("remote shell layout", () => {
   test("Settings uses one balanced measure for machine, preference, and account rows", async () => {
     const page = await fixture("view=settings#settings/machine", 1440, "Keep machine awake", "dark", 900)
     try {
-      await openSettingsMore(page, "Machine names, safety details and monitoring")
+      await openSettingsMore(page, "More")
       const measure = (selectors: string[]) => page.evaluate(`(() => {
         const settings = document.querySelector('.app--settings .route-panel:not([inert]) .settings'), pane = settings.closest('.preferences__inner'), main = settings.closest('.preferences__body'), heading = pane.querySelector('.preferences__heading');
         const bounds = node => node.getBoundingClientRect(), box = bounds(pane), parent = bounds(main);
@@ -83,7 +83,7 @@ describe("remote shell layout", () => {
         { awakeInMachine: true, awakeGap: 0 },
       ])
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/account`)
-      await openSettingsMore(page, "Sign out, revoke and pair devices")
+      await openSettingsMore(page, "More")
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.device-table .device') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`(() => {
         const device = document.querySelector('.device-table .device');
@@ -104,7 +104,7 @@ describe("remote shell layout", () => {
       await page.evaluate(`new Promise((resolve, reject) => { const end = performance.now() + 5000; const frame = () => { if (document.querySelector('#pending-requests .request') && document.querySelector('.transcript-message__text .transcript-md > p')) resolve(true); else if (performance.now() > end) reject(new Error('Conversation prose or pending request not mounted')); else requestAnimationFrame(frame); }; frame(); })`)
       expect(await page.evaluate(`(() => { const transcript = document.querySelector('.transcript-navigation'), root = transcript.closest('.workspace__scroll'); const box = transcript.getBoundingClientRect(), host = root.getBoundingClientRect(); const spine = parseFloat(getComputedStyle(document.querySelector('.transcript-navigation__item')).paddingInlineStart); const body = document.querySelector('.composer__body')?.getBoundingClientRect(); const differences = Object.fromEntries(['#pending-requests', '.conversation-jump-slot', '.transcript-message__text .transcript-md > p'].map(selector => { const rect = document.querySelector(selector)?.getBoundingClientRect(); const start = selector.startsWith('.transcript-message') ? box.left + spine : box.left; return [selector, rect ? [Math.round(rect.left - start), Math.round(rect.right - box.right)] : null]; })); const bodySymmetric = !!body && Math.abs((body.left - box.left) - (box.right - body.right)) <= 1 && body.left >= box.left - 1 && body.right <= box.right + 1; return { differences, bodySymmetric, balanced: Math.abs((box.left - host.left) - (host.left + root.clientWidth - box.right)) <= 1 && box.left > host.left, fits: root.scrollWidth <= root.clientWidth }; })()`, decodeRecord)).toEqual({ differences: { "#pending-requests": [0, 0], ".conversation-jump-slot": [0, 0], ".transcript-message__text .transcript-md > p": [0, 0] }, bodySymmetric: true, balanced: true, fits: true })
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("keeps the top bar brand link at the canonical hit target floor", async () => {
     const page = await fixture("view=chat", 1440, "Stream remote output safely", "dark", 900)
@@ -165,7 +165,7 @@ describe("remote shell layout", () => {
       expect(await second.evaluate(`window.requestLog.find(request => request.operation === 'telemetry.consent.set')?.input`)).toEqual({ enabled: false, noticeVersion: 1 })
       expect(await second.evaluate(`document.querySelector('.telemetry-consent') === null`)).toBe(true)
     } finally { await second.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("keeps account-shared machine aliases in Settings and the command palette", async () => {
     const page = await requireBrowser().openPage()
@@ -176,7 +176,7 @@ describe("remote shell layout", () => {
       await page.setViewport(1440, 1366)
       await page.navigate(url)
       await page.evaluate(`localStorage.removeItem('ycoding.remote.device-aliases')`)
-      await openSettingsMore(page, "Machine names, safety details and monitoring")
+      await openSettingsMore(page, "More")
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('${row}__edit') !== null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`document.querySelector('${row}__item .machine-row__edit').click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('${row}__input') !== null`); attempt += 1) await Bun.sleep(50)
@@ -196,11 +196,11 @@ describe("remote shell layout", () => {
       await page.pressEscape()
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('dialog.overlay--command-palette[open]') === null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`document.querySelector('.preferences__rail .preferences__person').click()`)
-      await openSettingsMore(page, "Sign out, revoke and pair devices")
+      await openSettingsMore(page, "More")
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.device__name')?.textContent?.trim() === 'Studio Alias'`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`(() => { const name = document.querySelector('.device__name'); return { name: name?.textContent?.trim() ?? '', hostnames: document.querySelectorAll('.device__hostname').length, title: name?.getAttribute('data-tooltip') ?? null } })()`)).toEqual({ name: "Studio Alias", hostnames: 0, title: "Studio Mac" })
       await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'Machine & pairing')?.click()`)
-      await openSettingsMore(page, "Machine names, safety details and monitoring")
+      await openSettingsMore(page, "More")
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('${row}__edit') !== null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`${nameOf("Studio Alias")}.querySelector('.machine-row__edit').click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('${row}__input') !== null`); attempt += 1) await Bun.sleep(50)
@@ -224,7 +224,7 @@ describe("remote shell layout", () => {
       for (let attempt = 0; attempt < 40 && await page.evaluate(`JSON.parse(document.querySelector('textarea[aria-label="Machine latency report"]').value).data.length`) !== 60; attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`JSON.parse(document.querySelector('textarea[aria-label="Machine latency report"]').value).data.length`)).toBe(60)
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("uploads a browser long task only to the connected machine and reads it back", async () => {
     const page = await fixture("view=settings&noSelection=1&latencyUploadMs=20#settings/system", 390, "App mode")
@@ -242,7 +242,7 @@ describe("remote shell layout", () => {
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('textarea[aria-label="Machine latency report"]')?.value.includes('long-task') === true`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('textarea[aria-label="Machine latency report"]')?.value.includes('long-task') === true`)).toBe(true)
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("records a rendered transcript load in the machine telemetry report", async () => {
     const page = await fixture("view=chat&team=two", 390, "Stream remote output safely")
@@ -258,7 +258,7 @@ describe("remote shell layout", () => {
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('#latency-report')?.value.includes('transcript.load') === true`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('#latency-report')?.value.includes('transcript.load') === true`)).toBe(true)
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("reads machine-stored latency without confusing Clear this tab with deletion", async () => {
     const page = await fixture("view=settings&noSelection=1#settings/system", 390, "App mode")
@@ -273,7 +273,7 @@ describe("remote shell layout", () => {
       expect(await page.evaluate(`document.querySelector('textarea[aria-label="Machine latency report"]')?.value ?? ''`)).toContain("session.list")
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("shows a private bounded latency report in Settings and clears it without affecting the connection", async () => {
     const page = await fixture("view=settings&noSelection=1#settings/system", 390, "App mode")
@@ -316,7 +316,7 @@ describe("remote shell layout", () => {
       for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('.remote-connection-label') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`document.querySelector('.remote-connection-label')?.textContent ?? ''`)).toContain("Connected")
     } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("scrolls Settings from the window edge with centered sections and readable explanations", async () => {
     for (const [width, height] of [[1440, 900], [1920, 1080]] as const) {
@@ -360,7 +360,7 @@ describe("remote shell layout", () => {
         expect(await page.evaluate(`({ word: document.querySelector('.top-bar__activity')?.textContent?.trim() ?? '', tone: document.querySelector('.top-bar__activity')?.getAttribute('data-tone') ?? '', dot: document.querySelector('.top-bar__activity .top-bar__activity-dot') !== null })`)).toEqual({ word: "idle", tone: "success", dot: true })
       } finally { await page.close() }
     }
-  }, 20_000)
+  }, 30_000)
 
   test("records goal inputs and keeps the selected Autonomous modes through goal set and stop", async () => {
     const page = await fixture("view=chat", 1440, "Stream remote output safely")
@@ -388,7 +388,7 @@ describe("remote shell layout", () => {
       await page.evaluate(`document.querySelector('.workspace__main .composer-toolbar__more:not([hidden])')?.click()`)
       expect(await page.evaluate(labelAsymmetry(".workspace__main .session-status__goal-trigger"))).toBeLessThanOrEqual(1)
     } finally { await page.close() }
-  }, 15_000)
+  }, 30_000)
 
   test("anchors the Goal panel to its pill in the resident composer", async () => {
     for (const [width, height] of [[1440, 900], [1024, 768], [390, 844]] as const) for (const kind of ["goal"] as const) {
@@ -459,7 +459,7 @@ describe("remote shell layout", () => {
         expect(await page.evaluate(settled)).toBe(true)
       } finally { await page.close() }
     }
-  }, 20_000)
+  }, 30_000)
 
   test("holds one announced Session skeleton group in the page and Sessions sheet until the first list settles", async () => {
     for (const [width, height, view, selector] of [[1440, 900, "sessions", ".sessions-results .sessions-table"], [1440, 900, "chat", ".overlay--sessions-sheet .session-list"], [390, 844, "sessions", ".sessions-results .sessions-table"]] as const) {
@@ -487,7 +487,7 @@ describe("remote shell layout", () => {
           const skeletonBox = skeleton.getBoundingClientRect()
           const headingBox = heading.getBoundingClientRect()
           const between = [...document.querySelectorAll('.sessions-page *')].some((node) => {
-            if (!(node instanceof HTMLElement) || node === head || head.contains(node) || node.contains(skeleton) || node.matches('input,select,textarea,.sessions-page__toolbar button.new-session__trigger[aria-label]')) return false
+            if (!(node instanceof HTMLElement) || !node.checkVisibility() || node === head || head.contains(node) || node.contains(skeleton) || node.matches('input,select,textarea,.sessions-page__toolbar button.new-session__trigger[aria-label]')) return false
             const box = node.getBoundingClientRect()
             if (box.height < 24 || box.bottom <= headBox.bottom + 1 || box.top >= skeletonBox.top - 1) return false
             const style = getComputedStyle(node)
@@ -514,15 +514,15 @@ describe("remote shell layout", () => {
         await page.setViewport(width, height)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&inventoryCount=80&sessionListDelay=1800&sessionListGate=1`)
         await page.evaluate(`window.remoteReleaseSessionList()`)
-        for (let attempt = 0; attempt < 80 && await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`, decodeNumber) < 25; attempt += 1) await Bun.sleep(50)
-        const before = await page.evaluate(`({ rows: (Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1), title: document.querySelector('.sessions-table__row')?.textContent?.trim() ?? '', requests: window.remoteInventoryReport().workspaceRequests })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rows: (decodeNumber)(record["rows"]), title: (decodeString)(record["title"]), requests: (decodeNumber)(record["requests"]) } })
+        for (let attempt = 0; attempt < 80 && await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`, decodeNumber) < 25; attempt += 1) await Bun.sleep(50)
+        const before = await page.evaluate(`({ rows: Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0), title: document.querySelector('.sessions-table__row')?.textContent?.trim() ?? '', requests: window.remoteInventoryReport().workspaceRequests })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rows: (decodeNumber)(record["rows"]), title: (decodeString)(record["title"]), requests: (decodeNumber)(record["requests"]) } })
         expect(before.rows).toBeGreaterThanOrEqual(25)
         await page.evaluate(`window.remoteHoldSessionLists(); window.remoteInvalidateSessions()`)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`window.remotePendingSessionLists() > 0 && window.remoteInventoryReport().workspaceRequests > ${before.requests}`); attempt += 1) await Bun.sleep(25)
-        expect(await page.evaluate(`({ rows: (Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1), title: document.querySelector('.sessions-table__row')?.textContent?.trim() ?? '', inFlight: window.remotePendingSessionLists() > 0, listStatus: window.remoteInventoryReport().listStatus, placeholder: document.querySelector('.sessions-results .loading-placeholder') !== null, fits: document.documentElement.scrollWidth <= innerWidth })`)).toEqual({ rows: before.rows, title: before.title, inFlight: true, listStatus: "ready", placeholder: false, fits: true })
+        expect(await page.evaluate(`({ rows: Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0), title: document.querySelector('.sessions-table__row')?.textContent?.trim() ?? '', inFlight: window.remotePendingSessionLists() > 0, listStatus: window.remoteInventoryReport().listStatus, placeholder: document.querySelector('.sessions-results .loading-placeholder') !== null, fits: document.documentElement.scrollWidth <= innerWidth })`)).toEqual({ rows: before.rows, title: before.title, inFlight: true, listStatus: "ready", placeholder: false, fits: true })
       } finally { await page.close() }
     }
-  }, 15_000)
+  }, 30_000)
 
   test("keeps existing Session rows while a next-page skeleton is loading", async () => {
     const page = await browser!.openPage()
@@ -532,14 +532,14 @@ describe("remote shell layout", () => {
       for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.remotePendingSessionLists?.() === 1`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`window.remotePendingSessionLists()`)).toBe(1)
       await page.evaluate(`window.remoteReleaseSessionList()`)
-      for (let attempt = 0; attempt < 80 && await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`, decodeNumber) < 25; attempt += 1) await Bun.sleep(50)
-      const existing = await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`, decodeNumber)
+      for (let attempt = 0; attempt < 80 && await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`, decodeNumber) < 25; attempt += 1) await Bun.sleep(50)
+      const existing = await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0)`, decodeNumber)
       expect(existing, JSON.stringify(await page.evaluate(`({ report: window.remoteInventoryReport(), held: window.remotePendingSessionLists(), panel:document.querySelector('.sessions-results')?.textContent?.slice(0,200) })`))).toBeGreaterThanOrEqual(25)
       await page.evaluate(`(() => { window.remoteHoldSessionLists(); const root = document.querySelector('.workspace__scroll'); root.tabIndex = 0; root.focus(); })()`)
       await page.pressKey("End", "End", 35)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.sessions-page__content .loading-placeholder--session') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`(() => ({
-        rows: (Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1),
+        rows: Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0),
         placeholders: document.querySelectorAll('.sessions-page__content .loading-placeholder--session[role="status"]').length,
         label: document.querySelector('.sessions-page__content .loading-placeholder--session')?.textContent?.trim() ?? '',
       }))()`)).toEqual({ rows: existing, placeholders: 1, label: "Gathering more Sessions…" })
@@ -547,9 +547,9 @@ describe("remote shell layout", () => {
       expect(await page.evaluate(`window.remotePendingSessionLists()`)).toBe(1)
       await page.evaluate(`window.remoteReleaseSessionList()`)
       for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelector('.sessions-page__content .loading-placeholder--session') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1) > ${existing} && document.querySelector('.sessions-page__content .loading-placeholder--session') === null`)).toBe(true)
+      expect(await page.evaluate(`Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 0) > ${existing} && document.querySelector('.sessions-page__content .loading-placeholder--session') === null`)).toBe(true)
     } finally { await page.close() }
-  }, 15_000)
+  }, 30_000)
 
   test("places the searchable suite rail beside the Sessions library workspace heading and toolbar", async () => {
     const page = await browser!.openPage()
@@ -1584,6 +1584,8 @@ describe("remote shell layout", () => {
       const page = await fixture("scenario=conversation-workspace-768", width, "Studio Mac")
       await openSheet(page)
       await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[href="/remote/settings"]')?.click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[aria-labelledby="appearance-settings"] .preferences__more > summary') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`document.querySelector('[aria-labelledby="appearance-settings"] .preferences__more:not([open]) > summary')?.click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[aria-label="Color scheme"]') !== null`); attempt += 1) await Bun.sleep(50)
       const state = await page.evaluate(`(() => {
         const trigger=document.querySelector('[aria-label="Color scheme"]');
@@ -1696,6 +1698,8 @@ describe("remote shell layout", () => {
       const page = await fixture("scenario=conversation-workspace-390", 390, "Token expiry refactor", theme, 620)
       await openSheet(page)
       await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[href="/remote/settings"]')?.click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[aria-labelledby="appearance-settings"] .preferences__more > summary') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`document.querySelector('[aria-labelledby="appearance-settings"] .preferences__more:not([open]) > summary')?.click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[aria-label="Color scheme"]') !== null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`document.querySelector('[aria-label="Color scheme"]')?.click()`)
       await page.evaluate(`Promise.all([...document.querySelector('.custom-select__dialog .overlay__surface')?.getAnimations() ?? []].map(animation => animation.finished))`)

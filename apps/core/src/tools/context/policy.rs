@@ -260,7 +260,8 @@ impl LeafPolicy {
         {
             return Err(Failure::Cancelled);
         }
-        let admission = match self.guardrails.assert(Input {
+        let guardrails = self.guardrails.clone();
+        let input = Input {
             session_id: identity.session.clone(),
             action: action.into(),
             resources,
@@ -268,7 +269,11 @@ impl LeafPolicy {
             skip_review,
             holder: Some(identity.holder.clone()),
             source: Some(identity.source.clone()),
-        }) {
+        };
+        let admission = match crate::exec::spawn_blocking(move || guardrails.assert(input))
+            .await
+            .map_err(|_| Failure::message("Session guardrail check stopped"))?
+        {
             Ok(admission) => admission,
             Err(error) => {
                 ycoding_store::analytics::operations::record(

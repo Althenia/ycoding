@@ -210,6 +210,7 @@ impl Backend for NativeBackend {
         Box::pin(async move {
             admission
                 .validate(&self.sessions, Some(&root))
+                .await
                 .map_err(|_| Error::Unavailable)?;
             if self.active.load(Ordering::Acquire) {
                 return Err(Error::Unavailable);

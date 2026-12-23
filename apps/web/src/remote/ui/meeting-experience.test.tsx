@@ -216,7 +216,8 @@ describe("meeting experience model (23–27, 42, 47)", () => {
       />
     ))
     expect(ask).toContain("Ask about this meeting")
-    expect(ask).toContain("Read-only")
+    expect(ask).toContain("<h2>Live notes</h2>")
+    expect(ask).not.toContain("Questions · Read-only")
 
     const recap = renderToString(() => (
       <MeetingSurface
@@ -259,7 +260,7 @@ describe("meeting experience model (23–27, 42, 47)", () => {
         notes={sampleNotes}
       />
     ))
-    expect(disconnected).toContain("Reconnecting")
+    expect(disconnected).toContain("Meeting audio paused. Reconnecting…")
     expect(disconnected).toContain("Retry")
     expect(disconnected).toContain("Stop")
     expect(disconnected).toContain("We passed Mac smoke tests.")

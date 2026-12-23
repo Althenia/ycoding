@@ -308,11 +308,9 @@ describe("Workspaces responsive redesign and arbitrary remote/local path picker"
     const page = await browser!.openPage()
     try {
       await page.setViewport(1440, 900)
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440&theme=dark`)
-      await until(page, `!!document.querySelector('button[aria-label="Add to conversation"]')`)
-      await page.evaluate(`document.querySelector('button[aria-label="Add to conversation"]').click()`)
-      await until(page, `[...document.querySelectorAll('[role="menu"]:popover-open button:not(:disabled)')].some(b => b.textContent.trim() === 'Browse machine files or folders')`)
-      await page.evaluate(`[...document.querySelectorAll('[role="menu"]:popover-open button')].find(b => b.textContent.trim() === 'Browse machine files or folders').click()`)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&noSelection=1&theme=dark`)
+      await until(page, `!!document.querySelector('button[aria-label="Browse machine files or folders"]:not(:disabled)')`)
+      await page.evaluate(`document.querySelector('button[aria-label="Browse machine files or folders"]').click()`)
       await until(page, `document.querySelectorAll('.overlay--path-picker .path-picker__row[data-kind="file"]').length > 0`)
       const state = await page.evaluate(
         `(() => ({
@@ -336,8 +334,31 @@ describe("Workspaces responsive redesign and arbitrary remote/local path picker"
       await page.evaluate(`document.querySelector('.overlay--path-picker .path-picker__row[data-kind="file"] .path-picker__item').click()`)
       await page.evaluate(`[...document.querySelectorAll('.overlay--path-picker footer button')].find(b => b.textContent.trim() === 'Insert path').click()`)
       await until(page, `document.querySelector('.overlay--path-picker') === null`)
-      const draft = await page.evaluate(`document.querySelector('.composer-resident textarea').value`, decodeString)
+      const draft = await page.evaluate(`document.querySelector('.new-session-composer textarea').value`, decodeString)
       expect(draft).toContain("/Users/me/notes.md")
+    } finally {
+      await page.close()
+    }
+  }, 30_000)
+
+  test("an open Session reaches the machine file browser and inserts the selected path", async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(1440, 900)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440&theme=dark`)
+      const add = `document.querySelector('.composer-resident button[aria-label="Add to conversation"]:not(:disabled)')`
+      await until(page, `!!${add}`)
+      await page.evaluate(`${add}.click()`)
+      const browse = `[...document.querySelectorAll('[role="menu"][aria-label="Add to conversation"] button[role="menuitem"]')].find((item) => item.textContent.trim().startsWith('Browse') && item.getClientRects().length > 0)`
+      await until(page, `!!${browse}`)
+      await page.evaluate(`${browse}.click()`)
+      await until(page, `document.querySelectorAll('.overlay--path-picker .path-picker__row[data-kind="file"]').length > 0`)
+      expect(await page.evaluate(`[...document.querySelectorAll('.overlay--path-picker button')].some(b => b.textContent.includes('Upload local folder'))`)).toBe(true)
+      expect(await page.evaluate(`document.querySelectorAll('.overlay--path-picker .path-picker__row[data-kind="directory"]').length > 0`)).toBe(true)
+      await page.evaluate(`document.querySelector('.overlay--path-picker .path-picker__row[data-kind="file"] .path-picker__item').click()`)
+      await page.evaluate(`[...document.querySelectorAll('.overlay--path-picker footer button')].find(b => b.textContent.trim() === 'Insert path').click()`)
+      await until(page, `document.querySelector('.overlay--path-picker') === null`)
+      expect(await page.evaluate(`document.querySelector('.composer-resident textarea').value`, decodeString)).toContain("/Users/me/notes.md")
     } finally {
       await page.close()
     }

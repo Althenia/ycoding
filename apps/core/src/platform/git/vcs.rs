@@ -1,5 +1,9 @@
 use super::{Capture, Service};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 use ycoding_schema::{
     file_diff::{Info, Status},
     schema::NonNegativeInt,
@@ -29,6 +33,125 @@ const CFG: &[&str] = &[
     "-c",
     "core.quotepath=false",
 ];
+
+const UNTRACKED_FILES: usize = 1000;
+const UNTRACKED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const UNTRACKED_BYTES: u64 = 20 * 1024 * 1024;
+
+#[derive(Default)]
+struct Untracked {
+    stats: BTreeMap<String, (u64, u64)>,
+    patches: BTreeMap<String, String>,
+}
+
+struct TemporaryIndex(PathBuf);
+
+impl Drop for TemporaryIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn configured<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    CFG.iter().copied().chain(args.iter().copied()).collect()
+}
+
+fn untracked(service: &Service, root: &Path, files: &[&str], unified: Option<&str>) -> Untracked {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let mut room = UNTRACKED_BYTES;
+    let paths = files
+        .iter()
+        .copied()
+        .filter(|file| {
+            std::fs::symlink_metadata(root.join(file)).is_ok_and(|info| {
+                let fits = !info.is_dir() && info.len() <= UNTRACKED_FILE_BYTES.min(room);
+                if fits {
+                    room -= info.len();
+                }
+                fits
+            })
+        })
+        .take(UNTRACKED_FILES)
+        .collect::<Vec<_>>();
+    if paths.is_empty() {
+        return Untracked::default();
+    }
+    let index = TemporaryIndex(std::env::temp_dir().join(format!(
+        "ycoding-intent-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    )));
+    let input = paths
+        .iter()
+        .flat_map(|path| path.bytes().chain([0]))
+        .collect::<Vec<u8>>();
+    let added = service.run(
+        "vcs",
+        root,
+        &configured(&[
+            "--literal-pathspecs",
+            "add",
+            "--intent-to-add",
+            "--force",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ]),
+        Some(&input),
+        Some(&index.0),
+    );
+    if !added.is_ok_and(|result| result.code == 0) {
+        return Untracked::default();
+    }
+    let stats = service
+        .run(
+            "vcs",
+            root,
+            &configured(&["diff", "--no-ext-diff", "--no-renames", "--numstat", "-z"]),
+            None,
+            Some(&index.0),
+        )
+        .map(|result| counts(&result.text()))
+        .unwrap_or_default();
+    let patches: BTreeMap<String, String> = unified
+        .and_then(|unified| {
+            service
+                .capture(
+                    Capture {
+                        program: "git",
+                        limit: MAX_PATCH,
+                    },
+                    "vcs",
+                    root,
+                    &configured(&["diff", "--patch", "--no-ext-diff", "--no-renames", unified]),
+                    None,
+                    Some(&index.0),
+                )
+                .ok()
+        })
+        .map(|result| {
+            split_patch(&result.text(), result.truncated)
+                .iter()
+                .zip(&stats)
+                .map(|(patch, (file, _))| (file.clone(), (*patch).to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Untracked {
+        stats: stats.into_iter().collect(),
+        patches,
+    }
+}
+
+fn counts(text: &str) -> Vec<(String, (u64, u64))> {
+    text.split('\0')
+        .filter_map(|item| {
+            let mut parts = item.splitn(3, '\t');
+            let adds = parts.next()?.parse().unwrap_or(0);
+            let dels = parts.next()?.parse().unwrap_or(0);
+            Some((parts.next()?.into(), (adds, dels)))
+        })
+        .collect()
+}
 
 fn run(service: &Service, directory: &Path, args: &[&str]) -> String {
     let args = CFG
@@ -212,7 +335,7 @@ fn names(service: &Service, directory: &Path) -> BTreeMap<String, String> {
 }
 
 fn stats(service: &Service, directory: &Path, reference: &str) -> BTreeMap<String, (u64, u64)> {
-    run(
+    counts(&run(
         service,
         directory,
         &[
@@ -225,28 +348,9 @@ fn stats(service: &Service, directory: &Path, reference: &str) -> BTreeMap<Strin
             "--",
             ".",
         ],
-    )
-    .split('\0')
-    .filter_map(|item| {
-        let mut parts = item.splitn(3, '\t');
-        let adds = parts.next()?.parse().unwrap_or(0);
-        let dels = parts.next()?.parse().unwrap_or(0);
-        Some((parts.next()?.into(), (adds, dels)))
-    })
+    ))
+    .into_iter()
     .collect()
-}
-
-fn untracked_stats(service: &Service, root: &Path, file: &str) -> (u64, u64) {
-    let text = run(
-        service,
-        root,
-        &["diff", "--no-index", "--numstat", "--", "/dev/null", file],
-    );
-    let mut parts = text.split('\t');
-    (
-        parts.next().and_then(|part| part.parse().ok()).unwrap_or(0),
-        parts.next().and_then(|part| part.parse().ok()).unwrap_or(0),
-    )
 }
 
 pub fn status(service: &Service, directory: &Path) -> Vec<FileStatus> {
@@ -260,17 +364,22 @@ pub fn status(service: &Service, directory: &Path) -> Vec<FileStatus> {
     } else {
         BTreeMap::new()
     };
-    let mut files = names(service, directory)
+    let changed = names(service, directory);
+    let added = changed
+        .iter()
+        .filter(|(file, code)| kind(code) == Status::Added && !stats.contains_key(*file))
+        .map(|(file, _)| file.as_str())
+        .collect::<Vec<_>>();
+    let fresh = untracked(service, &repository.worktree, &added, None);
+    let mut files = changed
         .into_iter()
         .map(|(file, code)| {
             let status = kind(&code);
-            let (additions, deletions) = stats.get(&file).copied().unwrap_or_else(|| {
-                if status == Status::Added {
-                    untracked_stats(service, &repository.worktree, &file)
-                } else {
-                    (0, 0)
-                }
-            });
+            let (additions, deletions) = stats
+                .get(&file)
+                .or_else(|| fresh.stats.get(&file))
+                .copied()
+                .unwrap_or_default();
             FileStatus {
                 file,
                 additions,
@@ -379,6 +488,12 @@ pub fn diff(
         .zip(&tracked)
         .map(|(patch, (file, _))| (file.clone(), (*patch).to_owned()))
         .collect::<BTreeMap<_, _>>();
+    let added = names
+        .iter()
+        .filter(|(_, code)| reference.is_none() || code.as_str() == "??")
+        .map(|(file, _)| file.as_str())
+        .collect::<Vec<_>>();
+    let fresh = untracked(service, &repository.worktree, &added, Some(&unified));
     let mut total = 0;
     let mut capped = false;
     let mut files = names.into_iter().collect::<Vec<_>>();
@@ -392,52 +507,35 @@ pub fn diff(
         .into_iter()
         .map(|(file, code)| {
             let status = kind(&code);
-            let (additions, deletions) = stats.get(&file).copied().unwrap_or_else(|| {
-                if status == Status::Added {
-                    untracked_stats(service, &repository.worktree, &file)
-                } else {
-                    (0, 0)
-                }
-            });
+            let (additions, deletions) = stats
+                .get(&file)
+                .or_else(|| fresh.stats.get(&file))
+                .copied()
+                .unwrap_or_default();
             let patch = if capped {
                 empty(&file)
-            } else if let Some(batched) = batch_patches.get(&file) {
+            } else if let Some(batched) = batch_patches
+                .get(&file)
+                .or_else(|| fresh.patches.get(&file))
+            {
                 batched.clone()
-            } else if code != "??" && batch.1 {
+            } else if code == "??" || reference.is_none() || batch.1 {
                 empty(&file)
             } else {
-                let result = if code == "??" || reference.is_none() {
-                    patch(
-                        service,
-                        &repository.worktree,
-                        &[
-                            "diff",
-                            "--no-index",
-                            "--patch",
-                            "--no-ext-diff",
-                            "--no-renames",
-                            &unified,
-                            "--",
-                            "/dev/null",
-                            &file,
-                        ],
-                    )
-                } else {
-                    patch(
-                        service,
-                        &repository.worktree,
-                        &[
-                            "diff",
-                            "--patch",
-                            "--no-ext-diff",
-                            "--no-renames",
-                            &unified,
-                            reference.as_deref().unwrap_or("HEAD"),
-                            "--",
-                            &file,
-                        ],
-                    )
-                };
+                let result = patch(
+                    service,
+                    &repository.worktree,
+                    &[
+                        "diff",
+                        "--patch",
+                        "--no-ext-diff",
+                        "--no-renames",
+                        &unified,
+                        reference.as_deref().unwrap_or("HEAD"),
+                        "--",
+                        &file,
+                    ],
+                );
                 if result.1 || result.0.is_empty() {
                     empty(&file)
                 } else {

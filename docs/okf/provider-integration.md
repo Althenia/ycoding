@@ -143,7 +143,7 @@ Gemini Live and OpenAI Realtime handle speech separately from a coding model. Ne
 - [Configuration Surfaces](./configuration.md)
 - [Provider Usage Snapshots](./provider-usage.md)
 
-Direct OpenAI Responses support GPT-6.3 Astra fixed effort and Fast, not Ultrafast. Effective project and organization scope separates continuation state; API scope is not a Codex OAuth setting. Explicit hard spend ceilings exclude same-profile fallback.[^config-doc][^fallback-doc]
+Direct OpenAI Responses support GPT-6.3 Astra fixed effort and Fast, not Ultrafast. GPT-6.3 Astra also offers the `persistent` variant, sent as reasoning effort `disabled` with developer text and a renewed 24-hour deadline; only an explicit selection uses it. Effective project and organization scope separates continuation state; API scope is not a Codex OAuth setting. Explicit hard spend ceilings exclude same-profile fallback.[^config-doc][^fallback-doc]
 
 Direct API estimates use the reported OpenAI tier and the effective Gemini 4 cache-write schedule, not subscription charges. Bounded machine cohorts separate API and subscription routes and indicate Recall and Harness² context without identifiers.[^efficiency-doc][^monitoring-spec]
 

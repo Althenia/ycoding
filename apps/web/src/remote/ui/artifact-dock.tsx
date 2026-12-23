@@ -290,7 +290,7 @@ export function ArtifactDock(props: { readonly page?: { readonly title: string; 
         >
           <Show when={artifacts().session.length > 0}>
             <section class="artifact-dock__section" aria-label="Session artifacts">
-              <h3 class="artifact-dock__heading">Session artifacts</h3>
+              <h3 class="artifact-dock__heading">{remote.state().view?.title || "Session artifacts"}</h3>
               <ul class="artifact-dock__list" role="list">
                 <For each={artifacts().session}>{renderRow}</For>
               </ul>

@@ -452,3 +452,4 @@
     border-color: Highlight;
   }
 }
+.session-board__workflow { display:flex; align-items:center; margin-inline-start:auto; }

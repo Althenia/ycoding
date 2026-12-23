@@ -2542,6 +2542,25 @@ mod tests {
     }
 
     #[test]
+    fn a_response_without_a_context_limit_from_another_model_drops_the_old_window() {
+        use serde_json::json;
+
+        let answer = |model: &str, diagnostics: serde_json::Value| {
+            json!({
+                "type": "assistant",
+                "model": {"id": model, "providerID": "llama"},
+                "time": {"completed": 1},
+                "tokens": {"input": 900, "output": 100, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "diagnostics": diagnostics
+            })
+        };
+        let mut items = vec![answer("sized", json!({"contextLimit": 100_000}))];
+        assert!(context_report(&items).unwrap().is_some());
+        items.push(answer("unlisted", json!({})));
+        assert!(context_report(&items).unwrap().is_none());
+    }
+
+    #[test]
     fn context_report_prefers_ycoding_context_used_and_ignores_non_completed_compaction() {
         use serde_json::json;
 

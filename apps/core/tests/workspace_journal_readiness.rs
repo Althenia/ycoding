@@ -106,7 +106,7 @@ fn usage_rebuild_at_high_water_withholds_combined_view_progress() {
     workspace_view::consume(&store).unwrap();
     usage_cells::consume(&store).unwrap();
     assert_eq!(
-        facts::retire_batch(&store, 1, |_| Ok(u64::MAX)).unwrap(),
+        facts::retire_batch(&store, 1, None, |_| Ok(u64::MAX)).unwrap(),
         facts::Retirement::Retired(1)
     );
     store

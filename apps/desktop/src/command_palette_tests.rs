@@ -1240,3 +1240,14 @@ fn matched_letters_are_marked_term_by_term_and_scrolling_counts_the_headings() {
     assert_eq!(child_index(&grouped, first_of_second - 1), first_of_second);
     assert_eq!(child_index(&grouped, first_of_second), first_of_second + 2);
 }
+
+#[test]
+fn the_palette_keeps_mention_after_it_left_the_plus_menu() {
+    let list = actions(&context(&[], None));
+    let mention = list
+        .iter()
+        .find(|action| action.id == "composer-mention")
+        .unwrap();
+    assert_eq!(mention.label, "Mention a file or agent");
+    assert_eq!(mention.run, Run::Mention);
+}

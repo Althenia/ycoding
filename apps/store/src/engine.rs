@@ -121,6 +121,7 @@ enum Lane {
 }
 
 struct QueuedRequest {
+    operation: &'static str,
     priority: WritePriority,
     queued_at: Instant,
     run: Request,
@@ -318,9 +319,26 @@ enum WriterRetirement {
     Finished,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriteInProgress {
+    pub operation: &'static str,
+    pub age: Duration,
+    pub waiting: usize,
+}
+
+fn operation_name<T>(_: &T) -> &'static str {
+    let name = std::any::type_name::<T>();
+    let name = name.find("ycoding").map_or(name, |start| &name[start..]);
+    let end = name
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .unwrap_or(name.len());
+    name[..end].trim_end_matches(':')
+}
+
 struct WriterActivity {
     epoch: Instant,
     started: AtomicU64,
+    current: Mutex<(&'static str, usize)>,
     exited: AtomicBool,
     retirement: Mutex<WriterRetirement>,
     finished: Condvar,
@@ -331,13 +349,21 @@ impl WriterActivity {
         Self {
             epoch: Instant::now(),
             started: AtomicU64::new(0),
+            current: Mutex::new(("", 0)),
             exited: AtomicBool::new(false),
             retirement: Mutex::new(WriterRetirement::Running),
             finished: Condvar::new(),
         }
     }
 
-    fn begin(&self) {
+    fn current(&self) -> std::sync::MutexGuard<'_, (&'static str, usize)> {
+        self.current
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn begin(&self, operation: &'static str, remaining: usize) {
+        *self.current() = (operation, remaining);
         let elapsed = u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
         self.started
             .store(elapsed.saturating_add(1), Ordering::Release);
@@ -910,7 +936,7 @@ impl Store {
                 while owned_queue.take_batch(&mut requests, &owned_write.observers) {
                     let last = requests.len() - 1;
                     for (index, request) in requests.drain(..).enumerate() {
-                        owned_activity.begin();
+                        owned_activity.begin(request.operation, last - index);
                         let durability = if index == last {
                             Durability::Immediate
                         } else {
@@ -922,7 +948,7 @@ impl Store {
                             owned_write.fence();
                         }
                     }
-                    owned_activity.begin();
+                    owned_activity.begin("batch commit", 0);
                     batch.finish();
                     owned_activity.end();
                 }
@@ -1348,6 +1374,17 @@ impl Client {
         self.0.write.fenced.load(Ordering::Acquire)
     }
 
+    pub fn write_in_progress(&self) -> Option<WriteInProgress> {
+        let age = self.0.activity.running_for()?;
+        let (operation, remaining) = *self.0.activity.current();
+        let (queued, _) = self.0.queue.depths_and_oldest();
+        Some(WriteInProgress {
+            operation,
+            age,
+            waiting: remaining + queued.iter().sum::<usize>(),
+        })
+    }
+
     pub fn writer_stalled(&self, bound: Duration) -> bool {
         if self.0.closed.load(Ordering::Acquire) {
             return false;
@@ -1626,6 +1663,7 @@ impl Client {
             ready: Condvar::new(),
         });
         let owned_completion = Arc::clone(&completion);
+        let name = operation_name(&operation);
         let run = Box::new(move |batch: &mut WriteBatch<'_>, durability| {
             {
                 let mut state = owned_completion
@@ -1700,6 +1738,7 @@ impl Client {
             lane,
             self.0.options.queue_capacity,
             QueuedRequest {
+                operation: name,
                 run,
                 snapshot,
                 queued_at: Instant::now(),

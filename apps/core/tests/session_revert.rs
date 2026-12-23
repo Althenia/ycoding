@@ -817,7 +817,7 @@ async fn clear_restores_the_original_files_then_publishes_cleared() {
         ))
         .await
         .unwrap();
-    let snapshots = Recorder::with_captures(&[Some("tree_now")]);
+    let snapshots = Recorder::with_captures(&[Some("tree_now"), Some("tree_redone")]);
     *snapshots.diffs.lock().unwrap() = vec![diff("a.ts"), diff("b.ts")];
     revert::clear(&service, &snapshots, &info(&service, "ses_one"), 60)
         .await
@@ -827,7 +827,8 @@ async fn clear_restores_the_original_files_then_publishes_cleared() {
         vec![
             "capture",
             "diff tree_first..tree_now [a.ts,b.ts]",
-            "restore a.ts=tree_first,b.ts=tree_first"
+            "restore a.ts=tree_first,b.ts=tree_first",
+            "capture"
         ]
     );
     let cleared = info(&service, "ses_one");
@@ -864,14 +865,14 @@ async fn redo_restores_unchanged_files_and_refuses_to_overwrite_a_later_edit() {
     assert_eq!(edited.calls(), vec!["capture"]);
     assert!(info(&service, "ses_one").revert.is_some());
 
-    let unchanged = Recorder::with_captures(&[Some("tree_same")]);
+    let unchanged = Recorder::with_captures(&[Some("tree_same"), Some("tree_redone")]);
     *unchanged.changed.lock().unwrap() = vec!["unrelated.ts".into()];
     revert::clear(&service, &unchanged, &info(&service, "ses_one"), 70)
         .await
         .unwrap();
     assert_eq!(
         unchanged.calls(),
-        vec!["capture", "restore a.ts=tree_original"]
+        vec!["capture", "restore a.ts=tree_original", "capture"]
     );
     assert!(info(&service, "ses_one").revert.is_none());
 }
@@ -1182,7 +1183,7 @@ async fn revert_operations_reject_an_active_session_without_side_effects() {
     let cleared = revert::clear_idle(&service, &runs, &snapshots, &id("ses_one"), 51).await;
     let committed = revert::commit_idle(&service, &runs, &id("ses_one"), 52).await;
 
-    for result in [staged.map(|_| ()), cleared, committed] {
+    for result in [staged.map(|_| ()), cleared.map(|_| ()), committed] {
         assert!(matches!(result, Err(Error::Busy { .. })));
     }
     assert!(snapshots.calls().is_empty());

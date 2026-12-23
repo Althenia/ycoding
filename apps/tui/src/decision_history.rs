@@ -275,20 +275,24 @@ pub(crate) fn empty_message(state: &HistoryState) -> &str {
 }
 
 fn format_entry(entry: &Entry) -> (String, String, String) {
-    let mut detail_parts = vec![format!("scope {}", entry.scope)];
-    if !entry.rules.is_empty() {
-        detail_parts.push(format!("rules {}", entry.rules.join(", ")));
-    }
+    let mut letters = entry.outcome.chars();
+    let outcome = letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect::<String>())
+        .unwrap_or_default();
+    let title = if entry.rules.is_empty() {
+        outcome
+    } else {
+        format!("{outcome} · {}", entry.rules.join(", "))
+    };
+    let source = entry.source.as_deref().unwrap_or("did not run");
+    let mut detail_parts = vec![entry.id.clone(), format!("scope {}", entry.scope)];
     if let Some(detail) = &entry.detail {
         detail_parts.push(detail.clone());
     }
-    let title = match &entry.source {
-        Some(source) => format!("{} · {} · {}", entry.outcome, source, entry.id),
-        None => format!("{} · did not run · {}", entry.outcome, entry.id),
-    };
     (
         title,
-        format_timestamp(entry.timestamp_ms),
+        format!("{source} · {}", format_timestamp(entry.timestamp_ms)),
         detail_parts.join(" · "),
     )
 }
