@@ -733,10 +733,15 @@ impl Core {
                             .await
                             .map_err(|_| "Model discovery refresh failed".to_owned())?;
                     }
-                    ycoding_core::exec::spawn_outside_composition(move || locations.reload(&info))
-                        .await
-                        .map_err(|_| "Location reload worker failed".to_owned())?
-                        .map_err(|_| "Location reload failed".to_owned())
+                    ycoding_core::exec::spawn_outside_composition(move || {
+                        locations.reload_for(
+                            &info,
+                            crate::locations::ReloadCause::new("catalog_refresh"),
+                        )
+                    })
+                    .await
+                    .map_err(|_| "Location reload worker failed".to_owned())?
+                    .map_err(|_| "Location reload failed".to_owned())
                 })
             });
             let ready: crate::services::CatalogTask = Arc::new(move || {
@@ -934,47 +939,7 @@ impl Core {
         event_service
             .start(events.clone())
             .map_err(|_| unavailable("MCP Events capture"))?;
-        let native_factory = factory.clone();
-        let native_catalogs: crate::dots::CatalogReader = Arc::new(move |session, kind| {
-            let factory = native_factory.clone();
-            Box::pin(async move {
-                let unavailable = || ycoding_core::dots::access::Error::Unavailable;
-                let prepared = factory
-                    .prepare(session.location.directory.as_lossless())
-                    .map_err(|_| unavailable())?;
-                let catalog = prepared.models.catalog();
-                let mut result = crate::dots::Catalog {
-                    skills: vec![],
-                    selected: None,
-                };
-                match kind {
-                    crate::dots::CatalogKind::Skills => {
-                        for skill in prepared
-                            .skills
-                            .lock()
-                            .await
-                            .list()
-                            .await
-                            .map_err(|_| unavailable())?
-                        {
-                            result.skills.push(ycoding_core::dots::native::Skill {
-                                id: skill.id.to_utf8().map_err(|_| unavailable())?,
-                                name: Some(skill.name.to_utf8().map_err(|_| unavailable())?),
-                            });
-                        }
-                    }
-                    crate::dots::CatalogKind::Selected => {
-                        result.selected = match session.model {
-                            Some(model) => Some(model),
-                            None => catalog.default_selection(
-                                &factory.credentials.all().map_err(|_| unavailable())?,
-                            ),
-                        }
-                    }
-                }
-                Ok(result)
-            })
-        });
+        let native_catalogs = dots_catalogs(factory.clone());
         let goal = crate::goal_decisions::bind(crate::goal_decisions::Bindings {
             client: client.clone(),
             autonomy: autonomy.clone(),
@@ -1573,6 +1538,10 @@ impl Factory {
             })
             .flat_map(|directory| [directory.join("plugin"), directory.join("plugins")])
             .collect::<Vec<_>>();
+        let preferences = [
+            roots.config.join("cli.json").to_string_lossy().into_owned(),
+            ".cli.json.*.tmp".to_owned(),
+        ];
         let subscriptions = directories
             .into_iter()
             .map(|path| (path, Kind::Directory))
@@ -1584,6 +1553,7 @@ impl Factory {
                             .iter()
                             .filter(|directory| directory.starts_with(&path))
                             .map(|directory| directory.to_string_lossy().into_owned())
+                            .chain(preferences.iter().cloned())
                             .collect(),
                         path,
                         kind,
@@ -3127,8 +3097,15 @@ impl Factory {
                         {
                             return;
                         }
+                        let cause = match &update {
+                            Ok(update) => crate::locations::ReloadCause {
+                                name: "file_changed",
+                                file: Some(update.path.clone()),
+                            },
+                            Err(_) => crate::locations::ReloadCause::new("file_watch_failed"),
+                        };
                         if matches!(
-                            sender.try_send(()),
+                            sender.try_send(cause),
                             Err(async_channel::TrySendError::Closed(_))
                         ) || update.is_err()
                         {
@@ -3148,24 +3125,34 @@ impl Factory {
                 notify,
                 updates,
                 updates_open,
-                move || {
+                move |cause: crate::locations::ReloadCause| {
                     let locations = locations.clone();
                     let info = info.clone();
                     async move {
                         let Some(locations) = locations.upgrade() else {
                             return true;
                         };
+                        let name = cause.name;
+                        let file = cause
+                            .file
+                            .as_deref()
+                            .map(|file| file.display().to_string())
+                            .unwrap_or_else(|| "none".into());
                         match ycoding_core::exec::spawn_outside_composition(move || {
                             if crate::locations::directory_removed(&info) {
                                 return Ok(false);
                             }
-                            locations.reload_generation(&info, generation).map(|_| true)
+                            locations
+                                .reload_changed_generation(&info, generation, cause)
+                                .map(|_| true)
                         })
                         .await
                         {
                             Ok(Ok(watch_ends)) => watch_ends,
                             Ok(Err(_)) => {
                                 tracing::error!(
+                                    cause = name,
+                                    file = %file,
                                     "configuration reload failed; the current Location generation stays active"
                                 );
                                 false
@@ -3194,11 +3181,11 @@ async fn run_watch_loop<F, Fut>(
     events: ycoding_core::event_feed::Feed,
     mut connections: ycoding_core::event_feed::Subscriber,
     notify: Arc<maitake_sync::WaitQueue>,
-    updates: async_channel::Receiver<()>,
+    updates: async_channel::Receiver<crate::locations::ReloadCause>,
     mut updates_open: bool,
     mut on_reload: F,
 ) where
-    F: FnMut() -> Fut,
+    F: FnMut(crate::locations::ReloadCause) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
     let mut backoff = Duration::from_secs(1);
@@ -3212,7 +3199,7 @@ async fn run_watch_loop<F, Fut>(
             Models(Result<(), see::error::RecvError>),
             WellKnown(Result<(), see::error::RecvError>),
             Connections,
-            Update(Result<(), async_channel::RecvError>),
+            Update(Result<crate::locations::ReloadCause, async_channel::RecvError>),
         }
         let wake = {
             let mut stop = std::pin::pin!(stopped.changed().fuse());
@@ -3249,12 +3236,18 @@ async fn run_watch_loop<F, Fut>(
                 result = update_wait => WatchWake::Update(result),
             }
         };
-        match wake {
+        let cause = match wake {
             WatchWake::Stop => break,
-            WatchWake::Continue => {}
-            WatchWake::Models(Ok(())) => models.mark_unchanged(),
+            WatchWake::Continue => crate::locations::ReloadCause::new("catalog_discovery"),
+            WatchWake::Models(Ok(())) => {
+                models.mark_unchanged();
+                crate::locations::ReloadCause::new("model_catalog_changed")
+            }
             WatchWake::Models(Err(_)) => break,
-            WatchWake::WellKnown(Ok(())) => wellknown.mark_unchanged(),
+            WatchWake::WellKnown(Ok(())) => {
+                wellknown.mark_unchanged();
+                crate::locations::ReloadCause::new("wellknown_changed")
+            }
             WatchWake::WellKnown(Err(_)) => break,
             WatchWake::Connections => {
                 let mut overflowed = false;
@@ -3284,13 +3277,14 @@ async fn run_watch_loop<F, Fut>(
                         }
                     }
                 }
+                crate::locations::ReloadCause::new("connection_changed")
             }
             WatchWake::Update(Err(_)) => {
                 updates_open = false;
                 continue;
             }
-            WatchWake::Update(Ok(())) => {}
-        }
+            WatchWake::Update(Ok(cause)) => cause,
+        };
         {
             let mut stop = std::pin::pin!(stopped.changed().fuse());
             let mut debounce =
@@ -3303,7 +3297,7 @@ async fn run_watch_loop<F, Fut>(
         if *stopped.borrow() {
             break;
         }
-        if on_reload().await {
+        if on_reload(cause).await {
             break;
         }
         let mut stop = std::pin::pin!(stopped.changed().fuse());
@@ -3603,6 +3597,57 @@ fn retention_settings_with_initial(
 fn retention_settings(options: &config::LoadOptions) -> Result<RetentionSettings, Failure> {
     let initial = load_global_configuration(options)?;
     Ok(retention_settings_with_initial(options, &initial))
+}
+
+fn dots_catalogs(factory: Arc<Factory>) -> crate::dots::CatalogReader {
+    Arc::new(move |session, kind| {
+        let factory = factory.clone();
+        Box::pin(async move {
+            let unavailable = || ycoding_core::dots::access::Error::Unavailable;
+            let directory = session.location.directory.as_lossless().clone();
+            let selecting =
+                matches!(kind, crate::dots::CatalogKind::Selected) && session.model.is_none();
+            let (prepared, credentials) = ycoding_core::exec::spawn_blocking(move || {
+                let prepared = factory.prepare(&directory).map_err(|_| unavailable())?;
+                let credentials = selecting
+                    .then(|| factory.credentials.all())
+                    .transpose()
+                    .map_err(|_| unavailable())?;
+                Ok::<_, ycoding_core::dots::access::Error>((prepared, credentials))
+            })
+            .await
+            .map_err(|_| unavailable())??;
+            let catalog = prepared.models.catalog();
+            let mut result = crate::dots::Catalog {
+                skills: vec![],
+                selected: None,
+            };
+            match kind {
+                crate::dots::CatalogKind::Skills => {
+                    for skill in prepared
+                        .skills
+                        .lock()
+                        .await
+                        .list()
+                        .await
+                        .map_err(|_| unavailable())?
+                    {
+                        result.skills.push(ycoding_core::dots::native::Skill {
+                            id: skill.id.to_utf8().map_err(|_| unavailable())?,
+                            name: Some(skill.name.to_utf8().map_err(|_| unavailable())?),
+                        });
+                    }
+                }
+                crate::dots::CatalogKind::Selected => {
+                    result.selected = match session.model {
+                        Some(model) => Some(model),
+                        None => catalog.default_selection(&credentials.ok_or_else(unavailable)?),
+                    }
+                }
+            }
+            Ok(result)
+        })
+    })
 }
 
 fn reconcile_retention_analytics(
@@ -4013,16 +4058,23 @@ impl Maintenance {
                                 Ok(sweep) => {
                                     let client = factory.client.clone();
                                     let deleted = sweep.deleted;
-                                    if !matches!(
-                                        ycoding_core::exec::spawn_blocking(move || {
-                                            reconcile_retention_analytics(&client, deleted)
-                                        })
-                                        .await,
-                                        Ok(Ok(()))
-                                    ) {
-                                        tracing::error!(
+                                    match ycoding_core::exec::spawn_blocking(move || {
+                                        reconcile_retention_analytics(&client, deleted)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(error)) => tracing::error!(
+                                            cause =
+                                                ycoding_core::telemetry::PruningError::Analytics(
+                                                    error
+                                                )
+                                                .category(),
                                             "retention analytics reconciliation failed"
-                                        );
+                                        ),
+                                        Err(_) => tracing::error!(
+                                            "retention analytics reconciliation failed"
+                                        ),
                                     }
                                     if !sweep.failures.is_empty() {
                                         tracing::error!(
@@ -4338,7 +4390,10 @@ impl Maintenance {
                     match result {
                         Ok(next) => report = next,
                         Err(
-                            Error::QueueFull | Error::SnapshotLimit | Error::StorageBudgetExceeded,
+                            Error::QueueFull
+                            | Error::SnapshotLimit
+                            | Error::StorageBudgetExceeded
+                            | Error::DiskFull,
                         ) => {
                             tracing::warn!("shell ledger retry deferred by store pressure");
                         }
@@ -5102,7 +5157,7 @@ mod watch_tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let (models_tx, models_rx) = watch::channel(0u64);
         let (_wellknown_tx, wellknown_rx) = watch::channel(0u64);
-        let (updates_tx, updates_rx) = async_channel::unbounded::<()>();
+        let (updates_tx, updates_rx) = async_channel::unbounded::<crate::locations::ReloadCause>();
         drop(updates_tx);
 
         let polls = Arc::new(AtomicUsize::new(0));
@@ -5118,7 +5173,7 @@ mod watch_tests {
                 notify,
                 updates_rx,
                 true,
-                move || {
+                move |_| {
                     let reload_tx = reload_tx.clone();
                     async move {
                         let _ = reload_tx.send(Instant::now()).await;

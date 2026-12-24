@@ -1002,7 +1002,11 @@ impl View {
             Err(error) => {
                 if reply.write {
                     self.notice = Some(error.to_string());
-                    if !matches!(error, WorkspaceError::NotConfirmed(_)) && self.room.is_none() {
+                    if !matches!(
+                        error,
+                        WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_)
+                    ) && self.room.is_none()
+                    {
                         self.pending_agent = None;
                     }
                 } else {
@@ -1247,7 +1251,12 @@ impl Attempts {
         Ok(Some(id))
     }
     pub(crate) fn finish(&mut self, reply: &Reply) {
-        if reply.write && !matches!(reply.result, Err(WorkspaceError::NotConfirmed(_))) {
+        if reply.write
+            && !matches!(
+                reply.result,
+                Err(WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_))
+            )
+        {
             self.0 = None;
         }
     }

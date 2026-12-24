@@ -6360,7 +6360,8 @@ fn the_board_saved_column_keeps_its_text_above_the_files_link() {
         }]})),
     );
     for size in [(80, 24), (140, 42)] {
-        assert_eq!(rows_between(&app, size, "Canary · revision 1"), 2);
+        assert_eq!(rows_between(&app, size, "Canary · revision 1"), 4);
+        assert_eq!(rows_between(&app, size, "src/parse.rs"), 2);
         assert!(!screen(&app, size).contains("Nothing saved yet"));
     }
 }
@@ -6439,7 +6440,13 @@ fn the_board_saved_column_counts_what_does_not_fit_and_keeps_the_files_link() {
     );
     let shorter = screen(&app, (80, 13));
     assert!(!shorter.contains("Files and artifacts ›"), "{shorter}");
-    assert!(shorter.contains("Working result"), "{shorter}");
+    assert!(
+        !shorter
+            .lines()
+            .any(|line| line.trim_end().ends_with(" more")),
+        "{shorter}"
+    );
+    assert!(shorter.contains("Captured changes 40 files"), "{shorter}");
 }
 
 #[test]

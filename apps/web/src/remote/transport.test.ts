@@ -777,3 +777,35 @@ test("maps typed service unavailability without treating the agent as offline", 
     expect(await result).toMatchObject({ status: "failed", error: { code: "service_unavailable" } })
   } finally { f.transport.close() }
 })
+
+test.each([
+  ["incident.guidance.clear", { status: "unknown", error: { code: "outcome_unknown", message: "The device's reply could not be read. Check the current state before repeating it." } }],
+  ["incident.guidance.get", { status: "failed", error: { code: "invalid_message", message: "The device's reply could not be read. Try again." } }],
+] as const)("a damaged %s reply fails that request alone and the connection keeps serving", async (operation, expected) => {
+  let damaged = false
+  const f = transportFixture({ handler(request, dispatch, peer) {
+    if (request.operation === "session.list") peer.result(dispatch, listResult("ses_after"))
+    if (request.operation !== operation) return
+    const deliver = peer.message.bind(peer)
+    peer.message = (data) => {
+      if (data instanceof ArrayBuffer && !damaged) {
+        const at = Buffer.from(data).indexOf("damage-me")
+        if (at >= 0) {
+          new Uint8Array(data)[at] = 0xff
+          damaged = true
+        }
+      }
+      deliver(data)
+    }
+    peer.result(dispatch, { data: { text: "damage-me", enabled: true } })
+    peer.message = deliver
+  } })
+  try {
+    const outcome = await f.transport.request(operation, { input: { provider: "fixture", model: "scripted" } })
+    expect(damaged).toBe(true)
+    expect(outcome).toEqual(expected)
+    expect((await f.transport.request("session.list")).status).toBe("ok")
+    expect(f.sockets).toHaveLength(1)
+    expect(f.sockets[0]!.requests().filter((request) => request.operation === operation)).toHaveLength(1)
+  } finally { f.transport.close() }
+})

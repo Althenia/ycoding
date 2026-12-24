@@ -754,7 +754,48 @@ impl ShutdownObservers {
     }
 }
 
+pub struct SpaceWait(Client);
+
+impl Drop for SpaceWait {
+    fn drop(&mut self) {
+        self.0.0.write.space_waiters.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+pub const DISK_FLOOR_BYTES: u64 = 32 * 1024 * 1024;
+
+const DISK_PROBE_MIB: usize = 8;
+
+type FreeSpace = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+type UsableSpace = Box<dyn Fn() -> bool + Send + Sync>;
+
+fn writable_room(directory: &Path) -> bool {
+    let path = directory.join(".space-probe");
+    let written = std::fs::File::create(&path).and_then(|mut file| {
+        let block = vec![0x55; 1 << 20];
+        (0..DISK_PROBE_MIB).try_for_each(|_| std::io::Write::write_all(&mut file, &block))
+    });
+    let _ = std::fs::remove_file(&path);
+    !matches!(written, Err(error) if matches!(
+        error.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Space {
+    Growth,
+    Reserve,
+    Deletion,
+}
+
 struct WriteState {
+    free_space: std::sync::OnceLock<FreeSpace>,
+    usable_space: std::sync::OnceLock<UsableSpace>,
+    directory: Option<std::path::PathBuf>,
+    space_waits_stopped: AtomicBool,
+    space_waiters: AtomicUsize,
     storage_budget: Option<Budget>,
     observers: Observers,
     shutdown: ShutdownObservers,
@@ -878,6 +919,14 @@ impl Store {
         let database = Arc::new(database);
         let queue = Arc::new(WriteQueue::default());
         let write = Arc::new(WriteState {
+            free_space: std::sync::OnceLock::new(),
+            usable_space: std::sync::OnceLock::new(),
+            directory: path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+            space_waits_stopped: AtomicBool::new(false),
+            space_waiters: AtomicUsize::new(0),
             storage_budget,
             observers: Observers {
                 events: Dispatch::new(&queue),
@@ -1027,7 +1076,7 @@ impl Store {
             message: "exclusive database operation requires released snapshots",
         })?;
         let state = &self.client.0.write;
-        state.admit(false)?;
+        state.admit(Space::Reserve)?;
         let mut outcome = state.transact(
             &database,
             &self.client.0.metadata,
@@ -1331,7 +1380,7 @@ impl Client {
         self.submit_operation(
             Lane::Interactive,
             None,
-            false,
+            Space::Growth,
             true,
             true,
             operation,
@@ -1411,6 +1460,10 @@ impl Client {
             && before == stamp.epoch.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn commit_epoch(&self) -> u64 {
+        self.0.write.stamp.epoch.load(Ordering::SeqCst)
+    }
+
     pub fn versions_current(&self, versions: &Versions) -> bool {
         if self.0.closed.load(Ordering::Acquire)
             || self.is_fenced()
@@ -1430,6 +1483,43 @@ impl Client {
         current && before == stamp.epoch.load(Ordering::SeqCst)
     }
 
+    pub fn require_free_space(&self, reading: impl Fn() -> Option<u64> + Send + Sync + 'static) {
+        let _ = self.0.write.free_space.set(Box::new(reading));
+    }
+
+    pub fn require_usable_space(&self, usable: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.0.write.usable_space.set(Box::new(usable));
+    }
+
+    pub fn stop_waiting_for_space(&self) {
+        self.0
+            .write
+            .space_waits_stopped
+            .store(true, Ordering::Release);
+    }
+
+    pub fn space_waits_stopped(&self) -> bool {
+        self.0.write.space_waits_stopped.load(Ordering::Acquire)
+    }
+
+    pub fn space_wait(&self) -> SpaceWait {
+        self.0.write.space_waiters.fetch_add(1, Ordering::AcqRel);
+        SpaceWait(self.clone())
+    }
+
+    pub fn waiting_for_space(&self) -> bool {
+        self.0.write.space_waiters.load(Ordering::Acquire) > 0
+    }
+
+    pub fn low_on_space(&self) -> bool {
+        self.0
+            .write
+            .free_space
+            .get()
+            .and_then(|reading| reading())
+            .is_some_and(|free| free < DISK_RESERVE_BYTES)
+    }
+
     pub fn submit<R, F>(&self, operation: F) -> Result<Receipt<R>, Error>
     where
         R: Send + 'static,
@@ -1438,7 +1528,58 @@ impl Client {
         self.submit_operation(
             Lane::Interactive,
             None,
+            Space::Growth,
             false,
+            true,
+            operation,
+            |value, _, _| Ok(value),
+            |_| {},
+        )
+    }
+
+    pub fn submit_closing<R, F>(&self, operation: F) -> Result<Receipt<R>, Error>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
+    {
+        self.submit_operation(
+            Lane::Interactive,
+            None,
+            Space::Reserve,
+            false,
+            true,
+            operation,
+            |value, _, _| Ok(value),
+            |_| {},
+        )
+    }
+
+    pub fn submit_closing_owned<R, F>(&self, operation: F) -> Result<Receipt<R>, Error>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
+    {
+        self.submit_operation(
+            Lane::Interactive,
+            None,
+            Space::Reserve,
+            false,
+            false,
+            operation,
+            |value, _, _| Ok(value),
+            |_| {},
+        )
+    }
+
+    pub fn submit_reclaim<R, F>(&self, operation: F) -> Result<Receipt<R>, Error>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
+    {
+        self.submit_operation(
+            Lane::Background,
+            None,
+            Space::Reserve,
             false,
             true,
             operation,
@@ -1455,7 +1596,7 @@ impl Client {
         self.submit_operation(
             Lane::Interactive,
             Some(WritePriority::Decision),
-            true,
+            Space::Deletion,
             false,
             true,
             operation,
@@ -1472,7 +1613,7 @@ impl Client {
         self.submit_operation(
             Lane::Background,
             None,
-            false,
+            Space::Growth,
             false,
             true,
             operation,
@@ -1490,7 +1631,7 @@ impl Client {
         self.submit_operation(
             Lane::Interactive,
             None,
-            false,
+            Space::Growth,
             false,
             false,
             operation,
@@ -1641,7 +1782,7 @@ impl Client {
         &self,
         lane: Lane,
         priority_override: Option<WritePriority>,
-        allow_over_budget: bool,
+        space: Space,
         snapshot: bool,
         cancel_on_drop: bool,
         operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
@@ -1677,7 +1818,7 @@ impl Client {
             }
             let started = Instant::now();
             let result = catch_unwind(AssertUnwindSafe(|| {
-                batch.state.admit(allow_over_budget)?;
+                batch.state.admit(space)?;
                 batch
                     .state
                     .transact(batch.database, batch.metadata, durability, operation)
@@ -1891,9 +2032,12 @@ impl Client {
 fn measured<T>(result: &Result<T, Error>) -> Outcome {
     match result {
         Ok(_) => Outcome::Ok,
-        Err(Error::QueueFull | Error::SnapshotLimit | Error::StorageBudgetExceeded) => {
-            Outcome::Busy
-        }
+        Err(
+            Error::QueueFull
+            | Error::SnapshotLimit
+            | Error::StorageBudgetExceeded
+            | Error::DiskFull,
+        ) => Outcome::Busy,
         Err(_) => Outcome::Failed,
     }
 }
@@ -2154,7 +2298,8 @@ impl WriteBatch<'_> {
                 transaction.commit().map_err(commit_error)
             }))
             .unwrap_or(Err(Error::WriterPanicked));
-            if result.is_err() {
+            if let Err(error) = &result {
+                tracing::error!(%error, "store batch commit failed");
                 self.state.fence();
             }
             result
@@ -2197,8 +2342,16 @@ impl WriteBatch<'_> {
 }
 
 impl WriteState {
+    fn usable(&self) -> bool {
+        match self.usable_space.get() {
+            Some(usable) => usable(),
+            None => self.directory.as_deref().is_none_or(writable_room),
+        }
+    }
+
     fn fence(&self) {
         if !self.fenced.swap(true, Ordering::AcqRel) {
+            tracing::error!("store writer fenced; no further write is accepted until restart");
             self.flushing
                 .write()
                 .unwrap_or_else(|error| error.into_inner())
@@ -2207,11 +2360,25 @@ impl WriteState {
         }
     }
 
-    fn admit(&self, allow_over_budget: bool) -> Result<(), Error> {
+    fn admit(&self, space: Space) -> Result<(), Error> {
         if self.fenced.load(Ordering::Acquire) {
             return Err(Error::WriterFenced);
         }
-        if !allow_over_budget && let Some(budget) = &self.storage_budget {
+        let required = match space {
+            Space::Growth => DISK_RESERVE_BYTES,
+            Space::Reserve | Space::Deletion => DISK_FLOOR_BYTES,
+        };
+        if self
+            .free_space
+            .get()
+            .and_then(|reading| reading())
+            .is_some_and(|free| free < required || (free < DISK_RESERVE_BYTES && !self.usable()))
+        {
+            return Err(Error::DiskFull);
+        }
+        if space != Space::Deletion
+            && let Some(budget) = &self.storage_budget
+        {
             budget.admit()?;
         }
         Ok(())
@@ -2349,6 +2516,7 @@ impl WriteState {
                     .commit()
                     .map_err(commit_error)
                     .inspect_err(|error| {
+                        tracing::error!(%error, "store commit failed");
                         if matches!(error, Error::CommitUncertain(_)) {
                             self.fence();
                         }

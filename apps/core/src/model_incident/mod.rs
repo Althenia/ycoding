@@ -122,8 +122,10 @@ impl Service {
                 Ok(page) => break page,
                 Err(Error::Store(error))
                     if std::time::Instant::now() < deadline
-                        && !index.current(&self.client)
-                        && crate::session::index::is_recovering(&error) => {}
+                        && crate::session::index::is_recovering(&error) =>
+                {
+                    crate::exec::sleep(crate::session::index::RECOVERY_POLL).await;
+                }
                 Err(error) => return Err(error),
             }
         };

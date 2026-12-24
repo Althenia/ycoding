@@ -43,8 +43,13 @@ pub(crate) fn request_stop(identity: &str, target: &str) -> bool {
     else {
         return false;
     };
-    control.stop.wake();
+    stop_for_client(&control.stop);
     true
+}
+
+fn stop_for_client(stop: &WaitQueue) {
+    tracing::info!("runtime stop requested by a client");
+    stop.wake();
 }
 
 fn control(identity: &str) -> Option<Arc<Control>> {
@@ -83,7 +88,7 @@ impl ConnectionStop {
                 pending.remove(&(self.connection.clone(), request.into()))
             });
             if accepted {
-                control.stop.wake();
+                stop_for_client(&control.stop);
             }
         }
     }
@@ -98,7 +103,7 @@ impl Drop for ConnectionStop {
                 before != pending.len()
             });
             if accepted {
-                control.stop.wake();
+                stop_for_client(&control.stop);
             }
         }
     }

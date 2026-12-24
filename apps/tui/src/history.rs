@@ -694,6 +694,13 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                         Next::Act(actions::Next::Act(actions::Op::Fork(Some(id), Some(text))))
                     }
                     "Revert to here" => Next::Act(crate::undo::open(app, id, text)),
+                    "Jump to message" => {
+                        crate::navigate::jumped_from_view(app);
+                        app.transcript.anchor = Some(crate::transcript::Anchor { id, line: 0 });
+                        app.navigation.aligned = None;
+                        app.open_focus_sheet();
+                        Next::None
+                    }
                     _ => Next::None,
                 },
                 Outcome::None => {
@@ -2118,6 +2125,36 @@ mod tests {
                 Some("Prompt 3".into())
             ))
         );
+    }
+
+    #[test]
+    fn jump_to_message_from_the_board_opens_the_turn_and_returning_restores_the_board() {
+        let size = (110, 50);
+        let mut app = plain();
+        app.sheets.view = crate::sheet::View::Board;
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('g'), size);
+        app.press(Key::Up, size);
+        app.press(Key::Enter, size);
+        let jump = MESSAGE_ACTIONS
+            .iter()
+            .position(|action| *action == "Jump to message")
+            .unwrap();
+        keys(&mut app, &vec![Key::Down; jump], size);
+        app.press(Key::Enter, size);
+        assert!(app.history.dialog.is_none());
+        assert_eq!(app.sheets.view, crate::sheet::View::Focus);
+        assert_eq!(
+            app.transcript
+                .anchor
+                .as_ref()
+                .map(|anchor| anchor.id.as_str()),
+            Some("msg_user_1")
+        );
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('.'), size);
+        assert_eq!(app.sheets.view, crate::sheet::View::Board);
+        assert!(app.transcript.anchor.is_none());
     }
 
     #[test]

@@ -793,7 +793,9 @@ impl Service {
                             }
                             true
                         });
-                        if let Err(error) = service.drain_durable_facts().await {
+                        if let Err(error) = service.drain_durable_facts().await
+                            && !service.deps.store.low_on_space()
+                        {
                             service.capture_failed.store(true, Ordering::Release);
                             tracing::error!("MCP Events capture is unavailable");
                             return Err(error);
@@ -823,6 +825,7 @@ impl Service {
                         if let Err(error) = service
                             .consume_live(&mut subscriber, &feed, &notify, durable)
                             .await
+                            && !service.deps.store.low_on_space()
                         {
                             service.capture_failed.store(true, Ordering::Release);
                             tracing::error!("MCP Events capture is unavailable");

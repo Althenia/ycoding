@@ -1298,11 +1298,16 @@ impl Guardrails {
                                 },
                             );
                             advance(&mut state, &root);
-                            if let Err(error) =
-                                state::emit::<guardrail::Asked>(&service.0.publish, &escalated_req)
-                                && let Some(item) = remove_pending(&mut state, &req_id)
-                            {
-                                let _ = item.sender.send(Err(Error::Publish(error)));
+                            match state::emit::<guardrail::Asked>(
+                                &service.0.publish,
+                                &escalated_req,
+                            ) {
+                                Ok(()) => service.record_escalation(&escalated_req),
+                                Err(error) => {
+                                    if let Some(item) = remove_pending(&mut state, &req_id) {
+                                        let _ = item.sender.send(Err(Error::Publish(error)));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1333,7 +1338,7 @@ impl Guardrails {
         {
             drop(state);
             let (sender, receiver) = oneshot::channel();
-            let inner = self.0.clone();
+            let service = self.clone();
             let deferred = request.clone();
             let reason = if reviewed {
                 session_review::Reason::Unavailable
@@ -1342,7 +1347,7 @@ impl Guardrails {
             };
             crate::exec::spawn(async move {
                 let outcome = open_review(
-                    &inner,
+                    &service.0,
                     &reviews,
                     Deferring {
                         request: &deferred,
@@ -1353,6 +1358,9 @@ impl Guardrails {
                     },
                 )
                 .await;
+                if matches!(outcome, Err(Error::Deferred { .. })) {
+                    service.record_escalation(&deferred);
+                }
                 let _ = sender.send(outcome);
             })
             .detach();
@@ -1384,6 +1392,7 @@ impl Guardrails {
             remove_pending(&mut state, &id);
             return Err(Error::Publish(error));
         }
+        self.record_escalation(&request);
         let service = self.clone();
         Ok(Admission {
             effect: Effect::Ask,
@@ -1489,20 +1498,45 @@ impl Guardrails {
         source: Option<&guardrail::Source>,
         decided_by: &str,
     ) -> Result<(), Error> {
-        self.incident_receipt(request, source, Some(decided_by))?
+        self.incident_receipt(request, source, decided_by)?
             .await
             .map_err(Error::Store)
     }
 
+    fn record_escalation(&self, request: &guardrail::Request) {
+        let session = request.session_id.clone();
+        let request_id = request.id.clone();
+        let failed = move |error: &ycoding_store::Error| {
+            tracing::warn!(
+                session_id = session.as_lossless().to_utf8().unwrap_or_default(),
+                request_id = id_text(&request_id).to_utf8().unwrap_or_default(),
+                error = %error,
+                "guardrail escalation was not recorded"
+            );
+        };
+        let (id, input) = guardrail_incident(request, request.source.as_ref());
+        let refused = failed.clone();
+        if let Err(error) = self.0.authority.store.submit_owned(
+            move |tx| incidents::escalation(tx, &id, &input).map(|_| ()),
+            move |result| {
+                if let Err(error) = result {
+                    failed(error);
+                }
+            },
+        ) {
+            refused(&error);
+        }
+    }
+
     fn reject_incident(&self, item: &Pending) -> Result<(), Error> {
-        self.incident(&item.request, item.source.as_ref(), Some("client"))
+        self.incident(&item.request, item.source.as_ref(), "client")
     }
 
     fn incident(
         &self,
         request: &guardrail::Request,
         source: Option<&guardrail::Source>,
-        decided_by: Option<&str>,
+        decided_by: &str,
     ) -> Result<(), Error> {
         self.incident_receipt(request, source, decided_by)?
             .wait()
@@ -1513,27 +1547,15 @@ impl Guardrails {
         &self,
         request: &guardrail::Request,
         source: Option<&guardrail::Source>,
-        decided_by: Option<&str>,
+        decided_by: &str,
     ) -> Result<Receipt<()>, Error> {
-        let input = GuardrailInput {
-            session_id: request.session_id.clone(),
-            request_id: request.id.clone(),
-            message_id: source.and_then(|source| source.message_id().cloned()),
-            rule_ids: request.rule_ids.clone(),
-            time: now(),
-        };
-        let id: model_incident::Id = state::decode_id("inc_", 0);
-        let decided_by = decided_by.map(|value| {
-            model_incident::DecidedBy::decode(&JsonValue::String(value.into()))
-                .expect("guardrail decider")
-        });
+        let (id, input) = guardrail_incident(request, source);
+        let decided_by = model_incident::DecidedBy::decode(&JsonValue::String(decided_by.into()))
+            .expect("guardrail decider");
         self.0
             .authority
             .store
-            .submit(move |tx| match decided_by {
-                Some(decided_by) => incidents::rejection(tx, &id, &input, &decided_by).map(|_| ()),
-                None => incidents::escalation(tx, &id, &input).map(|_| ()),
-            })
+            .submit(move |tx| incidents::rejection(tx, &id, &input, &decided_by).map(|_| ()))
             .map_err(Error::Store)
     }
 
@@ -2902,6 +2924,20 @@ fn canonical(value: &JsonValue) -> String {
 pub struct Snapshot {
     pub sequence: u64,
     pub digest: String,
+}
+
+fn guardrail_incident(
+    request: &guardrail::Request,
+    source: Option<&guardrail::Source>,
+) -> (model_incident::Id, GuardrailInput) {
+    let input = GuardrailInput {
+        session_id: request.session_id.clone(),
+        request_id: request.id.clone(),
+        message_id: source.and_then(|source| source.message_id().cloned()),
+        rule_ids: request.rule_ids.clone(),
+        time: now(),
+    };
+    (state::decode_id("inc_", 0), input)
 }
 
 struct Deferring<'a> {

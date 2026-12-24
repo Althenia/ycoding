@@ -175,7 +175,7 @@ enum StepId {
 #[serde(untagged)]
 enum SpecStep {
     Named(StepId),
-    Action(script::Step),
+    Action(Box<script::Step>),
 }
 
 impl std::fmt::Debug for SpecStep {
@@ -299,6 +299,8 @@ struct JourneySpec {
     #[serde(default)]
     expect_rollout: bool,
     #[serde(default)]
+    native_composer: bool,
+    #[serde(default)]
     steps: Option<Vec<SpecStep>>,
 }
 
@@ -325,6 +327,7 @@ struct ValidatedJourney {
     expect_sibling_running: Option<bool>,
     expect_intelligent: bool,
     expect_rollout: bool,
+    native_composer: bool,
     steps: Vec<StepId>,
     actions: Vec<script::Step>,
 }
@@ -407,7 +410,7 @@ fn parse_and_validate_spec(
             .map(|step| match step {
                 SpecStep::Named(step) => step,
                 SpecStep::Action(action) => {
-                    actions.push(action);
+                    actions.push(*action);
                     StepId::Script(actions.len() - 1)
                 }
             })
@@ -460,6 +463,7 @@ fn parse_and_validate_spec(
         steer_prompt,
         preserved_draft,
         wait_for_settle: spec.wait_for_settle.unwrap_or(true),
+        native_composer: spec.native_composer,
         require_running_for_steer: spec.require_running_for_steer,
         require_assistant_stream_before_interrupt: spec.require_assistant_stream_before_interrupt,
         expect_transcript_contains: spec.expect_transcript_contains,
@@ -2003,6 +2007,8 @@ async fn run_step(
         match step {
             StepId::Script(index) => {
                 let action = spec.actions.get(index).ok_or("missing script step")?;
+                let named = format!("{action:?}");
+                let (action, window) = script::resolve(action, window, cx, deadline).await?;
                 let context = script::Context {
                     origin: spec.origin.url(),
                     project_dir: &spec.project_dir,
@@ -2010,7 +2016,7 @@ async fn run_step(
                     deadline,
                 };
                 let (mut evidence, picture) = script::run(action, &context, window, cx).await?;
-                evidence["step"] = json!(format!("{action:?}"));
+                evidence["step"] = json!(named);
                 if matches!(action, script::Step::Reconnect) {
                     *backend = wait_for_connection(window, cx, deadline).await?;
                 }
@@ -5177,10 +5183,11 @@ pub fn real_backend_journey(
     )));
     let result = outcome.clone();
     let theme = spec.theme;
+    let native_composer = spec.native_composer;
 
     offscreen::run(outcome.clone(), move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
-        MIRROR_COMPOSER.set(true);
+        MIRROR_COMPOSER.set(!native_composer);
         cx.set_quit_mode(QuitMode::Explicit);
         let bounds = Bounds::centered(None, window_size, cx);
         let controller = app.clone();

@@ -73,13 +73,14 @@ fn row_key(scope: &str, notice: &TranscriptNotice) -> Option<SharedString> {
 struct Placement {
     session: String,
     list: u64,
-    count: usize,
     floor: Option<u64>,
     created: Vec<u64>,
 }
 
+type Placed = (Placement, Vec<TranscriptNotice>, Rc<[Slot]>);
+
 thread_local! {
-    static PLACED: RefCell<Option<(Placement, Rc<[Slot]>)>> = const { RefCell::new(None) };
+    static PLACED: RefCell<Option<Placed>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -98,7 +99,6 @@ pub(super) fn slots(
     let placement = Placement {
         session: session.into(),
         list,
-        count: records.len(),
         floor: floor.map(f64::to_bits),
         created: messages.iter().map(|message| message.created).collect(),
     };
@@ -114,8 +114,9 @@ pub(super) fn slots(
         }
     });
     PLACED.with_borrow_mut(|placed| {
-        if let Some((held, slots)) = placed
+        if let Some((held, placed_records, slots)) = placed
             && *held == placement
+            && placed_records == records
         {
             return slots.clone();
         }
@@ -130,7 +131,7 @@ pub(super) fn slots(
                 })
             })
             .collect();
-        *placed = Some((placement, slots.clone()));
+        *placed = Some((placement, records.to_vec(), slots.clone()));
         slots
     })
 }
@@ -1150,6 +1151,32 @@ mod tests {
             .collect();
         assert_eq!(groups, [vec![], vec!["post"], vec![]]);
         assert_eq!(window_floor(&[step], true), Some(600.0));
+    }
+
+    #[gpui::test]
+    fn a_receipt_that_changes_in_place_is_drawn_again(cx: &mut TestAppContext) {
+        let records = |subject: &str| {
+            vec![
+                json!({"type":"session.cue.detected","id":"evt_cue","created":1,"data":{"cueID":"cue","kind":"path","subject":subject}}),
+                json!({"type":"session.recall.recorded","id":"recall_path","created":2,"data":{"key":"recall_path","trigger":"cue","cueID":"cue","methods":["exact"],"outcome":"injected","items":[{"kind":"memory","id":"facts/writer","stage":"injected","method":"exact","reason":"path","source":{"id":"facts/writer","revision":"r1"}}],"elapsedMs":3,"injectedTokens":12}}),
+            ]
+        };
+        let (view, cx) = mount(cx, conversation(vec![], records("apps/before.rs")));
+        cx.simulate_resize(size(px(600.), px(1000.)));
+        let header = cx.debug_bounds("recall-summary").unwrap();
+        cx.simulate_click(header.center(), Default::default());
+        assert!(
+            cx.debug_bounds("recall-detail-file path · apps/before.rs")
+                .is_some()
+        );
+        show(&view, cx, |state| {
+            *state = conversation(vec![], records("apps/after.rs"))
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("recall-detail-file path · apps/after.rs")
+                .is_some()
+        );
     }
 
     #[gpui::test]

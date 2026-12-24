@@ -924,6 +924,7 @@ async fn run_client_loop<H, T>(
     H: ClientHandler,
     T: Transport,
 {
+    let outbound_rx = crate::exec::Drained::new(outbound_rx);
     type PendingMap = HashMap<RequestId, oneshot::Sender<Result<Value, ServiceError>>>;
     let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
     let server_requests: Arc<Mutex<HashMap<RequestId, CancellationToken>>> =
@@ -1113,7 +1114,7 @@ async fn run_client_loop<H, T>(
     }
 
     closed.store(true, Ordering::Release);
-    outbound_rx.close();
+    drop(outbound_rx);
     for (_, token) in server_requests
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1129,4 +1130,84 @@ async fn run_client_loop<H, T>(
         .clear();
     let _ = transport.close().await;
     send_tasks.abort_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Unused;
+    impl ClientHandler for Unused {
+        async fn handle_request(
+            &self,
+            _: JsonRpcRequest,
+            _: CancellationToken,
+        ) -> Result<Value, ErrorData> {
+            unreachable!("nothing is received")
+        }
+        async fn handle_notification(&self, _: JsonRpcNotification) {
+            unreachable!("nothing is received")
+        }
+        fn client_config(&self) -> ClientConfig {
+            unreachable!("the loop starts after the handshake")
+        }
+    }
+
+    struct Silent(Arc<AtomicUsize>);
+    impl Transport for Silent {
+        type Error = std::io::Error;
+        fn send(
+            &mut self,
+            _: JsonRpcMessage,
+        ) -> impl Future<Output = Result<(), std::io::Error>> + Send + 'static {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(()))
+        }
+        async fn receive(&mut self) -> Option<JsonRpcMessage> {
+            std::future::pending().await
+        }
+        async fn close(&mut self) -> Result<(), std::io::Error> {
+            Ok(())
+        }
+    }
+
+    #[compio::test]
+    async fn a_request_and_a_notification_queued_as_the_client_loop_ends_are_answered() {
+        let (outbound_tx, outbound_rx) = async_channel::bounded::<Outbound>(4);
+        let closed = Arc::new(AtomicBool::new(false));
+        let peer = ClientPeer::new(
+            outbound_tx.clone(),
+            Arc::new(AtomicU64::new(0)),
+            closed.clone(),
+        );
+        let request = peer
+            .send_cancellable_request("tools/call", None, false, None)
+            .await
+            .unwrap();
+        let mut notification = std::pin::pin!(peer.send_cancelled(RequestId::Number(7), None));
+        assert!(notification.as_mut().now_or_never().is_none());
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        shutdown.send(()).unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        run_client_loop(
+            Arc::new(Unused),
+            Silent(sent.clone()),
+            peer.clone(),
+            outbound_tx,
+            outbound_rx,
+            closed,
+            shutdown_rx,
+        )
+        .await;
+        let response = crate::exec::timeout(Duration::from_secs(5), request.await_response())
+            .await
+            .expect("a request queued as the loop ended waited forever");
+        assert!(matches!(response, Err(ServiceError::TransportClosed)));
+        let acknowledged = crate::exec::timeout(Duration::from_secs(5), notification)
+            .await
+            .expect("a notification queued as the loop ended waited forever");
+        assert!(matches!(acknowledged, Err(ServiceError::TransportClosed)));
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+    }
 }

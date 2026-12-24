@@ -1,10 +1,28 @@
 use super::Factory;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+};
 use ycoding_core::{
     extension::SessionServices,
+    resources::config::Entry,
     session::{run_coordinator, runner},
     ycoding_schema::location,
 };
+
+fn changed_source(current: &[Entry], composed: &[Entry]) -> Option<PathBuf> {
+    current
+        .iter()
+        .filter(|entry| !composed.contains(entry))
+        .chain(composed.iter().filter(|entry| !current.contains(entry)))
+        .find_map(|entry| match entry {
+            Entry::Document { path, .. } => path.clone(),
+            Entry::Directory(path)
+            | Entry::File(path)
+            | Entry::AgentsDirectory(path)
+            | Entry::ClaudeDirectory(path) => Some(path.clone()),
+        })
+}
 
 pub(super) struct ScopeView {
     location: location::Ref,
@@ -174,8 +192,15 @@ impl Factory {
                         configuration_error("Location configuration could not be read")
                     })?;
                     if configuration.entries != composed.configuration.entries {
+                        let cause = crate::locations::ReloadCause {
+                            name: "configuration_changed_before_step",
+                            file: changed_source(
+                                &configuration.entries,
+                                &composed.configuration.entries,
+                            ),
+                        };
                         locations
-                            .reload_generation(&info, composed.generation)
+                            .reload_changed_generation(&info, composed.generation, cause)
                             .map_err(|_| {
                                 configuration_error("Location configuration could not be reloaded")
                             })?;

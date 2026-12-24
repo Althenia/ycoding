@@ -14,7 +14,7 @@ use std::{
     ops::Bound,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering as AtomicOrdering},
     },
 };
 use ycoding_schema::{LosslessString, session, session_review};
@@ -1883,8 +1883,18 @@ impl Drop for DegradationObservation {
     }
 }
 
+pub struct FactHold(Arc<AtomicI64>);
+
+impl FactHold {
+    pub fn set(&self, sequence: Option<i64>) {
+        self.0
+            .store(sequence.unwrap_or(i64::MAX), AtomicOrdering::Release);
+    }
+}
+
 pub struct SessionIndex {
     client: WeakClient,
+    fact_holds: Mutex<Vec<Weak<AtomicI64>>>,
     support: CatalogSupport,
     boot_epoch: u64,
     current: ArcSwapOption<SessionIndexSnapshot>,
@@ -1934,6 +1944,7 @@ impl SessionIndex {
         let support = CatalogSupport::from_client(client);
         let index = Arc::new(Self {
             client: client.downgrade(),
+            fact_holds: Mutex::default(),
             support,
             boot_epoch: next_boot_epoch(),
             current: ArcSwapOption::empty(),
@@ -2236,10 +2247,34 @@ impl SessionIndex {
     }
 
     pub fn retirement_hold(&self, client: &Client) -> Result<Option<i64>, Error> {
-        if !journal::supported(client) {
-            return Ok(None);
-        }
-        journal::position(&client.snapshot()?).map(Some)
+        let journal = if journal::supported(client) {
+            Some(journal::position(&client.snapshot()?)?)
+        } else {
+            None
+        };
+        Ok(self.reader_hold().into_iter().chain(journal).min())
+    }
+
+    pub fn hold_facts(&self) -> FactHold {
+        let hold = Arc::new(AtomicI64::new(i64::MAX));
+        let mut holds = self
+            .fact_holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        holds.retain(|held| held.strong_count() > 0);
+        holds.push(Arc::downgrade(&hold));
+        FactHold(hold)
+    }
+
+    fn reader_hold(&self) -> Option<i64> {
+        self.fact_holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|held| held.load(AtomicOrdering::Acquire))
+            .filter(|sequence| *sequence != i64::MAX)
+            .min()
     }
 
     fn apply_journal_entry_locked(

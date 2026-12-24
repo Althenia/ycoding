@@ -152,6 +152,7 @@ enum Behavior {
     Timeout,
     NativeError,
     MismatchedAction,
+    HeldShutdown,
 }
 
 #[cfg(unix)]
@@ -161,6 +162,8 @@ struct ServiceLauncher {
     messages: Mutex<Vec<serde_json::Value>>,
     tasks: Mutex<Vec<ycoding_core::exec::TaskHandle<()>>>,
     behavior: Behavior,
+    stopping: (async_channel::Sender<()>, async_channel::Receiver<()>),
+    release: (async_channel::Sender<()>, async_channel::Receiver<()>),
 }
 
 #[cfg(unix)]
@@ -172,6 +175,8 @@ impl ServiceLauncher {
             messages: Mutex::new(vec![]),
             tasks: Mutex::new(vec![]),
             behavior,
+            stopping: async_channel::bounded(1),
+            release: async_channel::bounded(1),
         }
     }
 
@@ -245,7 +250,14 @@ impl Launcher for ServiceLaunch {
                                 assert_eq!(message["params"], json!({"clientApiVersion":1}));
                                 json!({"serverApiVersion":if behavior == Behavior::Version { 2 } else { 1 }})
                             }
-                            "shutdown" => { assert_eq!(message["params"], json!({})); json!("ok") }
+                            "shutdown" => {
+                                assert_eq!(message["params"], json!({}));
+                                if behavior == Behavior::HeldShutdown {
+                                    fixture.stopping.0.try_send(()).unwrap();
+                                    fixture.release.1.recv().await.unwrap();
+                                }
+                                json!("ok")
+                            }
                             "request" => {
                                 let request = message["params"]["request"].clone();
                                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
@@ -626,4 +638,32 @@ fn fuse_record_geometry_and_media_identity_match_the_ts_vectors() {
     assert!(electron::content_point(bounds, content, 0.5, 20., 5.).is_err());
     assert!(electron::media_source_window("window:73:0", 73));
     assert!(!electron::media_source_window("window:73:1", 73));
+}
+
+#[compio::test]
+#[cfg(unix)]
+async fn a_call_queued_behind_the_helper_stop_is_answered() {
+    use futures_util::FutureExt;
+    let launcher = Arc::new(ServiceLauncher::new(Behavior::HeldShutdown));
+    let client = service_client(launcher.clone(), Duration::from_secs(5));
+    let inspect = || Request::inspect(owner(), target()).unwrap();
+    let mut first = std::pin::pin!(client.invoke(inspect()));
+    assert!(first.as_mut().now_or_never().is_none());
+    let mut stop = std::pin::pin!(client.shutdown());
+    assert!(stop.as_mut().now_or_never().is_none());
+    first.await.unwrap();
+    let mut late = std::pin::pin!(client.invoke(inspect()));
+    assert!(late.as_mut().now_or_never().is_none());
+    assert!(stop.as_mut().now_or_never().is_none());
+    launcher.stopping.1.recv().await.unwrap();
+    launcher.release.0.send(()).await.unwrap();
+    let error = ycoding_core::exec::timeout(Duration::from_secs(5), late)
+        .await
+        .expect("a call queued behind the helper stop waited forever")
+        .unwrap_err();
+    assert_eq!(error.code, Code::UnknownOutcome);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    stop.await.unwrap();
+    assert_eq!(launcher.requests.lock().unwrap().len(), 1);
+    launcher.join().await;
 }

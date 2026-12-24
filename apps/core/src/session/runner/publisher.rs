@@ -54,10 +54,10 @@ impl Invocations {
                 .finish(),
             now,
         )?;
-        self.store
-            .client
-            .submit(move |tx| crate::session::projector::append_invocation(tx, &event))?
-            .await?;
+        crate::session::projector::closing_write(&self.store.client, move |tx| {
+            crate::session::projector::append_invocation(tx, &event)
+        })
+        .await?;
         Ok(())
     }
 
@@ -263,7 +263,7 @@ impl Publisher {
         let assistant = self.assistant.as_lossless().clone();
         let written_chunks = slices.len() as u64;
         let written_bytes = dirty.len();
-        let outcome = self
+        let written = self
             .store
             .client
             .submit(move |tx| {
@@ -290,7 +290,11 @@ impl Publisher {
                 }
                 Ok(draft::AppendOutcome::Written)
             })?
-            .await?;
+            .await;
+        let outcome = match written {
+            Err(ycoding_store::Error::DiskFull) => draft::AppendOutcome::Skipped,
+            written => written?,
+        };
         if let Some(fragment) = self.text.as_mut() {
             match outcome {
                 draft::AppendOutcome::Written => {
@@ -366,12 +370,13 @@ impl Publisher {
         fields: JsonValue,
         now: i64,
     ) -> Outcome {
-        self.queue
-            .submit(
-                &self.store,
-                event(&self.session, assistant, kind, fields, now)?,
-            )
-            .await
+        let event = event(&self.session, assistant, kind, fields, now)?;
+        if self.store.client.low_on_space() {
+            self.queue.settle().await?;
+            self.store.publish_closing(event).await?;
+            return Ok(());
+        }
+        self.queue.submit(&self.store, event).await
     }
     pub(super) async fn settle(&self) -> Outcome {
         self.queue.settle().await
@@ -962,7 +967,6 @@ impl Publisher {
                 "Text end identity changed",
             ));
         }
-        self.live_draft.clear();
         let text = fragment.full_text();
         let phase = phase(fragment.state.as_ref());
         self.assistant_text |= phase.as_ref().and_then(LosslessString::as_str)
@@ -980,7 +984,9 @@ impl Publisher {
                 .finish(),
             now,
         )
-        .await
+        .await?;
+        self.live_draft.clear();
+        Ok(())
     }
     async fn end_reasoning(&mut self, id: Option<&LosslessString>, now: i64) -> Outcome {
         let Some(fragment) = self.reasoning.take() else {
@@ -1144,19 +1150,20 @@ pub(super) async fn flush_live_draft(
     }
     let text = active.full_text();
     if !text.is_empty() {
-        super::publish(
-            store,
-            session,
-            Some(assistant),
-            "session.text.ended",
-            ObjectEncoder::new()
-                .field("ordinal", &(active.ordinal as f64))
-                .field("text", &text)
-                .optional("phase", &active.phase)
-                .finish(),
-            now,
-        )
-        .await?;
+        let fields = ObjectEncoder::new()
+            .field("ordinal", &(active.ordinal as f64))
+            .field("text", &text)
+            .optional("phase", &active.phase)
+            .finish();
+        store
+            .publish_closing(super::event(
+                session,
+                Some(assistant),
+                "session.text.ended",
+                fields,
+                now,
+            )?)
+            .await?;
     }
     Ok(())
 }

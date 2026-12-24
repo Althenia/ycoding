@@ -50,6 +50,20 @@ function connectedStore(
   return { store, handlers, requests }
 }
 
+const recallsRead = (store: ReturnType<typeof connectedStore>["store"]) => new Promise<void>((resolve) => {
+  if (store.state().view?.recall?.whole) return resolve()
+  const stop = store.subscribe(() => {
+    if (!store.state().view?.recall?.whole) return
+    stop()
+    resolve()
+  })
+})
+
+async function openSession(store: ReturnType<typeof connectedStore>["store"]) {
+  await store.selectSession("ses_a")
+  await recallsRead(store)
+}
+
 const todo = (content: string) => ({ type: "todo.updated", data: { sessionID: "ses_a", todos: [{ content, status: "pending", priority: "high" }] } })
 
 test("a connected workspace coalesces project reads with inventory bursts and retains the trailing refresh", async () => {
@@ -146,7 +160,7 @@ test("visible events share the next frame, suspended frames drain once and hidde
   const { store, handlers } = connectedStore(undefined, { schedule: clock.schedule, document: page, window })
   try {
     store.connect("dev_1")
-    await store.selectSession("ses_a")
+    await openSession(store)
     const send = (label: string) => handlers.get("dev_1")?.onEvents?.("ses_a", [todo(label)])
     const seen: string[] = []
     store.subscribe(() => {
@@ -188,7 +202,7 @@ test("a synthetic streaming burst preserves delta order with one publication and
   const { store, handlers, requests } = connectedStore()
   try {
     store.connect("dev_1")
-    await store.selectSession("ses_a")
+    await openSession(store)
     const before = requests.length
     let publications = 0
     const unsubscribe = store.subscribe(() => { publications += 1 })
@@ -211,10 +225,10 @@ test("replaced device callbacks cannot publish streamed content into the selecte
   const { store, handlers } = connectedStore()
   try {
     store.connect("dev_1")
-    await store.selectSession("ses_a")
+    await openSession(store)
     const retired = handlers.get("dev_1")
     store.connect("dev_2")
-    await store.selectSession("ses_a")
+    await openSession(store)
     let publications = 0
     const unsubscribe = store.subscribe(() => { publications += 1 })
     retired?.onEvents?.("ses_a", [todo("Retired device")])
@@ -234,7 +248,7 @@ test("one relay events batch yields one store notification", async () => {
   const { store, handlers } = connectedStore()
   try {
     store.connect("dev_1")
-    await store.selectSession("ses_a")
+    await openSession(store)
     let notifications = 0
     const unsubscribe = store.subscribe(() => { notifications += 1 })
     handlers.get("dev_1")?.onEvents?.("ses_a", [todo("First"), todo("Second"), todo("Third")])
@@ -274,6 +288,23 @@ test("a compaction settled by an events batch publishes with that batch, never b
     handlers.get("dev_1")?.onEvents?.("ses_a", [todo("First"), { type: "session.compaction.ended", data: { jobID } }])
     expect(await compacting).toBe(true)
     expect(published[0]).toEqual({ todo: "First", pending: 0 })
+    unsubscribe()
+  } finally { store.dispose() }
+})
+
+test("opening a Session publishes once more, only to mark its recalls read", async () => {
+  const { store } = connectedStore()
+  try {
+    store.connect("dev_1")
+    await store.selectSession("ses_a")
+    const opened = store.state().view!
+    expect(opened.recall).toBeUndefined()
+    let publications = 0
+    const unsubscribe = store.subscribe(() => { publications += 1 })
+    await recallsRead(store)
+    for (let turn = 0; turn < 8; turn++) await new Promise((resolve) => setImmediate(resolve))
+    expect(publications).toBe(1)
+    expect(store.state().view).toEqual({ ...opened, recall: { whole: true, cues: {}, entries: [] } })
     unsubscribe()
   } finally { store.dispose() }
 })

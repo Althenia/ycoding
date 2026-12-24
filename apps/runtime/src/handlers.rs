@@ -1272,6 +1272,7 @@ pub(crate) fn store_failure(error: Error, id: &session::Id) -> Failure {
         Error::StorageBudgetExceeded => {
             Failure::Unavailable("Session store storage budget exceeded".into())
         }
+        Error::DiskFull => disk_full(Error::DiskFull.to_string()),
         Error::Closed => Failure::Unavailable("Session store is closed".into()),
         Error::WriterFenced => Failure::Unavailable("Session store writer is fenced".into()),
         Error::WriterPanicked => Failure::Unavailable("Session store writer panicked".into()),
@@ -1282,8 +1283,20 @@ pub(crate) fn store_failure(error: Error, id: &session::Id) -> Failure {
     }
 }
 
+pub(crate) fn disk_full(message: String) -> Failure {
+    Failure::InvalidRequest {
+        kind: "disk-full",
+        message,
+    }
+}
+
 pub(crate) fn prompt_failure(error: run_coordinator::Error) -> Failure {
     match error {
+        run_coordinator::Error::Runner(error)
+            if error.r#type.as_str() == Some(run_coordinator::DISK_FULL) =>
+        {
+            disk_full(Error::DiskFull.to_string())
+        }
         run_coordinator::Error::Store(store) => match store.as_ref() {
             Error::Domain {
                 kind: "input_identity",

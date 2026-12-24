@@ -1,3 +1,4 @@
+import { interactionWatched } from "./management-pages-model"
 import { describe, expect, test } from "bun:test"
 import { createRoot, createSignal } from "solid-js"
 import { remoteOperations, type ProviderAuthInfo, type RemoteDeviceInfo } from "@ycoding-ai/remote"
@@ -316,4 +317,14 @@ describe("management pages model", () => {
     expect(remoteOperations).toContain("session.skill")
     expect<readonly string[]>(remoteOperations.filter(operation => /^(credential\.|mcp\.(?!app\.)|skill\.|plugin\.)/.test(operation))).toEqual(["mcp.list", "mcp.add", "mcp.connect", "mcp.disconnect"])
   })
+})
+
+test("the selected Session's interaction is watched while the conversation or Browser targets is open, and not otherwise", () => {
+  const watched = (conversationShown: boolean, settingsPageID: number | undefined, sessionSelected = true) =>
+    interactionWatched({ conversationShown, settingsPageID, sessionSelected })
+  expect(watched(true, undefined)).toBe(true)
+  expect(watched(false, 108)).toBe(true)
+  expect(watched(false, 107)).toBe(false)
+  expect(watched(false, undefined)).toBe(false)
+  expect(watched(false, 108, false)).toBe(false)
 })

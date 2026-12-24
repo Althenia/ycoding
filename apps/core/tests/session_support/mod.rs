@@ -77,6 +77,10 @@ pub const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<analytics::IntentTable>(),
         TableDeclaration::of::<ycoding_store::model_incident::IncidentTable>(),
         TableDeclaration::of::<ycoding_store::model_incident::GuidanceClearTable>(),
+        TableDeclaration::of::<ycoding_store::model_incident::RollupTable>(),
+        TableDeclaration::of::<ycoding_store::model_incident::BucketTable>(),
+        TableDeclaration::of::<ycoding_store::model_incident::PointTable>(),
+        TableDeclaration::of::<ycoding_store::model_incident::GuidanceRequestTable>(),
     ],
 );
 

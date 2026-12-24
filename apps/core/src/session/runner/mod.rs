@@ -55,7 +55,8 @@ use std::{
 use ycoding_ai::{llm, provider_error};
 use ycoding_schema::{
     DomainDecode, JsonObject, JsonValue, LosslessString, ObjectEncoder, event, harness::RunOutcome,
-    instruction, session, session_message, session_pending, skill as skill_schema,
+    instruction, session, session_message, session_pending, session_status_event,
+    skill as skill_schema,
 };
 use ycoding_store::analytics::operations::{self, Metric};
 
@@ -321,6 +322,11 @@ const ACP_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const ACP_PARKED: usize = 32;
 const MAX_COMPACTION_RESTARTS: usize = 8;
 const MAX_PROJECT_REPREPARES: usize = 4;
+const SPACE_NOTICE_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+const WAITING_FOR_SPACE: &str =
+    "Waiting: less than 256 MB free on this disk. Free some space to continue.";
+const LOW_SPACE_RESULT_BYTES: usize = 4 * 1024 * 1024;
+const UNSAVED_RESULT: &str = "The tool ran, but its result is too large to save with less than 256 MB free on this disk. Its effects are unknown. Inspect the current state before retrying it.";
 
 struct ToolMeasurement {
     started: std::time::Instant,
@@ -1871,8 +1877,11 @@ impl Local {
                     .store
                     .prepare_instructions(&session.id, &sources, services.clock.now())
                     .await
-                    .map_err(|_| {
-                        error("instructions", "Session instructions could not be prepared")
+                    .map_err(|cause| match cause {
+                        crate::instructions::Error::Store(
+                            cause @ ycoding_store::Error::DiskFull,
+                        ) => Error::from(cause),
+                        _ => error("instructions", "Session instructions could not be prepared"),
                     })?;
             }
             let assembly = local
@@ -4851,10 +4860,18 @@ impl Local {
                             )
                             .await?;
                         if local.0.standalone.is_none() {
-                            super::autonomy::Service::new(services.store.client.clone())
+                            match super::autonomy::Service::new(services.store.client.clone())
                                 .resolve_failure(&session.id, None)
                                 .await
-                                .map_err(|cause| error("goal.state", &cause.to_string()))?;
+                            {
+                                Ok(_)
+                                | Err(super::autonomy::Error::Store(
+                                    ycoding_store::Error::DiskFull,
+                                )) => {}
+                                Err(cause) => {
+                                    return Err(error("goal.state", &cause.to_string()));
+                                }
+                            }
                         }
                     }
                 }
@@ -5484,6 +5501,7 @@ impl Local {
                         )
                         .into());
                     }
+                    publisher.settle().await?;
                     let tools = tools.clone();
                     let store = services.store.clone();
                     let clock = services.clock.clone();
@@ -5670,19 +5688,44 @@ impl Local {
                                     None => structured,
                                 };
                                 let result_state = shell_jobs.as_ref().and_then(|jobs| react::shell_state(jobs, &session, &call.id, &structured));
+                                let success = ObjectEncoder::new()
+                                    .field("callID", &call.id)
+                                    .field("executed", &false)
+                                    .field("structured", &structured)
+                                    .field("content", &output.content)
+                                    .optional("result", &result)
+                                    .optional("resultState", &result_state)
+                                    .finish();
+                                if store.client.low_on_space()
+                                    && ycoding_schema::stringify_json(&success).len()
+                                        > LOW_SPACE_RESULT_BYTES
+                                {
+                                    return publish(
+                                        &store,
+                                        &session,
+                                        Some(&assistant),
+                                        "session.tool.failed",
+                                        ObjectEncoder::new()
+                                            .field("callID", &call.id)
+                                            .field("executed", &false)
+                                            .field(
+                                                "error",
+                                                &ycoding_schema::session_error::Error {
+                                                    r#type: "tool.execution".into(),
+                                                    message: UNSAVED_RESULT.into(),
+                                                },
+                                            )
+                                            .finish(),
+                                        clock.now(),
+                                    )
+                                    .await;
+                                }
                                 publish(
                                     &store,
                                     &session,
                                     Some(&assistant),
                                     "session.tool.success",
-                                    ObjectEncoder::new()
-                                        .field("callID", &call.id)
-                                        .field("executed", &false)
-                                        .field("structured", &structured)
-                                        .field("content", &output.content)
-                                        .optional("result", &result)
-                                        .optional("resultState", &result_state)
-                                        .finish(),
+                                    success,
                                     clock.now(),
                                 )
                                 .await?;
@@ -6160,6 +6203,11 @@ impl Local {
                 message: failure.to_string().into(),
             },
         };
+        if failure.r#type.as_str() == Some(crate::session::run_coordinator::DISK_FULL)
+            && let Some(reason) = failure.message.as_str()
+        {
+            work.live_draft.show_unsaved(format!("\n\n{reason}").into());
+        }
         publisher::flush_live_draft(
             &services.store,
             &services.events,
@@ -6208,6 +6256,144 @@ impl Local {
             services.clock.now(),
         )
         .await
+    }
+
+    async fn report_space_wait<T>(&self, id: &session::Id, turn: impl Future<Output = T>) -> T {
+        let client = &self.0.services.store.client;
+        let mut turn = std::pin::pin!(turn);
+        let mut shown = false;
+        let mut location = None;
+        loop {
+            let tick = std::pin::pin!(crate::exec::sleep(SPACE_NOTICE_TICK));
+            let done = match futures_util::future::select(turn.as_mut(), tick).await {
+                futures_util::future::Either::Left((done, _)) => Some(done),
+                futures_util::future::Either::Right(_) => None,
+            };
+            let waiting = done.is_none() && client.waiting_for_space();
+            if waiting || shown {
+                if location.is_none() {
+                    location = self
+                        .0
+                        .services
+                        .store
+                        .get_async(id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|info| info.location);
+                }
+                shown = waiting;
+                let status = if waiting {
+                    session_status_event::Info::Retry(Box::new(session_status_event::RetryInfo {
+                        attempt: compaction::non_negative(0),
+                        message: WAITING_FOR_SPACE.into(),
+                        action: None,
+                        next: compaction::non_negative(self.0.services.clock.now()),
+                    }))
+                } else {
+                    session_status_event::Info::Busy
+                };
+                let data = crate::event_feed::Data::SessionStatus(Box::new(
+                    session_status_event::StatusData {
+                        session_id: id.clone(),
+                        status,
+                    },
+                ));
+                if let Err(cause) = self.0.services.events.emit(data, location.clone()) {
+                    tracing::warn!(error = %cause, "Failed to publish the wait for disk space");
+                }
+            }
+            if let Some(done) = done {
+                return done;
+            }
+        }
+    }
+
+    async fn record_disk_full_ending(
+        &self,
+        id: &session::Id,
+        failure: &ycoding_schema::session_error::Error,
+    ) -> Outcome {
+        let services = &self.0.services;
+        let session = id.clone();
+        let (last, previous) = self
+            .off_reactor(move |local| {
+                let store = &local.0.services.store;
+                Ok((
+                    store.recent(&session, 1)?.pop(),
+                    store.latest(&session, "assistant")?,
+                ))
+            })
+            .await?;
+        if let Some(session_message::Info::Assistant(last)) = &last
+            && last
+                .error
+                .as_ref()
+                .is_some_and(|said| said.r#type == failure.r#type)
+        {
+            return Ok(());
+        }
+        let (agent, model) = match previous {
+            Some(session_message::Info::Assistant(previous)) => (previous.agent, previous.model),
+            _ => {
+                let session = id.clone();
+                let Some((info, saved)) = self
+                    .off_reactor(move |local| {
+                        let services = &local.0.services;
+                        let saved = services
+                            .credentials
+                            .all()
+                            .map_err(|_| error("provider.auth", "Credentials could not be read"))?;
+                        Ok(services.store.get(&session)?.map(|info| (info, saved)))
+                    })
+                    .await?
+                else {
+                    return Ok(());
+                };
+                let agents = services.agents.snapshot();
+                let Some(agent) = agents.resolve(info.agent.as_ref()) else {
+                    return Ok(());
+                };
+                let Some(model) = info
+                    .model
+                    .clone()
+                    .or_else(|| agent.model.clone())
+                    .or_else(|| services.models.catalog().default_selection(&saved))
+                else {
+                    return Ok(());
+                };
+                (agent.id.clone(), model)
+            }
+        };
+        let assistant = session_message::Id::from_event(&projector::random_event_id()?);
+        let now = services.clock.now();
+        let step = [
+            event(
+                id,
+                Some(&assistant),
+                "session.step.started",
+                ObjectEncoder::new()
+                    .field("agent", &agent)
+                    .field("model", &model)
+                    .finish(),
+                now,
+            )?,
+            event(
+                id,
+                Some(&assistant),
+                "session.step.failed",
+                ObjectEncoder::new().field("error", failure).finish(),
+                now,
+            )?,
+        ];
+        projector::closing_write(&services.store.client, move |tx| {
+            for event in &step {
+                projector::append(tx, event)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
     }
 
     async fn snapshot_end(&self, work: &Work, fields: ObjectEncoder) -> ObjectEncoder {
@@ -6684,7 +6870,25 @@ impl execution::Runner for Local {
         let local = self.clone();
         Box::pin(async move {
             let id = request.session_id.clone();
-            let outcome = local.run(request).await;
+            let turn = async {
+                let outcome = local.run(request).await;
+                let disk_full = match &outcome {
+                    Err(Error::Runner(failure))
+                        if failure.r#type.as_str()
+                            == Some(crate::session::run_coordinator::DISK_FULL) =>
+                    {
+                        Some(failure.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(failure) = disk_full
+                    && let Err(cause) = local.record_disk_full_ending(&id, &failure).await
+                {
+                    tracing::error!(error = %cause, "Failed to record why a full disk ended the turn");
+                }
+                outcome
+            };
+            let outcome = local.report_space_wait(&id, turn).await;
             if outcome.is_ok() {
                 local.wait_title(&id).await;
             }

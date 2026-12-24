@@ -49,4 +49,4 @@ bun run lint
 python3 ~/.agents/skills/daedalus/scripts/design_md.py lint extensions/chrome/DESIGN.md --strict
 ```
 
-The first command is the CI set ([`test.yml`](../../.github/workflows/test.yml)); `bun run test:extension` runs every file in this folder. `test/fonts.test.js` imports `packages/cli/script/generate-extension-fonts`, which this checkout lacks, so it cannot run here. The test paths in `DESIGN.md` that name `packages/server` and `packages/cli` do not exist either; native tab-strip pixels, the debugger infobar and native Cancel stay manual Chrome checks.
+The first command is the CI set ([`test.yml`](../../.github/workflows/test.yml)); `bun run test:extension` runs every file in this folder. `fonts.js` and the font block in `popup.css` are generated from `assets/brand/fonts` with `bun script/extension-fonts.ts`; `test/fonts.test.js` fails when they drift. The test paths in `DESIGN.md` that name `packages/server` and `packages/cli` do not exist either; native tab-strip pixels, the debugger infobar and native Cancel stay manual Chrome checks.

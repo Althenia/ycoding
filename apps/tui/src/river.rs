@@ -736,7 +736,14 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
         if row_at == 0 && item > 0 {
             canvas.text(x, node - 1, split, &"┄".repeat(room), SEPARATOR, false);
             if units[unit_at - 1].compacted {
-                canvas.text(label, node - 1, split, " context compacted ", LABEL, false);
+                canvas.text(
+                    label,
+                    node - 1,
+                    split,
+                    " conversation compacted ",
+                    LABEL,
+                    false,
+                );
             }
         } else if rhythm == 2 && row_at > 0 {
             for lane in std::iter::once(0).chain(through(row)) {

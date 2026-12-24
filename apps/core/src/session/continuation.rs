@@ -89,6 +89,7 @@ impl Fingerprint {
     }
 }
 
+#[derive(Clone)]
 pub struct State {
     pub fingerprint: Fingerprint,
     pub response_id: LosslessString,

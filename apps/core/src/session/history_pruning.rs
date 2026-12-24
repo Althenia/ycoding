@@ -573,7 +573,7 @@ impl Service {
             let ready = *backup_ready;
             let batch = self
                 .client
-                .submit_background(move |tx| {
+                .submit_reclaim(move |tx| {
                     if !eligible(tx, &target, &active())? {
                         return Ok(None);
                     }
@@ -1271,7 +1271,7 @@ pub async fn sweep_retired_attachments(
     for chunk in unlinked.chunks(RETIREMENT_DELETE_CHUNK) {
         let chunk = chunk.to_vec();
         client
-            .submit_background(move |tx| {
+            .submit_reclaim(move |tx| {
                 for digest in chunk {
                     tx.delete::<AttachmentRetirementTable>(&key(&digest.into()))?;
                 }
@@ -1282,7 +1282,7 @@ pub async fn sweep_retired_attachments(
     for chunk in live.chunks(RETIREMENT_DELETE_CHUNK) {
         let chunk = chunk.to_vec();
         client
-            .submit_background(move |tx| {
+            .submit_reclaim(move |tx| {
                 for (digest, witness) in chunk {
                     if witness_still_references(tx, &witness, &digest)? {
                         tx.delete::<AttachmentRetirementTable>(&key(&digest.into()))?;

@@ -43,6 +43,7 @@ impl PruningError {
                 StoreError::QueueFull => "storage request queue full",
                 StoreError::SnapshotLimit => "storage snapshot limit reached",
                 StoreError::StorageBudgetExceeded => "storage budget exhausted",
+                StoreError::DiskFull => "less than 256 MB free on this disk",
                 StoreError::Domain {
                     kind: "transaction_work_limit",
                     ..
@@ -408,13 +409,10 @@ async fn purge_pending(store: &Client) -> Result<(), PruningError> {
         return Ok(());
     }
     let handle = store.analytics().map_err(PruningError::Analytics)?;
-    crate::exec::spawn_blocking(move || {
-        while handle.maintain()? == ycoding_store::analytics::Maintenance::Pending {}
-        Ok(())
-    })
-    .await
-    .map_err(PruningError::Worker)?
-    .map_err(PruningError::Analytics)
+    crate::exec::spawn_blocking(move || handle.purge())
+        .await
+        .map_err(PruningError::Worker)?
+        .map_err(PruningError::Analytics)
 }
 pub fn derived_engine_unavailable(error: &ycoding_store::analytics::Error) -> bool {
     use ycoding_store::analytics::Error;

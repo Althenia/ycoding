@@ -37,6 +37,8 @@ On Web, a failed, unavailable, or malformed `session.usageReport` read classifie
 
 YCoding admits a prompt in one store transaction that appends the durable event `session.input.admitted`, inserts the `session_pending` row and inserts a `session_admission_receipt` row before any model work starts.[^arch-doc] Reusing an input ID returns the first admission, and reuse across YCoding Sessions or input kinds is a conflict.[^arch-doc] A YCoding request that sets `resume: false` admits the input without waking execution.[^arch-doc]
 
+With less than 256 MiB free on the Store's volume, admission is refused with `InvalidRequestError` kind `disk-full` and `Not sent: …`; a run already going records what its current Step produced, stops before the next one with `Stopped: …`, and the runtime keeps serving.[^spec-v2]
+
 ## Execution Ownership
 
 `Execution::wake` hands a YCoding Session to the run coordinator, which keeps one drain entry per Session ID and pins that Session deterministically onto one `compio` core in `CorePool` by FNV-1a Session-ID hash (`apps/core/src/exec.rs`), so that a second wake for a running Session sets a pending-wake flag while different Sessions drain concurrently across cores.[^arch-doc] YCoding Session execution ownership is process-local, and every runtime that opens a store file takes its lock file so a second runtime cannot open the same store.[^arch-doc]

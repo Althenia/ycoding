@@ -87,7 +87,7 @@ impl Service {
             }
             let settled = self
                 .client
-                .submit(move |tx| {
+                .submit_closing(move |tx| {
                     let lifecycle = latest(tx, &aggregate_id, LIFECYCLE_TYPES)?;
                     let Some(lifecycle) = lifecycle.filter(|event| {
                         event.seq == seq

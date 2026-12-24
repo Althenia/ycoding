@@ -109,7 +109,7 @@ pub(super) fn run(
                 }
                 let updates_storage = matches!(
                     &operation,
-                    Operation::Wake | Operation::Rebuild | Operation::Purge | Operation::Report(..)
+                    Operation::Wake | Operation::Rebuild | Operation::Report(..)
                 );
                 let result = serve(
                     &mut worker,
@@ -252,6 +252,22 @@ struct CopyCursor {
     after: Option<Vec<u8>>,
 }
 
+impl CopyCursor {
+    fn passed(&self, sources: &[Source], intent: &Intent) -> bool {
+        sources
+            .iter()
+            .position(|source| source.name == intent.source)
+            .is_none_or(|index| {
+                index < self.source
+                    || index == self.source
+                        && self
+                            .after
+                            .as_ref()
+                            .is_some_and(|after| intent.identity <= *after)
+            })
+    }
+}
+
 struct CopyWindow {
     cursor: CopyCursor,
     slices: usize,
@@ -368,10 +384,17 @@ impl Progress {
                 write_checkpoint(&self.connection, &self.captured, schema)?;
             }
             cancellation.check(deadline)?;
+            self.commit()?;
+        }
+        Ok(complete)
+    }
+
+    fn commit(&mut self) -> Result<(), Error> {
+        if self.pending.is_some() {
             self.connection.execute_batch("COMMIT")?;
             self.committed = self.pending.take().ok_or(Error::Invalid)?.cursor;
         }
-        Ok(complete)
+        Ok(())
     }
 }
 
@@ -459,11 +482,6 @@ impl Worker {
             }
             Operation::Rebuild => {
                 self.rebuild(cancellation, deadline)?;
-                Ok(Vec::new())
-            }
-            Operation::Purge => {
-                self.rebuild(cancellation, deadline)?;
-                self.finish_purge(cancellation, deadline)?;
                 Ok(Vec::new())
             }
             Operation::Report(captured, queries) => {
@@ -807,6 +825,14 @@ impl Worker {
             .progress
             .as_ref()
             .is_some_and(|progress| progress.resumable(&current, metadata));
+        if !resumable && let Some(progress) = &self.progress {
+            tracing::warn!(
+                invalidated = !current.valid,
+                privacy_moved = current.privacy != progress.captured.privacy,
+                queued = current.intents,
+                "analytics rebuild restarted"
+            );
+        }
         if !resumable
             && self.exhausted.as_ref().is_some_and(|failed| {
                 current.rebuilding
@@ -822,6 +848,7 @@ impl Worker {
                 self.start_rebuild(cancellation, deadline)?;
             }
             if !self.copy_slice(cancellation, deadline, yield_at)? {
+                self.drain_intents(cancellation, deadline)?;
                 return Ok(None);
             }
             self.activate(cancellation, deadline).map(Some)
@@ -943,6 +970,59 @@ impl Worker {
         result
     }
 
+    fn drain_intents(
+        &mut self,
+        cancellation: &Cancellation,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        let waiting = self.read_state()?;
+        if waiting.intents < super::INTENT_LIMIT / 2 && waiting.bytes < super::INTENT_BYTES / 2 {
+            return Ok(());
+        }
+        let progress = self.progress.as_mut().ok_or(Error::Unavailable)?;
+        cancellation.enter(Phase::RebuildCommit, None, deadline)?;
+        if let Err(error) = progress.commit() {
+            self.progress = None;
+            return Err(error);
+        }
+        cancellation.enter(Phase::ActivationRead, None, deadline)?;
+        let snapshot = self.store.snapshot()?;
+        let current = snapshot.get::<DeliveryTable>(&[])?.ok_or(Error::Invalid)?;
+        if !progress.resumable(&current, self.store.metadata()) {
+            return Ok(());
+        }
+        let intents = snapshot.scan::<IntentTable>(
+            Bound::Unbounded,
+            Bound::Unbounded,
+            super::INTENT_LIMIT + 1,
+        )?;
+        if !complete_boundary(&current, &intents)? {
+            return Err(Error::Invalid);
+        }
+        drop(snapshot);
+        let passed = intents
+            .iter()
+            .filter(|intent| progress.committed.passed(self.sources, intent))
+            .cloned()
+            .collect::<Vec<_>>();
+        cancellation.enter(Phase::ActivationApply, None, deadline)?;
+        apply(
+            &mut progress.connection,
+            &self.store,
+            &passed,
+            self.sources,
+            &current,
+            &self.schema,
+            (cancellation, deadline),
+        )?;
+        progress.captured.order = current.order;
+        cancellation.enter(Phase::ActivationAcknowledge, None, deadline)?;
+        match acknowledge(&self.store, &current, intents, false, deadline) {
+            Err(Error::Invalid) => Ok(()),
+            result => result,
+        }
+    }
+
     fn activate(
         &mut self,
         cancellation: &Cancellation,
@@ -954,63 +1034,60 @@ impl Worker {
             .ok_or(Error::Unavailable)?
             .captured
             .generation;
-        loop {
-            cancellation.enter(Phase::ActivationRead, None, deadline)?;
-            let snapshot = self.store.snapshot()?;
-            let current = snapshot.get::<DeliveryTable>(&[])?.ok_or(Error::Invalid)?;
-            if !current.valid
-                || current.generation != generation
-                || !current.matches(self.store.metadata())
-            {
-                return Err(Error::Invalid);
-            }
-            let intents = snapshot.scan::<IntentTable>(
-                Bound::Unbounded,
-                Bound::Unbounded,
-                super::INTENT_LIMIT + 1,
-            )?;
-            if !complete_boundary(&current, &intents)? {
-                return Err(Error::Invalid);
-            }
-            drop(snapshot);
-            let progress = self.progress.as_mut().ok_or(Error::Unavailable)?;
-            let native = checkpoint(&progress.connection)?;
-            if !native.matches(&current, &self.schema) || native.order > current.order {
-                return Err(Error::Invalid);
-            }
-            if native.order < current.order {
-                if !intents.iter().any(|intent| intent.order == current.order) {
-                    return Err(Error::Invalid);
-                }
-                cancellation.enter(Phase::ActivationApply, None, deadline)?;
-                apply(
-                    &mut progress.connection,
-                    &self.store,
-                    &intents,
-                    self.sources,
-                    &current,
-                    &self.schema,
-                    (cancellation, deadline),
-                )?;
-            }
-            cancellation.enter(Phase::ActivationCheckpoint, None, deadline)?;
-            #[cfg(test)]
-            tests::arm_checkpoint_crash(true);
-            let checkpoint = progress.connection.execute_batch("CHECKPOINT");
-            #[cfg(test)]
-            tests::arm_checkpoint_crash(false);
-            checkpoint?;
-            cancellation.enter(Phase::ActivationAcknowledge, None, deadline)?;
-            if acknowledge(&self.store, &current, intents, true, deadline)? {
-                let progress = self.progress.take().ok_or(Error::Unavailable)?;
-                self.connection = Some(progress.connection);
-                self.generation = Some(generation);
-                cancellation.enter(Phase::RebuildCleanup, None, deadline)?;
-                cleanup(&self.root, Some(&filename(&current)))?;
-                cancellation.enter(Phase::DeliveryRead, None, deadline)?;
-                return self.read_state();
-            }
+        cancellation.enter(Phase::ActivationRead, None, deadline)?;
+        let snapshot = self.store.snapshot()?;
+        let current = snapshot.get::<DeliveryTable>(&[])?.ok_or(Error::Invalid)?;
+        if !current.valid
+            || current.generation != generation
+            || !current.matches(self.store.metadata())
+        {
+            return Err(Error::Invalid);
         }
+        let intents = snapshot.scan::<IntentTable>(
+            Bound::Unbounded,
+            Bound::Unbounded,
+            super::INTENT_LIMIT + 1,
+        )?;
+        if !complete_boundary(&current, &intents)? {
+            return Err(Error::Invalid);
+        }
+        drop(snapshot);
+        let progress = self.progress.as_mut().ok_or(Error::Unavailable)?;
+        let native = checkpoint(&progress.connection)?;
+        if !native.matches(&current, &self.schema) || native.order > current.order {
+            return Err(Error::Invalid);
+        }
+        if native.order < current.order {
+            if !intents.iter().any(|intent| intent.order == current.order) {
+                return Err(Error::Invalid);
+            }
+            cancellation.enter(Phase::ActivationApply, None, deadline)?;
+            apply(
+                &mut progress.connection,
+                &self.store,
+                &intents,
+                self.sources,
+                &current,
+                &self.schema,
+                (cancellation, deadline),
+            )?;
+        }
+        cancellation.enter(Phase::ActivationCheckpoint, None, deadline)?;
+        #[cfg(test)]
+        tests::arm_checkpoint_crash(true);
+        let checkpoint = progress.connection.execute_batch("CHECKPOINT");
+        #[cfg(test)]
+        tests::arm_checkpoint_crash(false);
+        checkpoint?;
+        cancellation.enter(Phase::ActivationAcknowledge, None, deadline)?;
+        acknowledge(&self.store, &current, intents, true, deadline)?;
+        let progress = self.progress.take().ok_or(Error::Unavailable)?;
+        self.connection = Some(progress.connection);
+        self.generation = Some(generation);
+        cancellation.enter(Phase::RebuildCleanup, None, deadline)?;
+        cleanup(&self.root, Some(&filename(&current)))?;
+        cancellation.enter(Phase::DeliveryRead, None, deadline)?;
+        self.read_state()
     }
 
     fn finish_purge(
@@ -1021,7 +1098,7 @@ impl Worker {
         cancellation.check(deadline)?;
         self.staged.take();
         let active = self.read_state()?;
-        if !active.valid || active.rebuilding || active.applied != active.order {
+        if !active.valid || active.rebuilding {
             return Err(Error::Invalid);
         }
         cancellation.enter(Phase::PurgeCleanup, None, deadline)?;
@@ -1038,7 +1115,6 @@ impl Worker {
                     || current.rebuilding
                     || current.generation != generation
                     || current.privacy != privacy
-                    || current.applied != current.order
                 {
                     return Ok(false);
                 }
@@ -1083,7 +1159,7 @@ fn acknowledge(
     intents: Vec<Intent>,
     activate: bool,
     deadline: Instant,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let captured = captured.clone();
     let result = settle(
         store.submit_background(move |tx| {
@@ -1113,12 +1189,11 @@ fn acknowledge(
                     .ok_or(crate::Error::Incompatible("analytics intent accounting"))?;
             }
             current.applied = current.applied.max(captured.order);
-            let activated = activate && current.order == captured.order;
-            if activated {
+            if activate {
                 current.rebuilding = false;
             }
             tx.put::<DeliveryTable>(&current)?;
-            Ok(Some(activated))
+            Ok(Some(()))
         })?,
         deadline,
     )?;

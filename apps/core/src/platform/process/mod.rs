@@ -1,4 +1,4 @@
-use crate::exec::TaskHandle;
+use crate::exec::{Drained, TaskHandle};
 use futures_channel::oneshot;
 use futures_util::FutureExt;
 use maitake_sync::{Semaphore, WaitQueue};
@@ -257,12 +257,7 @@ impl Control {
         if !self.is_running() {
             return Ok(());
         }
-        let (send, receive) = oneshot::channel();
-        self.sender
-            .send(Request::Signal(signal, send))
-            .await
-            .map_err(closed)?;
-        receive.await.map_err(closed)?
+        self.settle(|reply| Request::Signal(signal, reply)).await
     }
     pub fn pid(&self) -> u32 {
         self.pid
@@ -282,6 +277,16 @@ impl Control {
             None => Ok(()),
         }
     }
+    async fn settle(
+        &self,
+        request: impl FnOnce(oneshot::Sender<io::Result<()>>) -> Request,
+    ) -> io::Result<()> {
+        let (send, receive) = oneshot::channel();
+        if self.sender.send(request(send)).await.is_err() {
+            return self.settled();
+        }
+        receive.await.unwrap_or_else(|_| self.settled())
+    }
     pub async fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
         let (send, receive) = oneshot::channel();
         self.sender
@@ -291,30 +296,10 @@ impl Control {
         receive.await.map_err(closed)?
     }
     pub async fn close_input(&self) -> io::Result<()> {
-        let (send, receive) = oneshot::channel();
-        self.sender
-            .send(Request::CloseInput(send))
-            .await
-            .map_err(closed)?;
-        receive.await.map_err(closed)?
+        self.settle(Request::CloseInput).await
     }
     pub async fn terminate(&self, reason: Termination) -> io::Result<()> {
-        if self.sender.is_closed() {
-            return self.settled();
-        }
-        let (send, receive) = oneshot::channel();
-        if self
-            .sender
-            .send(Request::Terminate(reason, send))
-            .await
-            .is_err()
-        {
-            return self.settled();
-        }
-        match receive.await {
-            Ok(result) => result,
-            Err(_) => self.settled(),
-        }
+        self.settle(|reply| Request::Terminate(reason, reply)).await
     }
     pub async fn set_timeout(&self, duration: Duration) -> io::Result<()> {
         self.sender
@@ -323,22 +308,7 @@ impl Control {
             .map_err(closed)
     }
     pub async fn kill(&self, options: KillOptions) -> io::Result<()> {
-        if self.sender.is_closed() {
-            return self.settled();
-        }
-        let (send, receive) = oneshot::channel();
-        if self
-            .sender
-            .send(Request::Kill(options, send))
-            .await
-            .is_err()
-        {
-            return self.settled();
-        }
-        match receive.await {
-            Ok(result) => result,
-            Err(_) => self.settled(),
-        }
+        self.settle(|reply| Request::Kill(options, reply)).await
     }
     pub async fn write_fd(&self, fd: u32, bytes: Vec<u8>) -> io::Result<()> {
         if fd == 0 {
@@ -355,12 +325,7 @@ impl Control {
         if fd == 0 {
             return self.close_input().await;
         }
-        let (send, receive) = oneshot::channel();
-        self.sender
-            .send(Request::CloseFd(fd, send))
-            .await
-            .map_err(closed)?;
-        receive.await.map_err(closed)?
+        self.settle(|reply| Request::CloseFd(fd, reply)).await
     }
 }
 pub struct Process {
@@ -401,14 +366,17 @@ impl Process {
         self.started.clone()
     }
     pub async fn release(mut self) -> io::Result<()> {
-        if self.task.is_some() && !self.control.sender.is_closed() {
+        if self.task.is_some() {
             let (send, receive) = oneshot::channel();
-            self.control
+            if self
+                .control
                 .sender
                 .send(Request::Release(send))
                 .await
-                .map_err(closed)?;
-            receive.await.map_err(closed)?;
+                .is_ok()
+            {
+                let _ = receive.await;
+            }
         }
         self.force_on_drop = false;
         Ok(())
@@ -436,9 +404,7 @@ impl Process {
         self.wait().await
     }
     pub async fn shutdown(&mut self, grace: Duration) -> io::Result<Exit> {
-        if !self.control.sender.is_closed() {
-            self.control.close_input().await?;
-        }
+        self.control.close_input().await?;
         self.kill(KillOptions {
             signal: KillSignal::Term,
             force_kill_after: Some(grace),
@@ -735,7 +701,7 @@ async fn spawn_standard(command: Command) -> io::Result<Process> {
                     stderr,
                     inputs,
                 },
-                receiver,
+                Drained::new(receiver),
                 output,
                 output_budget,
                 Settings {
@@ -832,7 +798,7 @@ async fn attempt(
 async fn supervise(
     mut child: tree::Owned,
     streams: Streams,
-    requests: async_channel::Receiver<Request>,
+    requests: Drained<Request>,
     output: async_channel::Sender<(Chunk, maitake_sync::semaphore::OwnedPermit)>,
     output_budget: Arc<Semaphore>,
     settings: Settings,

@@ -19,6 +19,14 @@ static NESTED_REPORT: Mutex<Option<analytics::Handle>> = Mutex::new(None);
 static SOURCE_ROWS: AtomicU64 = AtomicU64::new(0);
 static SOURCE_PAGE: AtomicU64 = AtomicU64::new(0);
 static SOURCE_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+static BUSY: Mutex<Option<(ycoding_store::Client, u64)>> = Mutex::new(None);
+
+struct Busy;
+impl Drop for Busy {
+    fn drop(&mut self) {
+        *BUSY.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
 
 struct Facts;
 #[derive(Clone)]
@@ -88,7 +96,35 @@ impl TableSpec for Consent {
 fn allowed(snapshot: &Snapshot, scope: &[u8]) -> Result<bool, Error> {
     Ok(snapshot.get::<Consent>(scope)?.unwrap_or(false))
 }
+fn keep_writing() {
+    let next = BUSY.lock().unwrap().as_mut().map(|(client, id)| {
+        *id += 1;
+        (client.clone(), *id)
+    });
+    if let Some((client, id)) = next {
+        client
+            .submit(move |tx| {
+                tx.put::<Facts>(&Fact {
+                    id,
+                    amount: 1,
+                    scope: b"scope".to_vec(),
+                })?;
+                analytics::record(
+                    tx,
+                    Change {
+                        source: "test_metrics",
+                        identity: id.to_be_bytes().to_vec(),
+                        delete: false,
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+}
 fn load(snapshot: &Snapshot, key: &[u8]) -> Result<Option<SourceRow>, Error> {
+    keep_writing();
     let result = snapshot.get::<Facts>(key)?.map(normalized);
     let barrier = PAGE_BARRIER.lock().unwrap().take();
     if let Some((reached, release)) = barrier {
@@ -1210,6 +1246,198 @@ fn missing_corrupt_derived_or_changed_source_identity_requires_rebuild() {
     assert_report(&engine, &[20]);
 }
 
+fn rows_in_slices(slices: usize) -> u64 {
+    (analytics::BATCH_SIZE * analytics::REBUILD_SLICE_PAGES * slices + 5) as u64
+}
+
+fn change_around_the_copy(store: &Store, rows: u64, round: u64) {
+    store
+        .submit(move |tx| {
+            let slice = (analytics::BATCH_SIZE * analytics::REBUILD_SLICE_PAGES) as u64;
+            let window = (round % 10) * 400;
+            let gone = 4_000 + (round % 10) * 300;
+            let mut changes = Vec::new();
+            for offset in 0..300 {
+                changes.push((window + offset, Some(-(round as i64) - 1)));
+                changes.push((rows - 1 - window - offset, Some(1_000_000 + round as i64)));
+                changes.push((gone + offset, None));
+                changes.push((rows - 4_000 - gone - offset, None));
+            }
+            for behind_or_ahead in [1, 4] {
+                let edge = slice * (round + behind_or_ahead);
+                for offset in 0..50 {
+                    changes.push((edge - 50 + offset, Some(2_000_000 + round as i64)));
+                    changes.push((edge + offset, None));
+                }
+            }
+            for id in [4_000, rows - 4_000, rows + round] {
+                changes.push((id, Some(7)));
+            }
+            for (id, amount) in changes {
+                match amount {
+                    Some(amount) => tx.put::<Facts>(&Fact {
+                        id,
+                        amount,
+                        scope: b"scope".to_vec(),
+                    })?,
+                    None => {
+                        tx.delete::<Facts>(&id.to_be_bytes())?;
+                    }
+                }
+                analytics::record(
+                    tx,
+                    Change {
+                        source: "test_metrics",
+                        identity: id.to_be_bytes().to_vec(),
+                        delete: amount.is_none(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+fn mirror_digest(engine: &Engine) -> Vec<Vec<Value>> {
+    engine
+        .report(vec![Query {
+            sql: "SELECT count(*), count(DISTINCT source_id), coalesce(sum(amount), 0)::BIGINT, coalesce(sum((hash(source_id, amount) % 1000003)::BIGINT), 0)::BIGINT FROM test_metrics",
+            parameters: vec![],
+            max_rows: 1,
+        }])
+        .unwrap()
+        .remove(0)
+}
+
+fn digest_of_a_fresh_rebuild(store: &Store, engine: &Engine) -> Vec<Vec<Value>> {
+    let before = delivery(store).generation;
+    store
+        .submit(|tx| analytics::privacy_changed(tx, b"scope".to_vec(), false))
+        .unwrap()
+        .wait()
+        .unwrap();
+    maintain_to_completion(engine);
+    assert!(delivery(store).generation > before);
+    mirror_digest(engine)
+}
+
+#[test]
+fn more_changes_than_the_waiting_limit_during_one_rebuild_finish_it_and_match_a_fresh_one() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = root.store();
+    allow(&store);
+    let rows = rows_in_slices(6);
+    seed_facts(&store, rows);
+    let engine = root.engine(&store);
+    assert_eq!(engine.maintain().unwrap(), analytics::Maintenance::Pending);
+    let building = delivery(&store);
+    let mut changed = 0;
+    let mut round = 0;
+    loop {
+        let before = delivery(&store).order;
+        change_around_the_copy(&store, rows, round);
+        changed += (delivery(&store).order - before) as usize;
+        round += 1;
+        if engine.maintain().unwrap() == analytics::Maintenance::Complete {
+            break;
+        }
+        assert!(round < 30, "the rebuild never finished");
+    }
+    assert!(changed > analytics::INTENT_LIMIT);
+    maintain_to_completion(&engine);
+    let active = delivery(&store);
+    assert_eq!(active.generation, building.generation);
+    assert!(active.valid && !active.rebuilding);
+    assert_eq!(active.applied, active.order);
+    let drained = mirror_digest(&engine);
+    assert_eq!(drained, digest_of_a_fresh_rebuild(&store, &engine));
+    engine.shutdown().unwrap();
+    assert_eq!(derived_files(&root).len(), 1);
+}
+
+#[test]
+fn a_purge_rebuild_finishes_while_changes_keep_arriving() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = root.store();
+    allow(&store);
+    seed_facts(&store, rows_in_slices(1));
+    let engine = root.engine(&store);
+    maintain_to_completion(&engine);
+    store
+        .submit(|tx| analytics::privacy_changed(tx, b"scope".to_vec(), true))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(engine.maintain().unwrap(), analytics::Maintenance::Pending);
+    let building = delivery(&store);
+    put(&store, 0, -1);
+    *BUSY.lock().unwrap() = Some((store.client(), 1_000_000));
+    let busy = Busy;
+    let finished = (0..8).any(|_| engine.maintain().unwrap() == analytics::Maintenance::Complete);
+    drop(busy);
+    assert!(finished);
+    let active = delivery(&store);
+    assert_eq!(active.generation, building.generation);
+    assert!(active.valid && !active.rebuilding);
+    assert!(!active.purge_all && active.purges.is_empty());
+    maintain_to_completion(&engine);
+    let caught_up = delivery(&store);
+    assert_eq!(caught_up.applied, caught_up.order);
+    let drained = mirror_digest(&engine);
+    assert_eq!(drained, digest_of_a_fresh_rebuild(&store, &engine));
+    engine.shutdown().unwrap();
+    assert_eq!(derived_files(&root).len(), 1);
+}
+
+#[test]
+fn process_kill_after_waiting_changes_were_taken_rebuilds_from_the_start_and_matches() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = root.store();
+    allow(&store);
+    let rows = rows_in_slices(4);
+    seed_facts(&store, rows);
+    store.shutdown().unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "analytics_process_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("YCODING_ANALYTICS_CRASH_REBUILD", "taken")
+        .env("YCODING_ANALYTICS_TEST_ROOT", &root.0)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(
+        BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap().contains("WAITING_CHANGES_TAKEN"))
+    );
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let store = root.reopen();
+    let taken = delivery(&store);
+    assert!(taken.valid && taken.rebuilding);
+    assert_eq!(taken.intents, 0);
+    change_around_the_copy(&store, rows, 2);
+    let engine = root.engine(&store);
+    maintain_to_completion(&engine);
+    let active = delivery(&store);
+    assert!(active.generation > taken.generation);
+    assert!(active.valid && !active.rebuilding);
+    assert_eq!(active.applied, active.order);
+    let resumed = mirror_digest(&engine);
+    assert_eq!(resumed, digest_of_a_fresh_rebuild(&store, &engine));
+    engine.shutdown().unwrap();
+    assert_eq!(derived_files(&root).len(), 1);
+}
+
 #[test]
 fn process_kill_after_generation_reset_never_activates_partial_candidate() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
@@ -1255,6 +1483,16 @@ fn analytics_process_worker() {
     let path = PathBuf::from(std::env::var_os("YCODING_ANALYTICS_TEST_ROOT").unwrap());
     let store = Store::open(path.join("canonical.redb"), options(), CATALOG).unwrap();
     let engine = Engine::start(store.client(), path.join("derived"), SOURCES).unwrap();
+    if std::env::var_os("YCODING_ANALYTICS_CRASH_REBUILD").is_some_and(|phase| phase == "taken") {
+        assert_eq!(engine.maintain().unwrap(), analytics::Maintenance::Pending);
+        change_around_the_copy(&store, rows_in_slices(4), 0);
+        change_around_the_copy(&store, rows_in_slices(4), 1);
+        assert_eq!(engine.maintain().unwrap(), analytics::Maintenance::Pending);
+        println!("WAITING_CHANGES_TAKEN");
+        std::io::stdout().flush().unwrap();
+        let (_tx, rx) = mpsc::channel::<()>();
+        rx.recv().unwrap();
+    }
     engine.rebuild().unwrap();
     if std::env::var_os("YCODING_ANALYTICS_CRASH_REBUILD").is_some_and(|phase| phase == "committed")
     {
@@ -2524,6 +2762,37 @@ fn maintenance_yields_before_slow_pages_exhaust_the_deadline() {
     let generation = delivery(&store).generation;
     maintain_to_completion(&engine);
     assert_eq!(delivery(&store).generation, generation);
+    assert_eq!(
+        mirror_totals(&engine),
+        vec![
+            Value::BigInt(rows as i64),
+            Value::BigInt((0..rows as i64).sum())
+        ]
+    );
+    engine.shutdown().unwrap();
+    assert_eq!(derived_files(&root).len(), 1);
+}
+
+#[test]
+fn a_purge_whose_rebuild_outlasts_the_report_deadline_still_completes() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = root.store();
+    allow(&store);
+    let rows = (analytics::BATCH_SIZE * 7) as u64;
+    seed_facts(&store, rows);
+    let engine = root.engine(&store);
+    maintain_to_completion(&engine);
+    store
+        .submit(|tx| analytics::privacy_changed(tx, b"scope".to_vec(), true))
+        .unwrap()
+        .wait()
+        .unwrap();
+    SOURCE_DELAY_MS.store(1_000, Ordering::Relaxed);
+    let outcome = engine.purge();
+    SOURCE_DELAY_MS.store(0, Ordering::Relaxed);
+    outcome.unwrap();
+    assert!(delivery(&store).purges.is_empty());
     assert_eq!(
         mirror_totals(&engine),
         vec![

@@ -836,15 +836,27 @@ impl NativeClient {
                             {
                                 *consecutive_resyncs = 0;
                             }
-                            break ActiveOutcome::Event(
-                                ycoding_client::to_json(event)
-                                    .map(|event| {
-                                        Some(ClientEvent::Event(ycoding_schema::stringify_json(
-                                            &event,
-                                        )))
-                                    })
-                                    .map_err(|_| ClientError::Protocol),
-                            );
+                            let event = match ycoding_client::to_json(event) {
+                                Ok(event) => event,
+                                Err(_) => break ActiveOutcome::Event(Err(ClientError::Protocol)),
+                            };
+                            if tracks && let Some(restored) = restored_session(&event) {
+                                let wanted = desired.borrow_and_update().clone();
+                                if wanted.contains(restored) {
+                                    sessions.remove(restored);
+                                    stopped.remove(restored);
+                                    self.mark_coverage(restored, false);
+                                }
+                                if let Err(error) = self
+                                    .reconcile_sessions(&wanted, sessions, stopped, pending)
+                                    .await
+                                {
+                                    break ActiveOutcome::End(Err(error));
+                                }
+                            }
+                            break ActiveOutcome::Event(Ok(Some(ClientEvent::Event(
+                                ycoding_schema::stringify_json(&event),
+                            ))));
                         }
                         Ready::Index(IndexPoll::Item(Ok(None))) => {
                             break ActiveOutcome::End(Ok(None));
@@ -872,6 +884,18 @@ impl NativeClient {
                                             consecutive_resyncs: next_attempt,
                                         };
                                         *identity = new_identity;
+                                        if tracks {
+                                            stopped.clear();
+                                            let wanted = desired.borrow_and_update().clone();
+                                            if let Err(error) = self
+                                                .reconcile_sessions(
+                                                    &wanted, sessions, stopped, pending,
+                                                )
+                                                .await
+                                            {
+                                                break ActiveOutcome::End(Err(error));
+                                            }
+                                        }
                                         break ActiveOutcome::Event(Ok(Some(if tracks {
                                             ClientEvent::IndexResync
                                         } else {
@@ -911,6 +935,16 @@ impl NativeClient {
                                         consecutive_resyncs: attempt,
                                     };
                                     *identity = new_identity;
+                                    if tracks {
+                                        stopped.clear();
+                                        let wanted = desired.borrow_and_update().clone();
+                                        if let Err(error) = self
+                                            .reconcile_sessions(&wanted, sessions, stopped, pending)
+                                            .await
+                                        {
+                                            break ActiveOutcome::End(Err(error));
+                                        }
+                                    }
                                     break ActiveOutcome::Event(Ok(Some(if tracks {
                                         ClientEvent::IndexResync
                                     } else {
@@ -1166,6 +1200,19 @@ impl NativeClient {
         }
         Ok(())
     }
+}
+
+fn restored_session(event: &ycoding_schema::JsonValue) -> Option<&str> {
+    let ycoding_schema::JsonValue::Object(fields) = event else {
+        return None;
+    };
+    let text = |name: &str| match fields.get(&ycoding_schema::LosslessString::from(name)) {
+        Some(ycoding_schema::JsonValue::String(value)) => value.as_str(),
+        _ => None,
+    };
+    (text("event_type") == Some("session.unarchived.2"))
+        .then(|| text("session_id"))
+        .flatten()
 }
 
 fn index_error(error: &SharedError, fallback: ClientError) -> ClientError {
@@ -1641,6 +1688,22 @@ fn workspace_outcome(
             };
             Err(ClientError::ReadUnavailable(reason))
         }
+        Err(SharedError::Server { type_name, payload })
+            if operation.mutation == v5::MutationClass::Mutation as i32
+                && (!["dots.", "integration.", "mcp."]
+                    .iter()
+                    .any(|family| operation.diagnostic_name.starts_with(family))
+                    || operation.diagnostic_name == "dots.thread.respond"
+                        && type_name == "ycoding.v5.ConflictError") =>
+        {
+            let payload =
+                domain_json::encode(&type_name, &payload, limits::BULK_MESSAGE_BYTES as usize)
+                    .map_err(|_| ClientError::Protocol)?;
+            Ok(v5::result::Outcome::Error(v5::TypedPayload {
+                type_name,
+                payload,
+            }))
+        }
         Err(_) => Err(ClientError::Protocol),
     }
 }
@@ -1957,6 +2020,127 @@ mod tests {
         );
     }
     use super::*;
+
+    #[compio::test]
+    async fn a_refused_change_reaches_the_app_in_the_runtimes_words_once() {
+        const FULL: &str =
+            "Not sent: less than 256 MB free on this disk. Free some space, then send again.";
+        const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+        const MESSAGE: &str = "msg_12345678-1234-4abc-8def-123456789abc";
+        struct Runtime;
+        impl Client for Runtime {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment read")
+            }
+
+            fn next_event(
+                &self,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn request(
+                &self,
+                request: v5::Request,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                Box::pin(async move {
+                    let operation = OPERATIONS
+                        .iter()
+                        .find(|op| op.operation_id == request.operation_id)
+                        .unwrap();
+                    let payload = Domain::Object(
+                        [
+                            ("_tag", "InvalidRequestError"),
+                            ("message", FULL),
+                            ("kind", "disk-full"),
+                        ]
+                        .map(|(key, value)| {
+                            (
+                                key.encode_utf16().collect(),
+                                Domain::Text(value.encode_utf16().collect()),
+                            )
+                        })
+                        .into(),
+                    );
+                    let outcome = workspace_outcome(
+                        operation,
+                        Err(SharedError::Server {
+                            type_name: "ycoding.v5.InvalidRequestError".into(),
+                            payload,
+                        }),
+                    )?;
+                    Ok(v5::Result {
+                        request_id: request.request_id,
+                        operation_id: operation.operation_id,
+                        settlement: operation.settlement,
+                        outcome: Some(outcome),
+                    })
+                })
+            }
+        }
+        let workspace = crate::workspace::Workspace::default();
+        workspace.connect(1, Arc::new(Runtime)).unwrap();
+        let lease = workspace.lease(Some(1), true).unwrap();
+        let scope = || crate::workspace::session_scope(SESSION);
+        let params = serde_json::json!({"sessionID":SESSION});
+        let refused = workspace
+            .mutate(
+                &lease,
+                "session.prompt",
+                scope(),
+                serde_json::json!({"params":params,"payload":{"id":MESSAGE,"text":"hi"}}),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            crate::workspace::WorkspaceError::Refused(_)
+        ));
+        assert_eq!(refused.to_string(), FULL);
+        for name in ["session.get", "integration.connect.key", "mcp.add"] {
+            let operation = OPERATIONS
+                .iter()
+                .find(|op| op.diagnostic_name == name)
+                .unwrap();
+            assert!(
+                matches!(
+                    workspace_outcome(
+                        operation,
+                        Err(SharedError::Server {
+                            type_name: "ycoding.v5.InvalidRequestError".into(),
+                            payload: Domain::Object(Vec::new()),
+                        }),
+                    ),
+                    Err(ClientError::Protocol)
+                ),
+                "{name}"
+            );
+        }
+        let read = workspace
+            .read(
+                &workspace.lease(Some(1), false).unwrap(),
+                "session.get",
+                scope(),
+                serde_json::json!({"params":params}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            read.to_string(),
+            "The runtime sent no result for this request. Check its state before trying again."
+        );
+    }
 
     #[test]
     fn dots_allow_adapter_preserves_only_a_bounded_typed_server_failure() {

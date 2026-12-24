@@ -1095,6 +1095,7 @@ fn settlement_error(error: &ycoding_store::Error) -> &'static str {
         Error::Reentrant => "reentrant",
         Error::SnapshotLimit => "snapshot_limit",
         Error::StorageBudgetExceeded => "storage_budget_exceeded",
+        Error::DiskFull => "disk_full",
         Error::InvalidConfiguration(_)
         | Error::Incompatible(_)
         | Error::UnregisteredTable(_)

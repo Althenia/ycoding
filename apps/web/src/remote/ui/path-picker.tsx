@@ -134,10 +134,12 @@ function RemotePathPickerModal(props: {
   )
   const listing = (): FsBrowseListing | undefined => listingQuery().data
 
+  let typing = false
+
   createEffect(() => {
     const resolved = listing()?.directory
     if (resolved) {
-      setAddress(resolved)
+      if (!typing) setAddress(resolved)
       setError("")
     }
   })
@@ -149,6 +151,7 @@ function RemotePathPickerModal(props: {
   })
 
   const navigateTo = (target: string) => {
+    typing = false
     setError("")
     setSelected(undefined)
     setCreatingFolder(false)
@@ -260,7 +263,7 @@ function RemotePathPickerModal(props: {
             aria-label="Folder path on connected machine"
             placeholder="/path/to/folder or ~/folder"
             value={address()}
-            onInput={(event) => setAddress(event.currentTarget.value)}
+            onInput={(event) => { typing = true; setAddress(event.currentTarget.value) }}
           />
           <button type="submit" class="button button--secondary button--small" disabled={!connected() || listingQuery().isFetching}>
             Go

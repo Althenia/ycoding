@@ -10,7 +10,10 @@ use crate::{
 };
 use compio::time::timeout;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 use ycoding_client::{Client, Scope};
 
 const STATUS_WIDTH: usize = 16;
@@ -184,6 +187,135 @@ struct Side {
     error: Option<String>,
     selected: Option<String>,
     generation: u64,
+    viewing: Option<String>,
+    thread: Thread,
+    sent: Vec<(String, String, String)>,
+}
+
+#[derive(Default)]
+struct Thread {
+    chat: Option<String>,
+    messages: Vec<Value>,
+    loading: bool,
+    loaded: bool,
+    error: Option<String>,
+    read_at: Option<Instant>,
+    generation: u64,
+}
+
+const THREAD_MESSAGES: usize = 3;
+const THREAD_MESSAGE_CHARS: usize = 160;
+pub(crate) const THREAD_REFRESH: Duration = Duration::from_secs(2);
+
+pub(crate) struct ThreadView {
+    pub(crate) earlier: bool,
+    pub(crate) messages: Vec<String>,
+    pub(crate) loaded: bool,
+    pub(crate) error: Option<String>,
+}
+
+fn said(message: &Value) -> Option<String> {
+    let (speaker, text) = match field(message, "type")? {
+        "user" => ("You · ", field(message, "text")?.to_owned()),
+        "assistant" => (
+            "",
+            message["content"]
+                .as_array()?
+                .iter()
+                .filter(|part| field(part, "type") == Some("text"))
+                .filter_map(|part| field(part, "text"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => return None,
+    };
+    let text = terminal::safe(text.trim()).replace('\n', " ");
+    if text.is_empty() {
+        return None;
+    }
+    let clipped = text.chars().take(THREAD_MESSAGE_CHARS).collect::<String>();
+    let more = if clipped.len() < text.len() {
+        "…"
+    } else {
+        ""
+    };
+    Some(format!("{speaker}{clipped}{more}"))
+}
+
+pub(crate) fn side_thread(app: &App, chat: &str) -> ThreadView {
+    let side = &app.composer.side;
+    let current = side.thread.chat.as_deref() == Some(chat);
+    let messages = if current {
+        side.thread.messages.as_slice()
+    } else {
+        &[]
+    };
+    let pending = side
+        .sent
+        .iter()
+        .filter(|(owner, id, _)| {
+            owner == chat
+                && !messages
+                    .iter()
+                    .any(|message| field(message, "id") == Some(id.as_str()))
+        })
+        .map(|(_, id, text)| json!({"id":id,"type":"user","text":text}));
+    let mut lines = messages
+        .iter()
+        .cloned()
+        .chain(pending)
+        .filter_map(|message| said(&message))
+        .collect::<Vec<_>>();
+    let earlier = lines.len() > THREAD_MESSAGES;
+    lines.drain(..lines.len().saturating_sub(THREAD_MESSAGES));
+    ThreadView {
+        earlier,
+        messages: lines,
+        loaded: current && side.thread.loaded,
+        error: side
+            .thread
+            .error
+            .as_ref()
+            .filter(|_| current)
+            .map(|error| terminal::safe(error)),
+    }
+}
+
+pub(crate) fn side_watch(app: &mut App, chat: &str) {
+    app.composer.side.viewing = Some(chat.into());
+}
+
+fn thread_due(app: &mut App) -> Option<Op> {
+    if app.composer.tab != Some(Tab::SideChats) {
+        return None;
+    }
+    let chats = side_entries(app);
+    let chat = app
+        .composer
+        .side
+        .viewing
+        .clone()
+        .filter(|chat| chats.contains(chat))
+        .or_else(|| chats.get(side_index(app, &chats)).cloned())?;
+    let thread = &mut app.composer.side.thread;
+    if thread.chat.as_ref() != Some(&chat) {
+        *thread = Thread {
+            chat: Some(chat.clone()),
+            generation: thread.generation + 1,
+            ..Thread::default()
+        };
+    } else if thread.loading
+        || thread
+            .read_at
+            .is_some_and(|read| read.elapsed() < THREAD_REFRESH)
+    {
+        return None;
+    }
+    thread.loading = true;
+    Some(Op::SideThread {
+        chat,
+        generation: thread.generation,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -228,6 +360,10 @@ pub(crate) enum Op {
         cursor: Option<String>,
         generation: u64,
     },
+    SideThread {
+        chat: String,
+        generation: u64,
+    },
     Pin {
         parent: String,
         child: String,
@@ -253,6 +389,7 @@ pub(crate) enum Outcome {
     ),
     TaskCache(String, u64, BTreeMap<String, f64>),
     SideChats(u64, bool, Result<(Vec<Value>, Option<String>), String>),
+    SideThread(u64, Result<Vec<Value>, String>),
     Mutated(Op, Result<(), String>),
 }
 
@@ -1169,6 +1306,9 @@ pub(crate) fn invalidate(app: &mut App) {
             reply.error = Some("Send may not have completed".into());
         }
     }
+    state.side.thread.loading = false;
+    state.side.thread.read_at = None;
+    state.side.thread.generation += 1;
     if state.side.loading {
         state.side.parent = None;
         state.side.loading = false;
@@ -1243,7 +1383,7 @@ pub(crate) fn due(app: &mut App) -> Option<Op> {
             generation: state.side.generation,
         });
     }
-    None
+    thread_due(app)
 }
 
 pub(crate) fn apply(app: &mut App, outcome: Outcome) {
@@ -1353,13 +1493,38 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 }
             }
         }
+        Outcome::SideThread(generation, result) => {
+            let thread = &mut app.composer.side.thread;
+            if generation != thread.generation {
+                return;
+            }
+            thread.loading = false;
+            thread.read_at = Some(Instant::now());
+            match result {
+                Ok(messages) => {
+                    thread.error = None;
+                    thread.loaded = true;
+                    let chat = thread.chat.clone();
+                    app.composer.side.sent.retain(|(owner, id, _)| {
+                        Some(owner) != chat.as_ref()
+                            || !messages
+                                .iter()
+                                .any(|message| field(message, "id") == Some(id.as_str()))
+                    });
+                    app.composer.side.thread.messages = messages;
+                }
+                Err(error) => thread.error = Some(error),
+            }
+        }
         Outcome::Mutated(op, result) => {
-            if let Op::Reply { chat, .. } = &op {
+            if let Op::Reply { chat, id, .. } = &op {
                 match &result {
                     Ok(()) => {
                         app.composer.side.replies.remove(chat);
+                        app.composer.side.thread.read_at = None;
                     }
                     Err(error) => {
+                        app.composer.side.sent.retain(|(_, sent, _)| sent != id);
                         if let Some(reply) = app.composer.side.replies.get_mut(chat) {
                             reply.sending = false;
                             reply.error = Some(error.clone());
@@ -1513,6 +1678,26 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
                 )
             });
             Outcome::SideChats(generation, cursor.is_none(), result)
+        }
+        Op::SideThread {
+            ref chat,
+            generation,
+        } => {
+            let result = wire::read(
+                client,
+                "session.snapshot",
+                Scope::Session(chat.clone()),
+                json!({"params":{"sessionID":chat},"query":{"limit":20}}),
+            )
+            .await
+            .map_err(|error| error.to_string())
+            .map(|mut value| {
+                value["data"]["messages"]
+                    .as_array_mut()
+                    .map(std::mem::take)
+                    .unwrap_or_default()
+            });
+            Outcome::SideThread(generation, result)
         }
         Op::Steer {
             ref parent,
@@ -2793,10 +2978,14 @@ pub(crate) fn reply_send(app: &mut App, chat: &str) -> Next {
     reply.id = Some(id.clone());
     reply.sending = true;
     reply.error = None;
+    let text = reply.text.clone();
+    let sent = &mut app.composer.side.sent;
+    sent.retain(|(_, other, _)| other != &id);
+    sent.push((chat.into(), id.clone(), text.clone()));
     Next::Op(Op::Reply {
         chat: chat.into(),
         id,
-        text: reply.text.clone(),
+        text,
     })
 }
 
@@ -4282,6 +4471,99 @@ mod tests {
         app.react(Key::Down, SIZE);
         settle(&mut app, tasks);
         app
+    }
+
+    fn side_chat_record() -> Value {
+        json!({"id":"ses_side","parentID":"ses_palette_keyboard","agent":"btw","title":"Voice quality","time":{"created":1}})
+    }
+
+    fn open_thread(app: &mut App, messages: Value) {
+        let Some(Op::SideThread { chat, generation }) = due(app) else {
+            panic!("expected a side chat message read");
+        };
+        assert_eq!(chat, "ses_side");
+        apply(
+            app,
+            Outcome::SideThread(generation, Ok(messages.as_array().unwrap().clone())),
+        );
+    }
+
+    fn said(id: &str, text: &str) -> Value {
+        json!({"id":id,"type":"user","text":text})
+    }
+
+    fn answered(id: &str, text: &str) -> Value {
+        json!({"id":id,"type":"assistant","content":[{"type":"text","text":text}]})
+    }
+
+    fn row(page: &[String], needle: &str) -> usize {
+        page.iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} is not on the page:\n{}", page.join("\n")))
+    }
+
+    #[test]
+    fn side_chat_page_shows_the_latest_messages_above_the_box() {
+        let mut app = side_app(vec![side_chat_record()]);
+        open_thread(
+            &mut app,
+            json!([
+                said("msg_1", "oldest question"),
+                answered("msg_2", "oldest answer"),
+                said("msg_3", "Can we compare both providers?"),
+                answered("msg_4", "Yes, side by side."),
+                {"id":"msg_5","type":"synthetic","text":"parent context slice"},
+                said("msg_6", "Start with latency."),
+            ]),
+        );
+        let page = side_page(&app);
+        let asked = row(&page, "You · Can we compare both providers?");
+        let replied = row(&page, "Yes, side by side.");
+        let latest = row(&page, "You · Start with latency.");
+        assert!(row(&page, "earlier messages") < asked);
+        assert!(asked < replied && replied < latest && latest < row(&page, "Reply in this thread"));
+        let screen = page.join("\n");
+        assert!(
+            !screen.contains("oldest question") && !screen.contains("oldest answer"),
+            "{screen}"
+        );
+        assert!(!screen.contains("parent context slice"), "{screen}");
+    }
+
+    #[test]
+    fn side_chat_page_says_when_the_chat_has_no_messages() {
+        let mut app = side_app(vec![side_chat_record()]);
+        assert!(side_page(&app).join("\n").contains("Loading messages"));
+        open_thread(&mut app, json!([]));
+        let page = side_page(&app);
+        assert!(row(&page, "No messages yet") < row(&page, "Reply in this thread"));
+    }
+
+    #[test]
+    fn side_chat_page_clips_a_long_message() {
+        let mut app = side_app(vec![side_chat_record()]);
+        open_thread(&mut app, json!([answered("msg_1", &"word ".repeat(2_000))]));
+        let page = side_page(&app);
+        let wrapped = page.iter().filter(|line| line.contains("word")).count();
+        assert!((1..=3).contains(&wrapped), "{wrapped}");
+        assert!(page.join("\n").contains('…'));
+        row(&page, "Reply in this thread");
+    }
+
+    #[test]
+    fn side_chat_page_shows_a_sent_message_at_once_and_drops_a_refused_one() {
+        let mut app = side_app(vec![side_chat_record()]);
+        open_thread(&mut app, json!([]));
+        reply_edit(&mut app, "ses_side", &Key::Paste("hello side".into()));
+        let Next::Op(op) = reply_send(&mut app, "ses_side") else {
+            panic!("expected a send");
+        };
+        row(&side_page(&app), "You · hello side");
+        apply(&mut app, Outcome::Mutated(op, Err("offline".into())));
+        let screen = side_page(&app).join("\n");
+        assert!(!screen.contains("You · hello side"), "{screen}");
+        assert!(screen.contains("Not sent: offline"), "{screen}");
+        assert!(screen.contains("hello side"), "{screen}");
     }
 
     #[test]

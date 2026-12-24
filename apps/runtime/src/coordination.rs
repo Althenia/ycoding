@@ -202,21 +202,22 @@ struct Creator {
 }
 
 impl Creator {
-    fn held(
+    async fn held(
         &self,
         caller: &session::Id,
     ) -> Result<(session::Info, Arc<crate::locations::LocationServices>), Error> {
         let current = self.locations.upgrade().ok_or_else(unavailable)?;
         current
-            .session(caller)
+            .session_async(caller)
+            .await
             .map_err(|failure| session_failure(caller, failure))
     }
-    fn agent_rules(
+    async fn agent_rules(
         &self,
         caller: &session::Id,
         agent: &agent::Id,
     ) -> Result<Option<permission::Ruleset>, Error> {
-        let (_, held) = self.held(caller)?;
+        let (_, held) = self.held(caller).await?;
         let production = held.production.as_ref().ok_or_else(unavailable)?;
         Ok(production
             .agents
@@ -247,7 +248,7 @@ impl MemberCreator for Creator {
         caller: session::Id,
         agent: agent::Id,
     ) -> Future<'_, Option<permission::Ruleset>> {
-        Box::pin(async move { self.agent_rules(&caller, &agent) })
+        Box::pin(async move { self.agent_rules(&caller, &agent).await })
     }
     fn worktree_allowed(&self, caller: session::Id) -> Future<'_, bool> {
         Box::pin(async move {
@@ -260,10 +261,10 @@ impl MemberCreator for Creator {
             let Some(agent) = &info.agent else {
                 return Ok(false);
             };
-            let Some(rules) = self.agent_rules(&caller, agent)? else {
+            let Some(rules) = self.agent_rules(&caller, agent).await? else {
                 return Ok(false);
             };
-            let (_, held) = self.held(&caller)?;
+            let (_, held) = self.held(&caller).await?;
             let production = held.production.as_ref().ok_or_else(unavailable)?;
             Ok(production.tools.available(&rules).contains("worktree"))
         })
@@ -275,7 +276,7 @@ impl MemberCreator for Creator {
         repository: Option<ycoding_core::ycoding_schema::LosslessString>,
     ) -> Future<'_, CreatedWorktree> {
         Box::pin(async move {
-            let leaf = self.leaf(&context)?;
+            let leaf = self.leaf(&context).await?;
             let (source, missing) = match &repository {
                 Some(requested) => {
                     let requested = requested.to_utf8().map_err(|_| {
@@ -323,7 +324,7 @@ impl MemberCreator for Creator {
     }
     fn directory(&self, context: CreateContext) -> Future<'_, CreateDirectory> {
         Box::pin(async move {
-            let leaf = self.leaf(&context)?;
+            let leaf = self.leaf(&context).await?;
             let locations = self.locations.clone();
             Ok(CreateDirectory {
                 home: leaf.home.clone(),
@@ -361,7 +362,7 @@ impl MemberCreator for Creator {
         session_id: session::Id,
     ) -> Future<'_, AuthorizeLocation> {
         Box::pin(async move {
-            let leaf = self.leaf(&context)?;
+            let leaf = self.leaf(&context).await?;
             Ok(Box::new(move |location: location::Ref| {
                 Box::pin(async move {
                     let path = location.directory.as_lossless().to_utf8().ok();
@@ -396,8 +397,8 @@ struct Leaf {
 }
 
 impl Creator {
-    fn leaf(&self, context: &CreateContext) -> Result<Leaf, Error> {
-        let (_, held) = self.held(&context.session_id)?;
+    async fn leaf(&self, context: &CreateContext) -> Result<Leaf, Error> {
+        let (_, held) = self.held(&context.session_id).await?;
         let production = held.production.as_ref().ok_or_else(unavailable)?;
         let roots = production.configuration.roots();
         let home = roots.home.clone();
@@ -1131,5 +1132,44 @@ fn failure(error: Error) -> Failure {
         }
     } else {
         Failure::Unavailable("Project service is unavailable".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn a_project_tool_call_leaves_its_core_free_while_a_retirement_is_held() {
+        let production = crate::production::tests::fixture("{}", "{}");
+        let locations = production.locations();
+        let sessions = production.sessions();
+        let caller = session::Id::new("ses_one").unwrap();
+        let info = sessions.get(&caller).unwrap().unwrap();
+        let (release, held) = locations.hold_boot(&info);
+        let retiring = {
+            let locations = locations.clone();
+            std::thread::spawn(move || locations.retire_directory(&"/retired".into()).is_ok())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let creator = Creator {
+            locations: locations.downgrade(),
+            sessions,
+            configuration: None,
+        };
+        let call = ycoding_core::exec::spawn_local(async move {
+            creator
+                .agent_permissions(caller, "build".into())
+                .await
+                .is_ok()
+        });
+        ycoding_core::exec::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = release.send(());
+        assert!(
+            held.join().unwrap(),
+            "the core ran nothing else while the retirement was held"
+        );
+        assert!(retiring.join().unwrap());
+        assert!(call.await.unwrap());
     }
 }

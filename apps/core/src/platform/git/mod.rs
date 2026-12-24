@@ -618,12 +618,12 @@ impl Service {
                 .text(),
         );
         let mut seen = HashSet::new();
-        let candidates: Vec<_> = tracked
+        let (linked, candidates): (Vec<_>, Vec<_>) = tracked
             .into_iter()
             .chain(untracked.iter().cloned())
             .filter(|file| seen.insert(file.clone()))
-            .collect();
-        if candidates.is_empty() {
+            .partition(|file| beyond_link(&repository.worktree, file));
+        if candidates.is_empty() && linked.is_empty() {
             return Ok(Vec::new());
         }
         let ignored = if let Some(ignores) = ignores {
@@ -654,6 +654,7 @@ impl Service {
         let remove: Vec<_> = ignored
             .iter()
             .chain(skipped.iter())
+            .chain(linked.iter())
             .map(String::as_str)
             .collect();
         if !remove.is_empty() {
@@ -702,6 +703,14 @@ impl Service {
         for path in paths {
             validate_relative(path, "list_files", &repository.worktree)?;
         }
+        let paths = paths
+            .iter()
+            .copied()
+            .filter(|path| !beyond_link(&repository.worktree, path))
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
         let args = [
             "--git-dir",
             path_text(&repository.git_directory, "list_files")?,
@@ -716,7 +725,7 @@ impl Service {
             "list_files",
             &repository.worktree,
             &args,
-            Some(&nul_bytes(paths)),
+            Some(&nul_bytes(&paths)),
             None,
         )?;
         if output.code != 0 && output.code != 1 {
@@ -766,12 +775,50 @@ impl Service {
     ) -> Result<(String, Vec<String>), Error> {
         self.locked(repository, || {
             let mut skipped = Vec::new();
+            let mut linked = String::new();
             for scope in scopes {
+                linked.push_str(&self.entries_beyond_links(repository, scope)?);
                 skipped.extend(self.refresh_index(repository, scope, ignores, maximum)?);
             }
-            Ok((self.write_tree(repository)?, skipped))
+            let tree = self.write_tree(repository)?;
+            if !linked.is_empty() {
+                self.repository(
+                    "refresh",
+                    repository,
+                    &["update-index", "-z", "--index-info"],
+                    Some(linked.as_bytes()),
+                    None,
+                )?;
+            }
+            Ok((tree, skipped))
         })
     }
+    fn entries_beyond_links(&self, repository: &Repository, scope: &str) -> Result<String, Error> {
+        validate_relative(scope, "refresh", &repository.worktree)?;
+        let changed = split_nul(
+            &self
+                .repository(
+                    "refresh",
+                    repository,
+                    &["diff-files", "-z", "--", scope],
+                    None,
+                    None,
+                )?
+                .text(),
+        );
+        Ok(changed
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|change| beyond_link(&repository.worktree, &change[1]))
+            .filter_map(|change| {
+                let mut fields = change[0].trim_start_matches(':').split(' ');
+                let (mode, object) = (fields.next()?, fields.nth(1)?);
+                Some(format!("{mode} {object}\t{}\0", change[1]))
+            })
+            .collect())
+    }
+
     pub fn tree_files(
         &self,
         repository: &Repository,
@@ -923,6 +970,40 @@ impl Service {
             )),
         }
     }
+    pub(crate) fn mark_tree(
+        &self,
+        repository: &Repository,
+        tree: &str,
+        note: &[u8],
+    ) -> Result<String, Error> {
+        let store = |args: &[&str], input: &[u8]| {
+            self.repository("capture", repository, args, Some(input), None)
+                .map(|output| output.text().trim().to_owned())
+        };
+        let note = store(&["hash-object", "-w", "--stdin"], note)?;
+        let commit = format!(
+            "tree {tree}\nauthor ycoding <ycoding@localhost> 0 +0000\ncommitter ycoding <ycoding@localhost> 0 +0000\n\n{note}\n"
+        );
+        store(
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            commit.as_bytes(),
+        )
+    }
+    pub(crate) fn object_id(
+        &self,
+        repository: &Repository,
+        file: &str,
+        link: Option<&[u8]>,
+    ) -> Result<String, Error> {
+        validate_relative(file, "restore", &repository.worktree)?;
+        let hash = |args: &[&str]| self.repository("restore", repository, args, link, None);
+        let output = match link {
+            Some(_) => hash(&["hash-object", "--stdin"]),
+            None => hash(&["hash-object", "--", file]),
+        }?;
+        Ok(output.text().trim().into())
+    }
+
     pub fn read_tree(
         &self,
         repository: &Repository,
@@ -1024,10 +1105,13 @@ impl Service {
                     self.repository(
                         "restore",
                         repository,
-                        &["checkout", tree, "--", file],
+                        &["checkout", tree, "--", &format!(":(literal){file}")],
                         None,
                         None,
                     )?;
+                    continue;
+                }
+                if beyond_link(&repository.worktree, file) {
                     continue;
                 }
                 let path = repository.worktree.join(file);
@@ -1039,7 +1123,10 @@ impl Service {
                     }
                 });
                 if let Err(cause) = removal
-                    && cause.kind() != io::ErrorKind::NotFound
+                    && !matches!(
+                        cause.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    )
                 {
                     return Err(error("restore", &repository.worktree, cause.to_string()));
                 }
@@ -1189,6 +1276,12 @@ fn split_nul(text: &str) -> Vec<String> {
 fn nul_bytes(paths: &[&str]) -> Vec<u8> {
     format!("{}\0", paths.join("\0")).into_bytes()
 }
+
+pub(crate) fn beyond_link(worktree: &Path, file: &str) -> bool {
+    file.match_indices('/')
+        .any(|(end, _)| worktree.join(&file[..end]).is_symlink())
+}
+
 fn validate_relative(path: &str, operation: &'static str, worktree: &Path) -> Result<(), Error> {
     if path.is_empty()
         || Path::new(path).is_absolute()

@@ -399,6 +399,37 @@ async fn a_flood_of_queued_rebuilds_for_one_location_builds_it_once() {
     locations.close().unwrap();
 }
 
+#[compio::test]
+async fn a_dots_catalog_read_leaves_its_core_free_while_its_configuration_is_prepared() {
+    let f = fixture("{}", "{}");
+    let info = f
+        .sessions()
+        .get(&session::Id::new("ses_one").unwrap())
+        .unwrap()
+        .unwrap();
+    let catalogs = dots_catalogs(f.factory.clone());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (report, reported) = async_channel::bounded(1);
+    *f.factory.globals.after_read.lock().unwrap() = Some(Box::new(move || {
+        let in_time = released
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .is_ok();
+        report.try_send(in_time).unwrap();
+    }));
+    let call = ycoding_core::exec::spawn_local(async move {
+        catalogs(info, crate::dots::CatalogKind::Selected)
+            .await
+            .is_ok()
+    });
+    ycoding_core::exec::sleep(std::time::Duration::from_millis(50)).await;
+    let _ = release.send(());
+    assert!(
+        reported.recv().await.unwrap(),
+        "the core ran nothing else while the Dots catalog was prepared"
+    );
+    assert!(call.await.unwrap());
+}
+
 struct HeldRebuild {
     reached: async_channel::Receiver<()>,
     release: std::sync::mpsc::Sender<()>,
@@ -909,4 +940,209 @@ async fn next_step_reload_applies_capabilities_and_removes_old_guidance() {
     locations.close().unwrap();
     stop.send(()).unwrap();
     server.await.unwrap();
+}
+
+async fn settled_subscribers(feed: &Feed) -> usize {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut count = feed.subscribers();
+    let mut since = std::time::Instant::now();
+    while since.elapsed() < Duration::from_millis(500) && std::time::Instant::now() < deadline {
+        ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        let current = feed.subscribers();
+        if current != count {
+            count = current;
+            since = std::time::Instant::now();
+        }
+    }
+    count
+}
+
+async fn subscribers_once_released(feed: &Feed, expected: usize) -> usize {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while feed.subscribers() != expected && std::time::Instant::now() < deadline {
+        ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+    }
+    feed.subscribers()
+}
+
+#[compio::test]
+async fn repeated_reloads_of_a_loaded_location_leave_the_feed_subscriber_count_unchanged() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let unloaded = settled_subscribers(&f.feed).await;
+    let info = f.services(&locations).info.clone();
+    locations.reload(&info).unwrap();
+    let loaded = settled_subscribers(&f.feed).await;
+    assert!(
+        loaded > unloaded,
+        "a loaded Location must hold feed subscriptions"
+    );
+    for _ in 0..25 {
+        locations.reload(&info).unwrap();
+    }
+    assert_eq!(
+        subscribers_once_released(&f.feed, loaded).await,
+        loaded,
+        "replaced Location generations must release their feed subscriptions"
+    );
+    locations.close().unwrap();
+}
+
+#[compio::test]
+async fn a_session_running_in_a_replaced_generation_finishes_and_the_feed_count_is_unchanged() {
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (asked, requests) = async_channel::unbounded::<()>();
+    let (release, released) = async_channel::bounded::<()>(1);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let router = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(move || {
+            let asked = asked.clone();
+            let released = released.clone();
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    asked.send(()).await.unwrap();
+                    released.recv().await.unwrap();
+                }
+                axum::http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(TEXT))
+                    .unwrap()
+            }
+        }),
+    );
+    let (stop, stopped) = oneshot::channel();
+    let server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let f = fixture("{}", &policy(&endpoint, "{}"));
+    let locations = f.locations();
+    let info = f.services(&locations).info.clone();
+    locations.reload(&info).unwrap();
+    let old = f.services(&locations);
+    let loaded = settled_subscribers(&f.feed).await;
+    admit(&f, "ses_one", "running").await;
+    let runner = old.production.as_ref().unwrap().runner.clone();
+    let run = ycoding_core::exec::spawn_local(async move {
+        Coordinator::new(Arc::new(runner))
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+    });
+    ycoding_core::exec::timeout(Duration::from_secs(30), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    locations.reload(&info).unwrap();
+    assert_ne!(
+        generation_of(&f.services(&locations)),
+        generation_of(&old),
+        "the running Session must be on a replaced generation"
+    );
+    release.send(()).await.unwrap();
+    ycoding_core::exec::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.store
+            .client()
+            .snapshot()
+            .unwrap()
+            .scan::<ycoding_core::ycoding_store::session::EventTable>(
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+                100,
+            )
+            .unwrap()
+            .into_iter()
+            .any(|event| event
+                .type_
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("session.step.ended"))),
+        "the running Session must record its Step end"
+    );
+    assert_eq!(
+        subscribers_once_released(&f.feed, loaded).await,
+        loaded,
+        "the replaced generation must release its feed subscriptions"
+    );
+    drop(old);
+    locations.close().unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+async fn load_and_evict(f: &Fixture, locations: &Locations) {
+    let info = f.services(locations).info.clone();
+    let locations = locations.clone();
+    ycoding_core::exec::spawn_blocking(move || locations.evict(info.directory.as_lossless(), None))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn load_and_retire(f: &Fixture, locations: &Locations) {
+    let info = f.services(locations).info.clone();
+    locations
+        .retire_directory(info.directory.as_lossless())
+        .unwrap();
+}
+
+#[compio::test]
+async fn evicted_and_retired_generations_leave_the_feed_subscriber_count_unchanged() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    load_and_evict(&f, &locations).await;
+    let expected = settled_subscribers(&f.feed).await;
+    load_and_evict(&f, &locations).await;
+    assert_eq!(
+        subscribers_once_released(&f.feed, expected).await,
+        expected,
+        "an evicted Location generation must release its feed subscriptions"
+    );
+    load_and_retire(&f, &locations);
+    let expected = settled_subscribers(&f.feed).await;
+    load_and_retire(&f, &locations);
+    assert_eq!(
+        subscribers_once_released(&f.feed, expected).await,
+        expected,
+        "a retired Location generation must release its feed subscriptions"
+    );
+    locations.close().unwrap();
+}
+
+#[test]
+fn saving_terminal_preferences_keeps_the_location_generation() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    f.services(&locations);
+    std::thread::sleep(Duration::from_millis(600));
+    let generation = generation_of(&f.services(&locations));
+    for theme in ["ycoding", "nord"] {
+        let temporary = f.roots.config.join(".cli.json.1.1.tmp");
+        std::fs::write(&temporary, format!(r#"{{"theme":{{"name":"{theme}"}}}}"#)).unwrap();
+        std::fs::rename(&temporary, f.roots.config.join("cli.json")).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        generation_of(&f.services(&locations)),
+        generation,
+        "a terminal preference is not Location configuration"
+    );
+    std::fs::write(
+        f.roots.config.join("ycoding.json"),
+        r#"{"username":"after"}"#,
+    )
+    .unwrap();
+    next_generation(&f, &locations, generation);
+    locations.close().unwrap();
 }

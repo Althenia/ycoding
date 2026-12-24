@@ -101,6 +101,17 @@ impl LiveDraft {
         }
     }
 
+    pub(crate) fn show_unsaved(&self, note: LosslessString) {
+        if let Some(active) = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+        {
+            active.pending_deltas.push(note);
+        }
+    }
+
     pub(crate) fn clear(&self) {
         *self.0.lock().unwrap_or_else(|error| error.into_inner()) = None;
     }

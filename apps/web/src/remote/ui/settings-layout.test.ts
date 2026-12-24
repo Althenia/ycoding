@@ -393,3 +393,10 @@ test("on a phone, a long setting description keeps the full width and the latenc
   expect(css).toContain(".preferences .settings .office-settings .list__row:has(.filters) > .list__label,")
   expect(css).toContain(".preferences #latency-settings .defs__row { flex-direction: column;")
 })
+
+describe("Settings and management left menu", () => {
+  test("aligns every menu item's icon and label to the leading edge in every width and theme", async () => {
+    const sheet = await readStylesheet("../remote/ui/settings-page.css")
+    expect(declared(sheet, ".preferences__rail nav button")["justify-content"]).toBe("flex-start")
+  })
+})

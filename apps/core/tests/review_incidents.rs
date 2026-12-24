@@ -280,8 +280,7 @@ fn shell(session: &SessionId, command: &str, source: Option<&str>) -> Input {
 }
 
 #[compio::test]
-async fn an_awake_client_guardrail_rejection_records_its_canonical_source_and_once_records_nothing()
-{
+async fn awake_guardrail_asks_with_a_source_record_an_escalation_and_only_a_rejection_adds_more() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
     assistant(&fixture, "ses_root", "msg_awake");
@@ -315,12 +314,27 @@ async fn an_awake_client_guardrail_rejection_records_its_canonical_source_and_on
             guardrail::Reply::Reject,
         )
         .unwrap();
-    assert_eq!(
-        kinds(&fixture),
-        [(
+    fixture.store.submit(|_| Ok(())).unwrap().wait().unwrap();
+    let approved_id = approved.request.as_ref().unwrap().id.clone();
+    let mut recorded = kinds(&fixture);
+    recorded.sort();
+    let mut expected = vec![
+        (
+            "guardrail-escalated".to_owned(),
+            Some(request_text(&rejected_id)),
+            None,
+        ),
+        (
+            "guardrail-escalated".to_owned(),
+            Some(request_text(&approved_id)),
+            None,
+        ),
+        (
             "guardrail-rejected".to_owned(),
             Some(request_text(&rejected_id)),
-            Some("client".to_owned())
-        )]
-    );
+            Some("client".to_owned()),
+        ),
+    ];
+    expected.sort();
+    assert_eq!(recorded, expected);
 }

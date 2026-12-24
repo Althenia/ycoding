@@ -98,16 +98,16 @@ pub(super) fn collect_recall(state: &State) -> RecallState {
         let TranscriptNotice::Recall(record) = notice else {
             continue;
         };
-        if entries.len() == LISTED {
-            left_out = true;
-            break;
-        }
         let Some(summary) = recall::listed(record) else {
             continue;
         };
         let Some(id) = record["id"].as_str().filter(|id| !id.is_empty()) else {
             continue;
         };
+        if entries.len() == LISTED {
+            left_out = true;
+            break;
+        }
         let created = record["created"].as_f64().unwrap_or(0.0);
         let items = record["data"]["items"]
             .as_array()
@@ -156,7 +156,7 @@ pub(super) fn collect_recall(state: &State) -> RecallState {
             stale,
             left_out,
             incomplete,
-            loading,
+            loading: loading && !stale,
         }
     }
 }
@@ -169,7 +169,7 @@ fn gap_notes(
     [
         (loading, "Older recalls are still loading."),
         (incomplete, "Some recalls could not be read."),
-        (left_out, "Older recalls are not listed here."),
+        (left_out && !loading, "Older recalls are not listed here."),
     ]
     .into_iter()
     .filter_map(|(shown, note)| shown.then_some(note))
@@ -185,6 +185,12 @@ pub(super) fn format_copy_text(entry: &RecallEntry, withheld: bool) -> String {
         }
     }
     lines.join("\n")
+}
+
+fn source_line(title: &str, open: bool) -> (String, String) {
+    let name = view::safe_text(title);
+    let mark = if open { "▾" } else { "▸" };
+    (format!("{mark} {name}"), name)
 }
 
 type Rows = Vec<(String, String)>;
@@ -261,6 +267,9 @@ pub(super) fn render(
             for note in gap_notes(loading, incomplete, left_out) {
                 body = body.child(
                     div()
+                        .id(note)
+                        .role(gpui::Role::Label)
+                        .aria_label(note)
                         .text_size(px(12.5))
                         .text_color(rgb(palette.secondary_ink))
                         .child(note),
@@ -388,15 +397,12 @@ pub(super) fn render(
                     let key = format!("{}#{index}", entry.id);
                     let open = expanded.iter().any(|id| id == &key || id == &entry.id);
                     if !title.is_empty() {
-                        details_col = details_col.child(buttons.choice_id(
+                        let (text, name) = source_line(&title, open);
+                        details_col = details_col.child(buttons.disclosure_id(
                             format!("recall-source-{key}"),
-                            &format!(
-                                "{} {}",
-                                if open { "▾" } else { "▸" },
-                                view::safe_text(&title)
-                            ),
+                            text,
+                            name,
                             open,
-                            true,
                             Event::ToggleRecall(key),
                         ));
                     }
@@ -424,15 +430,16 @@ pub(super) fn render(
                     }
                 }
                 if let Some(value) = withheld {
-                    details_col = details_col.child(buttons.choice_id(
+                    let text = format!(
+                        "{} ({})",
+                        view::safe_text(&value),
+                        if show_withheld { "hide" } else { "show" }
+                    );
+                    details_col = details_col.child(buttons.disclosure_id(
                         format!("recall-withheld-{}", entry.id),
-                        &format!(
-                            "{} ({})",
-                            view::safe_text(&value),
-                            if show_withheld { "hide" } else { "show" }
-                        ),
+                        text.clone(),
+                        text,
                         show_withheld,
-                        true,
                         Event::ToggleRecallWithheld(entry.id.clone()),
                     ));
                 }
@@ -479,6 +486,74 @@ mod tests {
         assert_eq!(
             collect_recall(&state_with_history(Read::Ready(vec![marker("loading")]))),
             RecallState::Loading
+        );
+    }
+
+    #[test]
+    fn the_sheet_never_says_both_loading_and_not_listed() {
+        let marker = |name: &str| {
+            TranscriptNotice::Recall(std::sync::Arc::new(serde_json::json!({name: true})))
+        };
+        let receipts = |count: usize| {
+            (0..count).map(|index| {
+                let mut record = sample_recall();
+                record["id"] = format!("rec_{index}").into();
+                TranscriptNotice::Recall(std::sync::Arc::new(record))
+            })
+        };
+        let notes = |state: &State| match collect_recall(state) {
+            RecallState::Ready {
+                loading,
+                incomplete,
+                left_out,
+                ..
+            } => gap_notes(loading, incomplete, left_out).collect::<Vec<_>>(),
+            other => panic!("expected a list, got {other:?}"),
+        };
+        let listed = |rows: Vec<TranscriptNotice>| notes(&state_with_history(Read::Ready(rows)));
+        let capped = [marker("olderLeftOut"), marker("loading")]
+            .into_iter()
+            .chain(receipts(1))
+            .collect();
+        assert_eq!(listed(capped), ["Older recalls are still loading."]);
+        let overfull = std::iter::once(marker("loading"))
+            .chain(receipts(LISTED + 1))
+            .collect();
+        assert_eq!(listed(overfull), ["Older recalls are still loading."]);
+        assert_eq!(
+            listed(receipts(LISTED + 1).collect()),
+            ["Older recalls are not listed here."]
+        );
+        assert!(listed(receipts(LISTED).collect()).is_empty());
+        let full_with_gap = std::iter::once(marker("incomplete"))
+            .chain(receipts(LISTED))
+            .collect();
+        assert_eq!(listed(full_with_gap), ["Some recalls could not be read."]);
+        let mut disconnected = state_with_history(Read::Ready(
+            std::iter::once(marker("loading"))
+                .chain(receipts(1))
+                .collect(),
+        ));
+        disconnected.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 10,
+            version: "test".into(),
+            pid: 1,
+        };
+        assert!(notes(&disconnected).is_empty());
+    }
+
+    #[test]
+    fn a_source_line_is_named_without_its_disclosure_mark() {
+        assert_eq!(
+            source_line("memory facts/seed-1", false),
+            (
+                "▸ memory facts/seed-1".to_owned(),
+                "memory facts/seed-1".to_owned()
+            )
+        );
+        assert_eq!(
+            source_line("memory facts/seed-1", true).0,
+            "▾ memory facts/seed-1"
         );
     }
 
@@ -663,5 +738,9 @@ mod tests {
         assert!(cx.debug_bounds("recall-details-rec_1").is_some());
         assert!(cx.debug_bounds("recall-withheld-rec_1").is_some());
         assert!(cx.debug_bounds("recall-jump-rec_1").is_some());
+        let details = cx.debug_bounds("recall-details-rec_1").unwrap();
+        let source = cx.debug_bounds("recall-source-rec_1#1").unwrap();
+        assert_eq!(source.left(), details.left());
+        assert!(source.size.width < details.size.width);
     }
 }

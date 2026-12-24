@@ -1,6 +1,9 @@
+use std::{future::Future, pin::Pin, sync::Arc};
 use ycoding_core::session::{
+    compaction_execution::{self, ManifestFuture},
     compaction_job::{AdmitInput, CompactionError, EndInput, FailInput, Lease, Target},
     context_manifest::{Manifest, manifest_digest, parse_manifest},
+    runner::Clock,
     store::Service,
 };
 use ycoding_schema::{
@@ -925,4 +928,179 @@ async fn advisory_deterministic_failure_does_not_poison_mandatory_compaction() {
         )
         .await
     );
+}
+
+type Wait = Pin<Box<dyn Future<Output = ()> + Send>>;
+type Waiting = Arc<dyn Fn() -> Wait + Send + Sync>;
+
+struct SteppedClock {
+    heartbeat: async_channel::Receiver<()>,
+    waiting: Waiting,
+}
+
+impl Clock for SteppedClock {
+    fn now(&self) -> i64 {
+        20
+    }
+    fn sleep(&self, milliseconds: u64) -> Wait {
+        if milliseconds > 1_000 {
+            let heartbeat = self.heartbeat.clone();
+            return Box::pin(async move { heartbeat.recv().await.unwrap() });
+        }
+        (self.waiting)()
+    }
+}
+
+fn smaller_manifest(seq: i64) -> Manifest {
+    let content = format!(
+        r#"{{"schemaVersion":1,"baseContextRevision":0,"coveredThrough":{{"messageID":"msg_input","seq":{seq}}},"protectedState":[],"exclusions":[],"inputTokens":10,"retainedTokens":4}}"#
+    );
+    parse_manifest(&parse_json(&content).unwrap()).unwrap()
+}
+
+fn owner(job: &ycoding_store::session::Job) -> String {
+    job.lease_owner
+        .as_ref()
+        .and_then(|value| value.as_str())
+        .unwrap()
+        .to_string()
+}
+
+async fn running_job() -> (ycoding_store::Store, Service, session_compaction::Id, i64) {
+    let (store, service, message, seq) = prepared().await;
+    let job = service
+        .compaction_admit(
+            admission(&message, seq, session_compaction::Trigger::Mandatory),
+            10,
+        )
+        .await
+        .unwrap();
+    let job = session_compaction::Id::decode(&JsonValue::String(job.id)).unwrap();
+    (store, service, job, seq)
+}
+
+fn assert_one_summary(
+    store: &ycoding_store::Store,
+    job: &ycoding_store::session::Job,
+    expected: &Manifest,
+) {
+    assert_eq!(job.status.as_str(), Some("ended"));
+    assert_eq!(
+        job.manifest_digest
+            .as_ref()
+            .and_then(|value| value.as_str()),
+        Some(manifest_digest(expected).as_str())
+    );
+    let events = event_types(store);
+    let count = |kind: &str| {
+        events
+            .iter()
+            .filter(|event| event.starts_with(kind))
+            .count()
+    };
+    assert_eq!(count("session.compaction.ended"), 1, "{events:?}");
+    assert_eq!(count("session.compaction.failed"), 0, "{events:?}");
+}
+
+#[compio::test]
+async fn a_heartbeat_that_finds_its_own_job_settled_returns_the_settled_job() {
+    let (store, service, id, seq) = running_job().await;
+    let (beat, heartbeat) = async_channel::unbounded();
+    let clock = SteppedClock {
+        heartbeat,
+        waiting: Arc::new(|| -> Wait { Box::pin(std::future::ready(())) }),
+    };
+    let builder = |job: ycoding_store::session::Job| -> ManifestFuture<'_> {
+        let (service, beat) = (service.clone(), beat.clone());
+        Box::pin(async move {
+            service
+                .compaction_end(settlement(
+                    &job,
+                    &owner(&job),
+                    manifest("msg_input", seq),
+                    1,
+                ))
+                .await
+                .unwrap();
+            beat.send(()).await.unwrap();
+            std::future::pending::<Result<Manifest, session_compaction::FailureCode>>().await
+        })
+    };
+    let job = ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(30),
+        compaction_execution::run(&service, &clock, &id, &builder),
+    )
+    .await
+    .expect("the run did not finish")
+    .expect("a settled job must not fail its own run");
+    assert_one_summary(&store, &job, &manifest("msg_input", seq));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AfterTakeover {
+    Heartbeat,
+    Settle,
+    Fail,
+}
+
+#[compio::test]
+async fn a_run_that_lost_its_lease_waits_for_the_new_owner_and_writes_no_second_summary() {
+    for next in [
+        AfterTakeover::Heartbeat,
+        AfterTakeover::Settle,
+        AfterTakeover::Fail,
+    ] {
+        let (store, service, id, seq) = running_job().await;
+        let (beat, heartbeat) = async_channel::unbounded();
+        let clock = SteppedClock {
+            heartbeat,
+            waiting: {
+                let (service, id) = (service.clone(), id.clone());
+                Arc::new(move || -> Wait {
+                    let (service, id) = (service.clone(), id.clone());
+                    Box::pin(async move {
+                        let job = service.compaction_job(&id).unwrap().unwrap();
+                        if job.status.as_str() == Some("running") {
+                            service
+                                .compaction_end(settlement(
+                                    &job,
+                                    "owner-b",
+                                    smaller_manifest(seq),
+                                    1,
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                    })
+                })
+            },
+        };
+        let builder = |job: ycoding_store::session::Job| -> ManifestFuture<'_> {
+            let (service, id, beat) = (service.clone(), id.clone(), beat.clone());
+            Box::pin(async move {
+                let expired = job.lease_expires_at.unwrap() + 1;
+                service
+                    .compaction_claim(Target::Job(id), lease("owner-b", expired, expired * 2))
+                    .await
+                    .unwrap()
+                    .expect("the expired lease is taken over");
+                match next {
+                    AfterTakeover::Heartbeat => {
+                        beat.send(()).await.unwrap();
+                        std::future::pending().await
+                    }
+                    AfterTakeover::Settle => Ok(manifest("msg_input", seq)),
+                    AfterTakeover::Fail => Err(session_compaction::FailureCode::ProviderFailed),
+                }
+            })
+        };
+        let job = ycoding_core::exec::timeout(
+            std::time::Duration::from_secs(30),
+            compaction_execution::run(&service, &clock, &id, &builder),
+        )
+        .await
+        .expect("the run did not finish")
+        .unwrap_or_else(|error| panic!("{next:?}: a lost lease failed the run: {error}"));
+        assert_one_summary(&store, &job, &smaller_manifest(seq));
+    }
 }

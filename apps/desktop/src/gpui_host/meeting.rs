@@ -230,6 +230,17 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    fn follow_meeting(&mut self, page: Screen) {
+        if matches!(
+            self.screen,
+            Screen::Translation | Screen::Sources | Screen::Ask
+        ) {
+            return;
+        }
+        self.screen = page;
+        self.tab = page.tab();
+    }
+
     pub(super) fn new(directory: Option<String>) -> Self {
         Self {
             clock: RecordingClock::default(),
@@ -521,8 +532,7 @@ impl Desktop {
                 panel.mode = Participation::default();
                 self.inputs.retain(|k, _| !k.starts_with("meeting-"));
             } else {
-                panel.tab = Tab::Transcript;
-                panel.screen = Screen::Live;
+                panel.follow_meeting(Screen::Live);
             }
             panel.refresh_recap = false;
             panel.clock = RecordingClock::default();
@@ -560,8 +570,7 @@ impl Desktop {
             && (previous.id() != view.id() || !previous.room.as_ref().is_some_and(Room::terminal))
         {
             self.inputs.remove("meeting-speech");
-            panel.tab = Tab::Notes;
-            panel.screen = Screen::Recap;
+            panel.follow_meeting(Screen::Recap);
             panel.refresh_recap = true;
         }
         if previous.room.is_some() && view.room.is_none() {
@@ -1346,7 +1355,7 @@ impl Desktop {
             header = header.child(if glyphs {
                 self.icon_button(&format!("meeting-{id}"), label, glyph, p, action)
             } else {
-                self.button(&format!("meeting-{id}"), label, None, action)
+                self.button(format!("meeting-{id}"), label, None, action)
             });
         }
         let compact =
@@ -3824,6 +3833,25 @@ mod tests {
         state.chat.selected_session = None;
         state.chat.session = None;
         assert_eq!(meeting_location(&state, &draft).as_deref(), Some("/alpha"));
+    }
+
+    #[test]
+    fn a_chosen_meeting_page_stays_when_an_ended_meeting_loads() {
+        for (open, shown) in [
+            (Screen::Translation, Screen::Translation),
+            (Screen::Sources, Screen::Sources),
+            (Screen::Ask, Screen::Ask),
+            (Screen::Live, Screen::Recap),
+            (Screen::Home, Screen::Recap),
+        ] {
+            let mut panel = Panel::new(None);
+            panel.screen = open;
+            panel.tab = open.tab();
+            panel.follow_meeting(Screen::Live);
+            panel.follow_meeting(Screen::Recap);
+            assert_eq!(panel.screen.label(), shown.label(), "from {}", open.label());
+            assert!(panel.tab == shown.tab(), "tab from {}", open.label());
+        }
     }
 
     struct Scene(Sender<super::super::Action>, ScrollHandle, View);

@@ -343,7 +343,7 @@ async fn platform(
         config: Arc::new(
             Configuration::load(LoadOptions {
                 directory: path.into(),
-                roots: roots.clone(),
+                roots: Roots::development(path).unwrap(),
                 project: false,
                 file: None,
                 content: Some(config.into()),
@@ -583,7 +583,11 @@ fn incident_operations_carry_the_released_roles_scopes_and_errors() {
             if session_roles { 2 } else { 0 }
         );
         for entry in &descriptor.role_scopes {
-            assert_eq!(entry.scopes, [v5::ScopeKind::Session as i32], "{name}");
+            assert_eq!(
+                entry.scopes,
+                [v5::ScopeKind::Session as i32, v5::ScopeKind::Machine as i32],
+                "{name}"
+            );
         }
         for error in [
             v5::InvalidRequestError::full_name(),
@@ -1076,7 +1080,48 @@ async fn local_guidance_follows_the_location_capability_and_clear_keeps_a_monoto
 
 #[compio::test]
 async fn remote_guidance_uses_the_verified_session_location_and_rejects_caller_placement() {
-    let fixture = Fixture::new().await;
+    let mut fixture = Fixture::new().await;
+    let machine_directory = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+    let services = platform(
+        &machine_directory,
+        "prj_incident_machine",
+        &Roots::development(&fixture.path).unwrap(),
+        DENIED,
+    )
+    .await;
+    fixture
+        .platforms
+        .insert(machine_directory.to_str().unwrap().to_owned(), services);
+    let managed_session = format!("{}_managed", fixture.allowed_session);
+    let parent = world()
+        .core
+        .sessions
+        .get(
+            &ycoding_core::ycoding_schema::session::Id::new(fixture.allowed_session.as_str())
+                .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    world()
+        .core
+        .sessions
+        .create(ycoding_store::session::NewEvent {
+            id: format!("evt_create_{managed_session}").into(),
+            aggregate_id: managed_session.as_str().into(),
+            created: now(),
+            type_: "session.created.2".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", managed_session.as_str())
+                .field("projectID", &parent.project_id)
+                .field("location", &parent.location)
+                .field("parentID", fixture.allowed_session.as_str())
+                .field("agent", "build")
+                .field("title", "Managed")
+                .field("created", &(now() as f64))
+                .finish(),
+        })
+        .await
+        .unwrap();
     let at = now() - HOUR;
     fixture
         .insert(vec![
@@ -1117,7 +1162,14 @@ async fn remote_guidance_uses_the_verified_session_location_and_rejects_caller_p
         Some("forbidden")
     );
     invalid(remote(session("ses_incident_unknown"), None).await);
-    invalid(remote(machine(), None).await);
+    let placed_by_backend: v5::IncidentGuidanceGetResult = success(remote(machine(), None).await);
+    assert!(!placed_by_backend.data.enabled);
+    assert!(placed_by_backend.data.text.is_some());
+    let chosen = invalid(remote(machine(), Some(fixture.allowed.clone())).await);
+    assert_eq!(
+        chosen.kind.as_ref().map(units).as_deref(),
+        Some("forbidden")
+    );
     invalid(remote(located(&fixture.allowed), None).await);
     let clear = |scope: v5::Scope, directory: Option<String>| {
         call(
@@ -1142,11 +1194,29 @@ async fn remote_guidance_uses_the_verified_session_location_and_rejects_caller_p
         Some("forbidden")
     );
     invalid(clear(session("ses_incident_unknown"), None).await);
-    invalid(clear(machine(), None).await);
+    let chosen = invalid(clear(machine(), Some(fixture.allowed.clone())).await);
+    assert_eq!(
+        chosen.kind.as_ref().map(units).as_deref(),
+        Some("forbidden")
+    );
+    let refused = invalid(clear(session(&managed_session), None).await);
+    assert_eq!(
+        (
+            refused.kind.as_ref().map(units).as_deref(),
+            units(&refused.message).as_str()
+        ),
+        (
+            Some("subagent_read_only"),
+            "Managed subagents are read-only"
+        )
+    );
     invalid(clear(located(&fixture.allowed), None).await);
     let untouched: v5::IncidentGuidanceGetResult =
         success(remote(session(&fixture.allowed_session), None).await);
     assert_eq!(untouched.data.cleared_at, None);
+    let from_machine: v5::IncidentGuidanceClearResult = success(clear(machine(), None).await);
+    assert_eq!(from_machine.data.text, None);
+    assert!(from_machine.data.cleared_at.is_some());
     let cleared: v5::IncidentGuidanceClearResult =
         success(clear(session(&fixture.allowed_session), None).await);
     assert!(cleared.data.enabled);

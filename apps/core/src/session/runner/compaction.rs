@@ -1232,7 +1232,7 @@ fn budget_error(pressure: i64, cap: i64) -> Error {
     )
 }
 
-fn non_negative(value: i64) -> ycoding_schema::schema::NonNegativeInt {
+pub(super) fn non_negative(value: i64) -> ycoding_schema::schema::NonNegativeInt {
     ycoding_schema::schema::NonNegativeInt::new(value.max(0))
         .expect("clamped value is non-negative")
 }

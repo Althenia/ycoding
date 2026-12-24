@@ -1,10 +1,11 @@
 use crate::exec::{
-    budgets::{BudgetHandle, BudgetRegistry, EventLane, OwnedEventLease},
+    budgets::{BudgetHandle, BudgetRegistry, CacheOwner, EventLane, OwnedEventLease},
     governor::{Governor, PermitError, SliceTracker},
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     ops::{Bound, Deref},
+    panic::Location,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -81,6 +82,31 @@ pub enum GapReason {
     QueueBytes,
     ProcessBudget,
     FeedLag,
+}
+
+impl GapReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::QueueCapacity => "queue_capacity",
+            Self::QueueBytes => "queue_bytes",
+            Self::ProcessBudget => "process_budget",
+            Self::FeedLag => "feed_lag",
+        }
+    }
+}
+
+const OVERFLOW_LOG_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+struct Dropped {
+    reason: GapReason,
+    items: usize,
+    bytes: usize,
+}
+
+struct OverflowBurst {
+    logged: Instant,
+    repeats: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +189,7 @@ struct Shared {
     max_subscriber_bytes: usize,
     process_budget: Option<BudgetHandle>,
     wakes: wake::Pool,
+    overflow_bursts: Mutex<BTreeMap<(&'static Location<'static>, &'static str), OverflowBurst>>,
     state: Mutex<State>,
     usage: Arc<UsagePublisher>,
 }
@@ -711,6 +738,7 @@ struct Queue {
     strict: bool,
     active: AtomicBool,
     issued: std::sync::atomic::AtomicU64,
+    subscribed: &'static Location<'static>,
     state: Mutex<Backlog>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
@@ -718,21 +746,28 @@ struct Queue {
 #[derive(Default)]
 struct Backlog {
     expected: u64,
-    pending: std::collections::BTreeMap<u64, SharedItem>,
+    pending: BTreeMap<u64, SharedItem>,
     pending_bytes: usize,
-    skipped: std::collections::BTreeMap<u64, u64>,
+    skipped: BTreeMap<u64, u64>,
     items: VecDeque<SharedItem>,
     streaming_count: usize,
     replaceable_count: usize,
     queued_bytes: usize,
     overflowed: bool,
     gap: Option<GapReport>,
+    dropped: Option<Dropped>,
     wake_position: Option<u64>,
 }
 
 impl Backlog {
     fn overflow(&mut self, position: u64, reason: GapReason) {
+        let dropped = (!self.overflowed).then(|| Dropped {
+            reason,
+            items: self.items.len() + self.pending.len(),
+            bytes: self.queued_bytes + self.pending_bytes,
+        });
         *self = Self {
+            dropped,
             overflowed: true,
             gap: Some(GapReport {
                 watermark: position,
@@ -945,6 +980,7 @@ impl Feed {
             max_subscriber_bytes,
             process_budget,
             wakes: wake::Pool::new(),
+            overflow_bursts: Mutex::default(),
             state: Mutex::new(State {
                 latest: 0,
                 budget: Arc::default(),
@@ -1022,14 +1058,65 @@ impl Feed {
         drop(expired);
         for (id, queue) in entries.drain() {
             queue.active.store(false, Ordering::Release);
-            {
+            let dropped = {
                 let mut backlog = lock(&queue.state);
                 backlog.overflow(position, GapReason::FeedLag);
+                backlog.dropped.take()
+            };
+            if let Some(dropped) = dropped {
+                self.report_overflow(&queue, dropped, None);
             }
             operations::record(Metric::EventSubscriberOverflow, 1, Outcome::Busy);
             self.0.wakes.schedule(id, &queue, position);
         }
         self.0.usage.rescan(&self.0);
+    }
+
+    fn report_overflow(&self, queue: &Queue, dropped: Dropped, lane: Option<EventLane>) {
+        let reason = dropped.reason.label();
+        let now = Instant::now();
+        let repeats = {
+            let mut bursts = lock(&self.0.overflow_bursts);
+            let key = (queue.subscribed, reason);
+            match bursts.get_mut(&key) {
+                Some(burst) if now.duration_since(burst.logged) < OVERFLOW_LOG_WINDOW => {
+                    burst.repeats += 1;
+                    return;
+                }
+                _ => bursts
+                    .insert(
+                        key,
+                        OverflowBurst {
+                            logged: now,
+                            repeats: 0,
+                        },
+                    )
+                    .map_or(0, |burst| burst.repeats),
+            }
+        };
+        let registry = self.0.process_budget.as_ref().map(BudgetHandle::registry);
+        let lane_bytes = registry.zip(lane).map_or(0, |(registry, lane)| {
+            registry.lane_usage(lane).logical_bytes
+        });
+        let event_bytes = registry.map_or(0, |registry| {
+            registry
+                .owner_usage(CacheOwner::EventAndQueueBuffers)
+                .logical_bytes
+        });
+        let lane = lane.map_or_else(|| "none".to_owned(), |lane| format!("{lane:?}"));
+        tracing::warn!(
+            reason,
+            subscriber = %queue.subscribed,
+            held_items = dropped.items,
+            held_bytes = dropped.bytes,
+            capacity = queue.capacity,
+            max_bytes = queue.max_bytes,
+            lane = lane.as_str(),
+            lane_bytes,
+            event_bytes,
+            repeats,
+            "event feed subscriber overflowed"
+        );
     }
 
     pub fn watermark(&self) -> u64 {
@@ -1060,6 +1147,7 @@ impl Feed {
         Ok(())
     }
 
+    #[track_caller]
     pub fn subscribe(
         &self,
         scope: Scope,
@@ -1079,6 +1167,7 @@ impl Feed {
         .map(|(subscriber, _)| subscriber)
     }
 
+    #[track_caller]
     pub fn subscribe_with_watermark(
         &self,
         scope: Scope,
@@ -1097,6 +1186,7 @@ impl Feed {
         )
     }
 
+    #[track_caller]
     pub fn subscribe_with_watermark_lossy(
         &self,
         scope: Scope,
@@ -1115,6 +1205,7 @@ impl Feed {
         )
     }
 
+    #[track_caller]
     pub fn subscribe_durable_only(
         &self,
         scope: Scope,
@@ -1134,6 +1225,7 @@ impl Feed {
         .map(|(subscriber, _)| subscriber)
     }
 
+    #[track_caller]
     pub fn subscribe_durable_session(
         &self,
         session: session::Id,
@@ -1207,6 +1299,7 @@ impl Feed {
         Ok((subscriber, recovery))
     }
 
+    #[track_caller]
     pub fn subscribe_recovery(
         &self,
         types: &[&str],
@@ -1215,6 +1308,7 @@ impl Feed {
         self.filtered(Scope::Global, types, RECOVERY_LIMIT, wake)
     }
 
+    #[track_caller]
     pub fn subscribe_consumer(
         &self,
         types: &[&str],
@@ -1223,6 +1317,7 @@ impl Feed {
         self.filtered(Scope::Global, types, WATCHER_LIMIT, wake)
     }
 
+    #[track_caller]
     pub fn subscribe_types(
         &self,
         scope: Scope,
@@ -1232,6 +1327,7 @@ impl Feed {
         self.filtered(scope, types, MAX_SUBSCRIBERS, wake)
     }
 
+    #[track_caller]
     fn filtered(
         &self,
         scope: Scope,
@@ -1261,6 +1357,7 @@ impl Feed {
     }
 
     #[cfg(test)]
+    #[track_caller]
     pub(crate) fn subscribe_types_unbounded(
         &self,
         scope: Scope,
@@ -1281,6 +1378,7 @@ impl Feed {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[track_caller]
     fn subscribe_inner(
         &self,
         scope: Scope,
@@ -1302,6 +1400,7 @@ impl Feed {
             strict,
             active: AtomicBool::new(true),
             issued: std::sync::atomic::AtomicU64::new(0),
+            subscribed: Location::caller(),
             state: Mutex::new(Backlog::default()),
             wake: Box::new(wake),
         });
@@ -1456,11 +1555,14 @@ impl Feed {
                 if !queue.active.load(Ordering::Acquire) {
                     continue;
                 }
-                let (wake, overflowed) = {
+                let (wake, overflowed, dropped) = {
                     let mut backlog = lock(&queue.state);
                     let wake = backlog.deliver_shared(&queue, ticket, &item);
-                    (wake, backlog.overflowed)
+                    (wake, backlog.overflowed, backlog.dropped.take())
                 };
+                if let Some(dropped) = dropped {
+                    self.report_overflow(&queue, dropped, Some(lane));
+                }
                 if let Some(position) = wake {
                     self.0.wakes.schedule(id, &queue, position);
                 }
@@ -2131,6 +2233,81 @@ mod tests {
         drop(sub_b);
         drop(feed);
         store.shutdown().unwrap();
+    }
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_full_queue_and_an_exhausted_budget_are_logged_apart_once_per_burst_without_payload() {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let log = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        let store_full = disposable_store();
+        let store_budget = disposable_store();
+        let full = Feed::attach_with(&store_full.client(), 4, 2);
+        let budget = Feed::attach_with_budget(
+            &store_budget.client(),
+            4,
+            64,
+            Arc::new(BudgetRegistry::new()),
+        );
+        let event = |id: String| Ephemeral {
+            id: id.into(),
+            created: 1,
+            session: None,
+            location: None,
+            metadata: None,
+            data: Data::ConfigUpdated(Box::new(ycoding_schema::config::Empty)),
+        };
+        tracing::subscriber::with_default(log, || {
+            for burst in 0..3 {
+                let queued = full.subscribe(Scope::Global, None, || {}).unwrap();
+                for index in 0..3 {
+                    full.publish(event(format!("evt_private_{burst}_{index}")));
+                }
+                assert!(queued.next().is_err());
+            }
+            let starved = budget.subscribe(Scope::Global, None, || {}).unwrap();
+            budget.publish(event(format!(
+                "evt_private_{}",
+                "x".repeat(17 * 1024 * 1024)
+            )));
+            assert!(starved.next().is_err());
+        });
+        let text = String::from_utf8(lock(&lines.0).clone()).unwrap();
+        let logged = text
+            .lines()
+            .filter(|line| line.contains("event feed subscriber overflowed"))
+            .collect::<Vec<_>>();
+        assert_eq!(logged.len(), 2, "{text}");
+        assert!(logged[0].contains(r#"reason="queue_capacity""#), "{text}");
+        assert!(logged[0].contains("held_items=2"), "{text}");
+        assert!(!logged[0].contains("held_bytes=0"), "{text}");
+        assert!(logged[1].contains(r#"reason="process_budget""#), "{text}");
+        assert!(logged[1].contains("held_items=0"), "{text}");
+        assert!(
+            logged.iter().all(|line| line.contains("event_feed.rs:")),
+            "{text}"
+        );
+        assert!(!text.contains("evt_private"), "{text}");
+        store_full.shutdown().unwrap();
+        store_budget.shutdown().unwrap();
     }
 
     #[test]

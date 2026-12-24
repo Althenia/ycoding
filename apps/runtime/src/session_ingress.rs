@@ -117,6 +117,11 @@ fn failure(error: IngressError) -> Failure {
         {
             Failure::Conflict(error.to_string())
         }
+        IngressError::Execution(ycoding_core::session::run_coordinator::Error::Runner(error))
+            if error.r#type.as_str() == Some(ycoding_core::session::run_coordinator::DISK_FULL) =>
+        {
+            crate::handlers::disk_full(ycoding_core::ycoding_store::Error::DiskFull.to_string())
+        }
         IngressError::Execution(error) => Failure::Unavailable(error.to_string()),
     }
 }

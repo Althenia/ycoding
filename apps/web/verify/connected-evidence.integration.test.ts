@@ -197,6 +197,32 @@ test("history range, selected output and uncertain delivery stay local until one
   } finally { await page.close() }
 }, 60_000)
 
+test("a reader who scrolled away from the inspected event keeps their place when a new event arrives", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.navigate(`${url}?scenario=connected-evidence-1440&sessionView=timeline&theme=dark`)
+    await activate(page, '.timeline-history__actions button:first-child')
+    await activate(page, '.timeline-history [aria-label="Inspect event"]')
+    await page.pressKey("End", "End", 35)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    const scroller = `document.querySelector('.conversation-pane[data-session-view="timeline"]').closest('.workspace__scroll')`
+    const selected = `document.querySelector('.swimlanes__card[aria-pressed="true"]')`
+    await until(page, `!!${selected}`)
+    await page.evaluate(`new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))`)
+    await page.evaluate(`(() => { const view = ${scroller}; view.scrollTop += view.scrollTop > 60 ? -60 : 60 })()`)
+    await page.evaluate(`new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))`)
+    const place = `[Math.round(${scroller}.scrollTop), Math.round(${selected}.getBoundingClientRect().top)]`
+    const before = await page.evaluate(place, decodeArray(decodeNumber))
+    const cards = await page.evaluate(`document.querySelectorAll('.swimlanes__card').length`, decodeNumber)
+    await page.evaluate(`(() => { const sid = new URLSearchParams(location.search).get('session_id') ?? 'ses_fixture'; let seq = 990000; window.remoteEmit({ type: 'session.step.started', durable: { aggregateID: sid, seq: seq++, version: 1 }, data: { assistantMessageID: 'msg_later', agent: 'god', model: { providerID: 'openai', id: 'gpt-6' } } }); window.remoteEmit({ type: 'session.tool.called', durable: { aggregateID: sid, seq: seq++, version: 1 }, data: { assistantMessageID: 'msg_later', callID: 'call_later', tool: 'shell', input: { command: 'bun test later' }, executed: false } }) })()`)
+    await until(page, `document.querySelectorAll('.swimlanes__card').length > ${cards}`)
+    await page.evaluate(`new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))`)
+    expect(await page.evaluate(place, decodeArray(decodeNumber))).toEqual(before)
+  } finally {
+    await page.close()
+  }
+}, 40_000)
+
 test("1000×600: Tab reveals Compare and reaches Attach both without scrolling the page", async () => {
   const page = await browser.openPage()
   try {

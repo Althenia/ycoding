@@ -1888,6 +1888,7 @@ impl SharedError {
             Error::UnregisteredTable(name) => Error::UnregisteredTable(name),
             Error::UnregisteredIndex => Error::UnregisteredIndex,
             Error::SnapshotLimit => Error::SnapshotLimit,
+            Error::DiskFull => Error::DiskFull,
             Error::Closed => Error::Closed,
             Error::WriterFenced => Error::WriterFenced,
             _ => Error::Record(Box::new(self.clone())),

@@ -145,7 +145,8 @@ impl SessionResolver for Resolver {
             }
             let (session, services) = self
                 .locations
-                .session(target)
+                .session_async(target)
+                .await
                 .map_err(|_| Failure::Defect("Session Location is unavailable".into()))?;
             let runner = services
                 .production
@@ -175,7 +176,8 @@ impl SessionResolver for Resolver {
             current().await?;
             let (session, services) = self
                 .locations
-                .session(target)
+                .session_async(target)
+                .await
                 .map_err(|_| Failure::Defect("Session Location is unavailable".into()))?;
             let runner = services
                 .production
@@ -1673,6 +1675,32 @@ mod tests {
 
     fn retirement() -> ycoding_core::exec::TaskHandle<()> {
         ycoding_core::exec::spawn(std::future::pending())
+    }
+
+    #[compio::test]
+    async fn a_call_for_a_session_with_an_unloaded_location_leaves_its_core_free() {
+        let production = crate::production::tests::fixture("{}", "{}");
+        let locations = production.locations();
+        let target = session::Id::new("ses_one").unwrap();
+        let info = production.sessions().get(&target).unwrap().unwrap();
+        let (release, held) = locations.hold_boot(&info);
+        let resolver = Resolver {
+            locations: locations.clone(),
+        };
+        let current: CurrentCheck = Arc::new(|| Box::pin(async { Ok(()) }));
+        let call = ycoding_core::exec::spawn_local(async move {
+            resolver
+                .catalog(&target, current, Cancellation::default())
+                .await
+                .is_ok()
+        });
+        ycoding_core::exec::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = release.send(());
+        assert!(
+            held.join().unwrap(),
+            "the core ran nothing else while the Location boot was held"
+        );
+        call.await.unwrap();
     }
 
     #[compio::test]

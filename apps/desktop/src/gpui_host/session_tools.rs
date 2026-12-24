@@ -923,7 +923,9 @@ impl Desktop {
                 editor.uncertain = operation.durable()
                     && matches!(
                         error,
-                        WorkspaceError::NotConfirmed(_) | WorkspaceError::SideChatSetup(_)
+                        WorkspaceError::NotConfirmed(_)
+                            | WorkspaceError::Reported(_)
+                            | WorkspaceError::SideChatSetup(_)
                     );
                 editor.error = Some(error.to_string());
             }
@@ -1705,20 +1707,12 @@ impl Desktop {
             )
             .when_some(editor.error.as_deref(), |body, error| {
                 body.child(
-                    div()
-                        .id("session-tool-error")
-                        .role(Role::Alert)
-                        .text_color(rgb(palette.danger_ink))
-                        .child(view::safe_text(error)),
+                    super::companion::status(error, true).text_color(rgb(palette.danger_ink)),
                 )
             })
             .when_some(editor.notice.as_deref(), |body, note| {
                 body.child(
-                    div()
-                        .id("session-tool-status")
-                        .role(Role::Status)
-                        .text_color(rgb(palette.secondary_ink))
-                        .child(view::safe_text(note)),
+                    super::companion::status(note, false).text_color(rgb(palette.secondary_ink)),
                 )
             })
             .when(busy, |body| {
@@ -2876,6 +2870,31 @@ impl ToolControls {
         self.button_with_id(id, label, Some(active), enabled, ButtonTone::Quiet, event)
     }
 
+    fn disclosure_id(
+        &self,
+        id: String,
+        text: String,
+        name: String,
+        open: bool,
+        event: Event,
+    ) -> AnyElement {
+        let emit = self.emit.clone();
+        let button = gpui_view::action_button(
+            id,
+            text,
+            name,
+            Some(open),
+            Rc::new(move || emit(event.clone())),
+        );
+        panels::choice(button, open, self.palette)
+            .whitespace_normal()
+            .h_auto()
+            .min_h(px(28.))
+            .self_start()
+            .max_w_full()
+            .into_any_element()
+    }
+
     fn button(
         &self,
         label: &str,
@@ -3122,6 +3141,25 @@ mod tests {
         assert_eq!(queueable(&draft), Some("Run the voice tests".into()));
         draft.edit("/pending".into());
         assert_eq!(queueable(&draft), None);
+    }
+
+    #[test]
+    fn a_refusal_line_is_named_for_accessibility_by_its_text() {
+        use gpui::{Element as _, IntoElement as _};
+        for (text, error, role) in [
+            (
+                "Nothing was undone. Not restored: the folder is not a Git repository",
+                true,
+                Role::Alert,
+            ),
+            ("Pending message updated.", false, Role::Status),
+        ] {
+            let line = crate::gpui_host::companion::status(text, error).into_element();
+            assert_eq!(line.a11y_role(), Some(role));
+            let mut node = gpui::accesskit::Node::new(role);
+            line.write_a11y_info(&mut node);
+            assert_eq!(node.label(), Some(text));
+        }
     }
 
     #[gpui::test]

@@ -636,7 +636,7 @@ pub fn retire_batch(
         return Ok(Retirement::Blocked { notice });
     }
     client
-        .submit_background(move |tx| {
+        .submit_reclaim(move |tx| {
             let high = high_water(tx)?;
             let covered = bounded(covered_tx(tx)?, held, high);
             let floor = cursor(tx, RETIRED)?;

@@ -1551,6 +1551,7 @@ pub(crate) fn restore_stale_asks(
     session: &str,
     asks: Vec<Ask>,
     bindings: Vec<(String, crate::scenario_sync::Key)>,
+    mark: Option<&str>,
 ) -> bool {
     if asks.is_empty() {
         return false;
@@ -1560,7 +1561,9 @@ pub(crate) fn restore_stale_asks(
     let restored: Vec<Ask> = asks
         .into_iter()
         .map(|mut ask| {
-            ask.stale = Some(crate::view::STALE_ANSWER.to_owned());
+            if let Some(mark) = mark {
+                ask.stale = Some(mark.to_owned());
+            }
             ask
         })
         .collect();

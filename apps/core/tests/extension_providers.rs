@@ -61,7 +61,7 @@ fn configuration(fixture: &ToolFixture, package: &str, mode: &str) -> Configurat
 
 fn options() -> Options {
     Options {
-        startup: Duration::from_secs(1),
+        startup: Options::default().startup,
         execution: Duration::from_secs(10),
         cleanup: Duration::from_millis(100),
         shutdown: Duration::from_millis(100),

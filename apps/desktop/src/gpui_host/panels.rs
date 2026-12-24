@@ -425,7 +425,7 @@ impl Desktop {
                 "settings-voice" => 56,
                 "settings-shortcuts" => 52,
                 "settings-models" => 54,
-                "settings-mcp" | "settings-system" => 60,
+                "settings-mcp" => 60,
                 "settings-updates" | "settings-diagnostics" => 62,
                 "settings-permissions" => 61,
                 _ => return None,
@@ -640,213 +640,12 @@ impl Desktop {
         ));
 
         if selected == 52 {
-            let mut shortcut_actions = div().flex().flex_wrap().gap_2();
-            for (label, action, enabled) in [
-                (
-                    if self.shortcuts.recording() {
-                        "Stop recording"
-                    } else {
-                        "Record shortcut"
-                    },
-                    Action::RecordShortcut,
-                    true,
-                ),
-                (
-                    "Unbind",
-                    Action::ShortcutChange(keyboard::Change::Unbind),
-                    self.shortcuts.can_unbind(),
-                ),
-                (
-                    "Use default",
-                    Action::ShortcutChange(keyboard::Change::Reset),
-                    self.shortcuts.can_use_default(),
-                ),
-            ] {
-                shortcut_actions = shortcut_actions.child(if enabled {
-                    settings_pages::pref_option_button(
-                        self.button(label, label, None, action),
-                        palette,
-                    )
-                    .into_any_element()
-                } else {
-                    unavailable_control(format!("disabled-{label}"), label, label, palette)
-                        .into_any_element()
-                });
-            }
-            let mut controls_group = column()
-                .w_full()
-                .child(settings_pages::pref_heading(
-                    "Selected binding",
-                    true,
-                    palette,
-                ))
-                .child(settings_pages::pref_row(
-                    "Edit binding",
-                    ShortcutEditor::hint(true),
-                    compact,
-                    palette,
-                    shortcut_actions,
-                ));
-            if let Some(error) = self.shortcuts.error() {
-                controls_group = controls_group.child(
-                    div()
-                        .pb(px(10.))
-                        .id("shortcut-binding-error")
-                        .role(Role::Alert)
-                        .text_size(px(14.))
-                        .text_color(rgb(palette.danger_ink))
-                        .child(view::safe_text(error)),
-                );
-            }
-            let mut list =
-                column()
-                    .w_full()
-                    .child(settings_pages::pref_heading("Workspace", true, palette));
-            let mut rest = column().w_full();
-            for row in self.shortcuts.rows(true) {
-                let listed = matches!(row.id, "palette" | "new" | "settings" | "focus-sheet");
-                let name = if row.id == "new" {
-                    "New session"
-                } else {
-                    row.label
-                };
-                let unassigned = row.chords.is_empty();
-                let assignment = if unassigned {
-                    "Unassigned".to_owned()
-                } else {
-                    row.chords.join(", ")
-                };
-                let label = format!("{name} · {assignment}");
-                let sender = self.sender.clone();
-                let id = row.id;
-                let badge = div()
-                    .flex_none()
-                    .font_family(MONO)
-                    .text_size(px(13.))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .rounded(px(6.))
-                    .bg(rgb(palette.recess))
-                    .border_1()
-                    .border_color(rgb(if row.selected && self.shortcuts.recording() {
-                        palette.accent_graphic
-                    } else {
-                        palette.divider
-                    }))
-                    .text_color(rgb(if unassigned {
-                        palette.secondary_ink
-                    } else {
-                        palette.ink
-                    }))
-                    .child(assignment);
-                let button = gpui_view::action_button_with_body(
-                    format!("shortcut-{id}"),
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(16.))
-                        .w_full()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(15.))
-                                .font_weight(if row.selected {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(rgb(palette.ink))
-                                .child(name),
-                        )
-                        .child(badge),
-                    label,
-                    Some(row.selected),
-                    Rc::new(move || {
-                        let _ = sender.try_send(Action::SelectShortcut(id));
-                    }),
-                )
-                .w_full()
-                .min_h(px(if compact { 44. } else { 52. }))
-                .px(px(8.))
-                .py(px(8.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .border_t_1()
-                .border_color(rgb(palette.divider))
-                .bg(if row.selected {
-                    rgb(palette.current).into()
-                } else {
-                    gpui::transparent_black()
-                })
-                .shadow(Vec::new())
-                .hover(move |style| {
-                    style.bg(rgb(if row.selected {
-                        palette.current
-                    } else {
-                        palette.hover
-                    }))
-                });
-                if listed {
-                    list = list.child(button);
-                } else {
-                    rest = rest.child(button);
-                }
-            }
-            list = list
-                .child(settings_pages::pref_heading("Live Control", false, palette))
-                .child(settings_pages::pref_row(
-                    "Stop immediately",
-                    "Reserved for interrupting control.",
-                    compact,
-                    palette,
-                    div()
-                        .font_family(MONO)
-                        .text_size(px(13.))
-                        .text_color(rgb(palette.secondary_ink))
-                        .child("Esc twice"),
-                ));
-            let palette_sender = self.sender.clone();
-            let related = column()
-                .w_full()
-                .child(settings_pages::pref_heading(
-                    "Related pages",
-                    false,
-                    palette,
-                ))
-                .child(settings_pages::pref_link_row(
-                    "settings-command-palette".to_owned(),
-                    "Command palette",
-                    "",
-                    "Command palette",
-                    compact,
-                    palette,
-                    Rc::new(move || {
-                        let _ = palette_sender.try_send(Action::OpenScreen(69));
-                    }),
-                ));
-            page = page.child(
-                div()
-                    .id("settings-shortcuts")
-                    .scene_probe("settings-shortcuts")
-                    .role(Role::Group)
-                    .aria_label("Keyboard shortcuts")
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .child(list)
-                    .child(
-                        settings_pages::PrefMore::new(
-                            "shortcuts-more",
-                            vec![rest.into_any_element(), controls_group.into_any_element()],
-                            palette,
-                        )
-                        .labelled("All commands"),
-                    )
-                    .child(related),
-            );
+            page = page.child(shortcut_section(
+                &self.shortcuts,
+                &self.sender,
+                compact,
+                palette,
+            ));
         }
 
         if selected == 54 {
@@ -906,7 +705,7 @@ impl Desktop {
                                     .try_send(Action::System(management::Tab::Providers));
                             }),
                         )
-                        .track_focus(&self.settings_service_focus[0]),
+                        .track_focus(&self.settings_service_focus),
                     ))
                     .child(self.quota_interval_rows(&state, interval_read, compact, palette)),
             );
@@ -915,95 +714,12 @@ impl Desktop {
         if let Some(integrations) = backend.integrations {
             page = page.children(link("settings-mcp", "Integrations", integrations));
         }
-        let dots_attached = system_visible
-            .and_then(|view| view.dots_attachment.as_ref())
-            .map(|dots| dots.attached);
-        let tool_row = |tab: management::Tab| {
-            settings_pages::pref_row(
-                tab.label(),
-                system_tool_detail(tab, dots_attached),
-                compact,
-                palette,
-                self.chevron_link(tab.label(), tab.label(), Action::System(tab), palette),
-            )
-        };
-        page = page.children(link(
-            "settings-mcp",
-            "Connections",
-            flat_settings_section(
-                "settings-mcp",
-                "Connections",
-                true,
-                palette,
-                column()
-                    .w_full()
-                    .child(tool_row(management::Tab::Plugins))
-                    .child(settings_pages::pref_row(
-                        "MCP servers",
-                        system_tool_detail(management::Tab::Mcp, None),
-                        compact,
-                        palette,
-                        self.chevron_link(
-                            "settings-mcp",
-                            "Open MCP servers",
-                            Action::System(management::Tab::Mcp),
-                            palette,
-                        )
-                        .track_focus(&self.settings_service_focus[1]),
-                    ))
-                    .child(tool_row(management::Tab::Dots)),
-            ),
-        ));
         if let Some(diagnostics) = backend.diagnostics {
             page = page.children(link("settings-diagnostics", "Diagnostics", diagnostics));
         }
         if let Some(permissions) = backend.permissions {
             page = page.children(link("settings-permissions", "Permissions", permissions));
         }
-        let page = page.children(link(
-            "settings-system",
-            "System tools",
-            column()
-                .w_full()
-                .id("settings-system")
-                .scene_probe("settings-system")
-                .child(flat_settings_section(
-                    "settings-browser",
-                    "Browser",
-                    false,
-                    palette,
-                    column()
-                        .w_full()
-                        .child(tool_row(management::Tab::Browser))
-                        .child(settings_pages::pref_row(
-                            "Saved permissions",
-                            "Review access on this device.",
-                            compact,
-                            palette,
-                            self.chevron_link(
-                                "settings-saved-permissions",
-                                "Saved permissions",
-                                Action::OpenScreen(61),
-                                palette,
-                            ),
-                        )),
-                ))
-                .child(flat_settings_section(
-                    "settings-related",
-                    "Related pages",
-                    false,
-                    palette,
-                    column().w_full().children(
-                        [
-                            management::Tab::Status,
-                            management::Tab::AgentsSkills,
-                            management::Tab::RemotePairing,
-                        ]
-                        .into_iter()
-                        .map(tool_row),
-                    ),
-                )),
-        ));
         let page = match selected {
             50 => {
                 let revision = state.connection.revision();
@@ -2429,13 +2145,17 @@ impl Desktop {
                 palette,
                 diagnostics,
             )),
-            permissions: Some(flat_settings_section(
-                "settings-permissions",
-                "Saved permissions",
-                true,
-                palette,
-                permissions,
-            )),
+            permissions: (state.chat.session.is_none()
+                || !matches!(&current.saved_permissions, Read::Ready(items) if items.is_empty()))
+            .then(|| {
+                flat_settings_section(
+                    "settings-permissions",
+                    "Saved permissions",
+                    true,
+                    palette,
+                    permissions,
+                )
+            }),
         }
     }
 
@@ -3330,31 +3050,6 @@ impl Desktop {
                 })
                 .when_some(note, |row, note| row.child(caption(note, palette))),
         )
-    }
-
-    fn chevron_link(
-        &self,
-        id: &str,
-        label: &str,
-        action: Action,
-        palette: ShellPalette,
-    ) -> Stateful<Div> {
-        let sender = self.sender.clone();
-        gpui_view::action_button_with_body(
-            id.to_owned(),
-            settings_pages::chevron_right(16., palette.current_ink),
-            label.to_owned(),
-            None,
-            Rc::new(move || {
-                let _ = sender.try_send(action.clone());
-            }),
-        )
-        .px(px(11.))
-        .py(px(8.))
-        .rounded(px(8.))
-        .bg(gpui::transparent_black())
-        .shadow(Vec::new())
-        .hover(move |style| style.bg(rgb(palette.hover)))
     }
 
     fn system_change_button(
@@ -5339,7 +5034,7 @@ fn agents_settings_section(
         ))
         .child(settings_pages::pref_row(
             "Skill activation",
-            "Choose how skills are activated.",
+            "Off turns skills off for every Session.",
             compact,
             palette,
             switch(
@@ -5709,17 +5404,17 @@ impl Desktop {
                         current.mcp_servers,
                         ui::BackendSettingsChange::McpServers(!current.mcp_servers),
                     ))
-                    .child(integration_related_rows(
-                        &self.sender,
-                        self.dots_switch(),
-                        compact,
-                        palette,
-                    ))
             }
             Read::Failed(error) => column().child(hint(view::safe_text(error), palette)),
             Read::Loading => column().child(hint("Reading status…", palette)),
             Read::Unavailable => column().child(hint("Switches unavailable.", palette)),
         };
+        let rows = rows.child(integration_related_rows(
+            &self.sender,
+            self.dots_switch(),
+            compact,
+            palette,
+        ));
         flat_settings_section("settings-integrations", "Connections", true, palette, rows)
     }
 }
@@ -5955,9 +5650,9 @@ impl Desktop {
                 let sender = self.sender.clone();
                 settings_pages::pref_link_row(
                     "voice-lab-open".to_owned(),
-                    "Voice & audio",
+                    "Voice conversation",
                     "",
-                    "Voice & audio",
+                    "Voice conversation",
                     compact,
                     palette,
                     Rc::new(move || {
@@ -6133,6 +5828,232 @@ const APP_RELATED_PAGES: [(&str, &str, management_console::Page); 2] = [
     ),
 ];
 
+fn shortcut_controls(
+    shortcuts: &ShortcutEditor,
+    sender: &Sender<Action>,
+    compact: bool,
+    palette: ShellPalette,
+) -> Div {
+    let mut shortcut_actions = div().flex().flex_wrap().gap_2();
+    for (label, action, enabled) in [
+        (
+            if shortcuts.recording() {
+                "Stop recording"
+            } else {
+                "Record shortcut"
+            },
+            Action::RecordShortcut,
+            true,
+        ),
+        (
+            "Unbind",
+            Action::ShortcutChange(keyboard::Change::Unbind),
+            shortcuts.can_unbind(),
+        ),
+        (
+            "Use default",
+            Action::ShortcutChange(keyboard::Change::Reset),
+            shortcuts.can_use_default(),
+        ),
+    ] {
+        shortcut_actions = shortcut_actions.child(if enabled {
+            settings_pages::pref_option_button(
+                {
+                    let sender = sender.clone();
+                    gpui_view::action_button(
+                        label.into(),
+                        label.into(),
+                        label.into(),
+                        None,
+                        Rc::new(move || {
+                            let _ = sender.try_send(action.clone());
+                        }),
+                    )
+                },
+                palette,
+            )
+            .into_any_element()
+        } else {
+            unavailable_control(format!("disabled-{label}"), label, label, palette)
+                .into_any_element()
+        });
+    }
+    let mut controls_group = column().w_full().px(px(8.)).child(settings_pages::pref_row(
+        "Edit binding",
+        ShortcutEditor::hint(true),
+        compact,
+        palette,
+        shortcut_actions,
+    ));
+    if let Some(error) = shortcuts.error().or(shortcuts.notice()) {
+        controls_group = controls_group.child(
+            div()
+                .pb(px(10.))
+                .id("shortcut-binding-error")
+                .debug_selector(|| "shortcut-binding-error".into())
+                .role(Role::Alert)
+                .text_size(px(14.))
+                .text_color(rgb(palette.danger_ink))
+                .child(view::safe_text(error)),
+        );
+    }
+    controls_group
+}
+
+fn shortcut_section(
+    shortcuts: &ShortcutEditor,
+    sender: &Sender<Action>,
+    compact: bool,
+    palette: ShellPalette,
+) -> Stateful<Div> {
+    let mut list =
+        column()
+            .w_full()
+            .child(settings_pages::pref_heading("Workspace", true, palette));
+    let mut rest = column().w_full();
+    for row in shortcuts.rows(true) {
+        let listed = matches!(row.id, "palette" | "new" | "settings" | "focus-sheet");
+        let name = if row.id == "new" {
+            "New session"
+        } else {
+            row.label
+        };
+        let unassigned = row.chords.is_empty();
+        let assignment = if unassigned {
+            "Unassigned".to_owned()
+        } else {
+            row.chords.join(", ")
+        };
+        let label = format!("{name} · {assignment}");
+        let row_sender = sender.clone();
+        let id = row.id;
+        let badge = div()
+            .flex_none()
+            .font_family(MONO)
+            .text_size(px(13.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(palette.recess))
+            .border_1()
+            .border_color(rgb(if row.selected && shortcuts.recording() {
+                palette.accent_graphic
+            } else {
+                palette.divider
+            }))
+            .text_color(rgb(if unassigned {
+                palette.secondary_ink
+            } else {
+                palette.ink
+            }))
+            .child(assignment);
+        let button = gpui_view::action_button_with_body(
+            format!("shortcut-{id}"),
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .w_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(15.))
+                        .font_weight(if row.selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(palette.ink))
+                        .child(name),
+                )
+                .child(badge),
+            label,
+            Some(row.selected),
+            Rc::new(move || {
+                let _ = row_sender.try_send(Action::SelectShortcut(id));
+            }),
+        )
+        .w_full()
+        .min_h(px(if compact { 44. } else { 52. }))
+        .px(px(8.))
+        .py(px(8.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .border_t_1()
+        .border_color(rgb(palette.divider))
+        .bg(if row.selected {
+            rgb(palette.current).into()
+        } else {
+            gpui::transparent_black()
+        })
+        .shadow(Vec::new())
+        .hover(move |style| {
+            style.bg(rgb(if row.selected {
+                palette.current
+            } else {
+                palette.hover
+            }))
+        });
+        let under = row
+            .selected
+            .then(|| shortcut_controls(shortcuts, sender, compact, palette));
+        if listed {
+            list = list.child(button).children(under);
+        } else {
+            rest = rest.child(button).children(under);
+        }
+    }
+    list = list
+        .child(settings_pages::pref_heading("Live Control", false, palette))
+        .child(settings_pages::pref_row(
+            "Stop immediately",
+            "Reserved for interrupting control.",
+            compact,
+            palette,
+            div()
+                .font_family(MONO)
+                .text_size(px(13.))
+                .text_color(rgb(palette.secondary_ink))
+                .child("Esc twice"),
+        ));
+    let palette_sender = sender.clone();
+    let related = column()
+        .w_full()
+        .child(settings_pages::pref_heading(
+            "Related pages",
+            false,
+            palette,
+        ))
+        .child(settings_pages::pref_link_row(
+            "settings-command-palette".to_owned(),
+            "Command palette",
+            "",
+            "Command palette",
+            compact,
+            palette,
+            Rc::new(move || {
+                let _ = palette_sender.try_send(Action::OpenScreen(69));
+            }),
+        ));
+    div()
+        .id("settings-shortcuts")
+        .scene_probe("settings-shortcuts")
+        .role(Role::Group)
+        .aria_label("Keyboard shortcuts")
+        .flex()
+        .flex_col()
+        .w_full()
+        .child(list)
+        .child(
+            settings_pages::PrefMore::new("shortcuts-more", vec![rest.into_any_element()], palette)
+                .labelled("All commands"),
+        )
+        .child(related)
+}
+
 fn integration_related_rows(
     sender: &Sender<Action>,
     dots: Option<(bool, Action)>,
@@ -6210,6 +6131,13 @@ fn integration_related_rows(
             "Related pages",
             false,
             palette,
+        ))
+        .child(link(
+            "settings-integrations-mcp",
+            "MCP servers",
+            "",
+            "Manage MCP servers",
+            || Action::System(management::Tab::Mcp),
         ))
         .child(link(
             "settings-integrations-dots",
@@ -6392,23 +6320,6 @@ fn flat_settings_section(
         .min_w_0()
         .child(settings_pages::pref_heading(label, first, palette))
         .child(body)
-}
-
-fn system_tool_detail(tab: management::Tab, dots_attached: Option<bool>) -> &'static str {
-    match tab {
-        management::Tab::Status => "Inspect runtime status, routing, and diagnostics.",
-        management::Tab::AgentsSkills => "Review available agents and skills.",
-        management::Tab::Browser => "Manage paired browser targets.",
-        management::Tab::RemotePairing => "Manage remote access and paired devices.",
-        management::Tab::Plugins => "Inspect installed plugins and tools.",
-        management::Tab::Dots => match dots_attached {
-            Some(true) => "Personal assistant attached to this backend.",
-            Some(false) => "Personal assistant detached on this backend.",
-            None => "Manage personal assistant connections.",
-        },
-        management::Tab::Providers => "Inspect configured model providers and accounts.",
-        management::Tab::Mcp => "Inspect configured MCP servers, resources, and tools.",
-    }
 }
 
 fn account_devices_section(
@@ -8756,25 +8667,6 @@ mod appearance_tests {
         ));
     }
 
-    #[test]
-    fn system_tool_detail_covers_all_management_tabs() {
-        for tab in management::Tab::ALL {
-            assert!(!system_tool_detail(tab, None).is_empty());
-        }
-        assert_eq!(
-            system_tool_detail(management::Tab::AgentsSkills, None),
-            "Review available agents and skills."
-        );
-        assert_eq!(
-            system_tool_detail(management::Tab::Dots, Some(true)),
-            "Personal assistant attached to this backend."
-        );
-        assert_eq!(
-            system_tool_detail(management::Tab::Dots, Some(false)),
-            "Personal assistant detached on this backend."
-        );
-    }
-
     #[gpui::test]
     fn sessions_panel_renders_tools_rail_recent_archived_removed_views_and_row_actions(
         cx: &mut gpui::TestAppContext,
@@ -9534,6 +9426,157 @@ pub(super) fn conversation_section(
 }
 
 #[cfg(test)]
+mod shortcut_section_tests {
+    use super::*;
+
+    struct Shortcuts {
+        editor: ShortcutEditor,
+        sender: Sender<Action>,
+    }
+
+    impl gpui::Render for Shortcuts {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let palette = presentation::shell_palette("dark", true);
+            gpui_view::begin_frame(palette, false);
+            shortcut_section(&self.editor, &self.sender, false, palette)
+        }
+    }
+
+    #[gpui::test]
+    fn selecting_a_shortcut_row_shows_its_controls_directly_below_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let file = std::env::temp_dir().join(format!(
+            "ycoding-desktop-shortcut-controls-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&file);
+        let (sender, actions) = async_channel::unbounded();
+        let editor = ShortcutEditor::load(file);
+        let (view, cx) = cx.add_window_view(move |_, _| Shortcuts { editor, sender });
+        cx.simulate_resize(gpui::size(px(1200.), px(4000.)));
+        cx.run_until_parked();
+        for control in [
+            "Record shortcut",
+            "Unbind",
+            "disabled-Unbind",
+            "Use default",
+            "disabled-Use default",
+        ] {
+            assert!(
+                cx.debug_bounds(control).is_none(),
+                "{control} before a selection"
+            );
+        }
+
+        let choose = |cx: &mut gpui::VisualTestContext, row: &'static str| {
+            let bounds = cx.debug_bounds(row).unwrap();
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            let Ok(Action::SelectShortcut(action)) = actions.try_recv() else {
+                panic!("{row} did not select its action");
+            };
+            view.update(cx, |page, cx| {
+                page.editor.select(action);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let below = |cx: &mut gpui::VisualTestContext,
+                     row: &'static str,
+                     next: &'static str,
+                     unbind: &'static str| {
+            let other = if unbind == "Unbind" {
+                "disabled-Unbind"
+            } else {
+                "Unbind"
+            };
+            assert!(
+                cx.debug_bounds(other).is_none(),
+                "{other} is shown for {row}"
+            );
+            for control in ["Record shortcut", unbind, "disabled-Use default"] {
+                let above = cx.debug_bounds(row).unwrap();
+                let after = cx.debug_bounds(next).unwrap();
+                let found = cx.debug_bounds(control);
+                assert!(found.is_some(), "{control} is not shown for {row}");
+                let found = found.unwrap();
+                assert!(found.top() >= above.bottom(), "{control} above {row}");
+                assert!(found.bottom() <= after.top(), "{control} past {next}");
+            }
+        };
+
+        choose(cx, "shortcut-new");
+        below(cx, "shortcut-new", "shortcut-focus-sheet", "Unbind");
+
+        let record = cx.debug_bounds("Record shortcut").unwrap();
+        cx.simulate_click(record.center(), gpui::Modifiers::none());
+        assert!(matches!(actions.try_recv(), Ok(Action::RecordShortcut)));
+        view.update(cx, |page, cx| {
+            page.editor.start_recording();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Record shortcut").is_none());
+        let stop = cx.debug_bounds("Stop recording").unwrap();
+        assert!(stop.top() >= cx.debug_bounds("shortcut-new").unwrap().bottom());
+        assert!(stop.bottom() <= cx.debug_bounds("shortcut-focus-sheet").unwrap().top());
+        view.update(cx, |page, cx| {
+            page.editor.stop_recording();
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let more = cx.debug_bounds("shortcuts-more").unwrap();
+        cx.simulate_click(more.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let rows = view.update(cx, |page, _| page.editor.rows(true));
+        let rest: Vec<&str> = rows
+            .iter()
+            .filter(|row| !matches!(row.id, "palette" | "new" | "settings" | "focus-sheet"))
+            .map(|row| row.id)
+            .collect();
+        let follows = |id: &str| -> &'static str {
+            let next = rest[rest.iter().position(|row| *row == id).unwrap() + 1];
+            Box::leak(format!("shortcut-{next}").into_boxed_str())
+        };
+        choose(cx, "shortcut-docs");
+        below(cx, "shortcut-docs", follows("docs"), "disabled-Unbind");
+        choose(cx, "shortcut-variants");
+        let after = follows("variants");
+        below(cx, "shortcut-variants", after, "Unbind");
+        let new = cx.debug_bounds("shortcut-new").unwrap();
+        let sheet = cx.debug_bounds("shortcut-focus-sheet").unwrap();
+        let palette = cx.debug_bounds("shortcut-palette").unwrap();
+        assert_eq!(
+            sheet.top() - new.bottom(),
+            new.top() - palette.bottom(),
+            "controls stayed under New session"
+        );
+
+        view.update(cx, |page, cx| {
+            page.editor.start_recording();
+            page.editor.capture(
+                &keyboard::KeyInput {
+                    key: "n".into(),
+                    meta: true,
+                    ..Default::default()
+                },
+                true,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let error = cx.debug_bounds("shortcut-binding-error").unwrap();
+        assert!(error.top() >= cx.debug_bounds("shortcut-variants").unwrap().bottom());
+        assert!(error.bottom() <= cx.debug_bounds(after).unwrap().top());
+    }
+}
+
+#[cfg(test)]
 mod integration_rows_tests {
     use super::*;
 
@@ -9549,6 +9592,20 @@ mod integration_rows_tests {
             gpui_view::begin_frame(palette, false);
             integration_related_rows(&self.0, None, false, palette)
         }
+    }
+
+    #[gpui::test]
+    fn integrations_links_the_mcp_servers_page(cx: &mut gpui::TestAppContext) {
+        let (sender, actions) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| Rows(sender));
+        cx.run_until_parked();
+
+        let servers = cx.debug_bounds("settings-integrations-mcp").unwrap();
+        cx.simulate_click(servers.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::System(management::Tab::Mcp))
+        ));
     }
 
     #[gpui::test]

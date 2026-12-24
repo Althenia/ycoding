@@ -130,6 +130,7 @@ impl Fixture {
         .with_data_directory(self.roots.data.clone())
         .with_git(self.git.clone())
         .with_loaded_directories(Arc::new(move || loaded.lock().unwrap().clone()))
+        .with_pass_time(Duration::from_secs(120))
     }
 
     fn cutoff(&self) -> SystemTime {
@@ -1594,8 +1595,9 @@ async fn housekeeping_deadline_reaps_a_stalled_git_filter_without_removal() {
             &format!("echo $$ > '{}'; exec sleep 6", marker.display()),
         ],
     );
+    let cleanups = f.cleanups().with_pass_time(Duration::from_secs(3));
     let start = std::time::Instant::now();
-    assert_eq!(f.cleanups().worktrees().await.unwrap(), 0);
+    assert_eq!(cleanups.worktrees().await.unwrap(), 0);
     let pid = fs::read_to_string(marker)
         .unwrap()
         .trim()

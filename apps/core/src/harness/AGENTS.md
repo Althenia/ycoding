@@ -28,6 +28,7 @@ Not here: the Session hook that starts learning (`apps/core/src/session/runner/h
 - No model request before or during a run. A run without a contrast makes no request and no event.
 - A lesson is text that Cue & Recall may show after a tool result. Never read one to decide permission, guardrail, tool exposure or configuration.
 - Error keys come only from `NormalizedError::of` and `Event::from_tool`.
+- A reflection request never carries the value of an environment assignment.
 - Every store change goes through `Ledger::update`, which holds the file lock, rereads and replaces the file atomically. Capacity never refuses a save: it archives the lowest ranked lesson.
 - Nothing deletes a lesson or an earlier lesson file.
 - The approvals file is read-only here. `resources.rs` and `approvals.rs` must keep the ownership and mode checks (`operator_owned`).

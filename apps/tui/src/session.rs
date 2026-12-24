@@ -101,6 +101,7 @@ enum PointerTarget {
     Draft(view::ComposerArea, crate::composer_editor::PointerSelection),
     Text(Range<usize>, Range<usize>),
     Transcript { multi: bool },
+    Drawing(i16, i16),
     None,
 }
 
@@ -4503,6 +4504,11 @@ impl App {
         now: Instant,
     ) -> PointerTarget {
         self.text_selection = None;
+        if let Modal::Answer(explore) = &self.modal
+            && let Some((yaw, pitch)) = explore.camera_at_drawing(row)
+        {
+            return PointerTarget::Drawing(yaw, pitch);
+        }
         let dialog = !matches!(self.modal, Modal::None)
             || crate::actions::engaged(self)
             || crate::drafting::engaged(self)
@@ -5137,6 +5143,16 @@ impl App {
                     && let Some(selection) = &mut self.text_selection
                 {
                     selection.extend(point);
+                }
+            }
+            PointerTarget::Drawing(yaw, pitch) => {
+                if let Modal::Answer(explore) = &mut self.modal {
+                    let moved = |to: usize, from: usize| (to as isize - from as isize) as i16;
+                    explore.orbit(
+                        (*yaw, *pitch),
+                        moved(col, press.start.1),
+                        moved(row, press.start.0),
+                    );
                 }
             }
             PointerTarget::None => {}
@@ -8666,7 +8682,7 @@ impl App {
             .find(|request| request.identity == *identity)
     }
 
-    fn open_focus_sheet(&mut self) {
+    pub(crate) fn open_focus_sheet(&mut self) {
         self.sheets.view = crate::sheet::View::Focus;
         self.sheets.from_board = false;
         self.dock_live_decision();
@@ -12910,6 +12926,12 @@ async fn connected(
     if let Modal::Usage(usage) = &mut app.modal {
         usage_jobs(&mut jobs, client, &app.location, usage.reconnect());
     }
+    if let Some(usage) = shown_side_usage(app) {
+        let requests = usage.reconnect();
+        usage_jobs(&mut jobs, client, &app.location, requests);
+    } else if let Some(usage) = &mut app.side_usage {
+        usage.abandon_reads();
+    }
     for (id, attention) in &mut app.attention.states {
         let key = (id.clone(), attention.initial_generation());
         if app
@@ -13374,6 +13396,21 @@ async fn connected(
             state.reading_forms = true;
             state.needs_forms = false;
         }
+        if !app.paging
+            && let Some(id) = app.id.clone().filter(|id| feed.covers_session(id))
+            && let Some(cursor) = app.transcript.claim_earlier_turn()
+        {
+            app.paging = true;
+            let client = client.clone();
+            let cache = app.snapshot_cache.clone();
+            let session_gen = state.session_gen;
+            jobs.spawn(async move {
+                let result = read_snapshot(&client, &cache, &id, Some(&cursor), None)
+                    .await
+                    .map(|(page, _)| page);
+                Reply::Older(session_gen, cursor, result)
+            });
+        }
         if state.needs_sync
             && state.sync.is_none()
             && state.sync_retry.allows_sync()
@@ -13603,6 +13640,7 @@ async fn connected(
             && state.loading_shell != Some(app.shell_serial)
             && app.id.is_some())
         .then_some(state.next_output);
+        let poll_side_thread = app.composer.tab == Some(crate::composer::Tab::SideChats);
         let poll_remote = matches!(app.modal, Modal::Service(_))
             || crate::services::remote_palette_status(app) != "● off";
         let maintenance = [
@@ -13690,6 +13728,10 @@ async fn connected(
                                 }
                                 if let Modal::Usage(usage) = &mut app.modal {
                                     usage_jobs(&mut jobs, client, &app.location, usage.event("server.connected"));
+                                }
+                                if let Some(usage) = shown_side_usage(app) {
+                                    let requests = usage.event("server.connected");
+                                    usage_jobs(&mut jobs, client, &app.location, requests);
                                 }
                                 continue;
                             }
@@ -13847,6 +13889,10 @@ async fn connected(
                                     (&mut app.modal, wire::field(&event, "type"))
                                 {
                                     usage_jobs(&mut jobs, client, &app.location, usage.event(kind));
+                                }
+                                if let (Some(kind), Some(usage)) = (wire::field(&event, "type"), shown_side_usage(app)) {
+                                    let requests = usage.event(kind);
+                                    usage_jobs(&mut jobs, client, &app.location, requests);
                                 }
                                 notification_event(app, &event);
                                 if reads.route || reads.attention {
@@ -14348,6 +14394,14 @@ async fn connected(
                 terminal.request_paint(Instant::now());
             }
             _ = async {
+                if poll_side_thread {
+                    sleep(crate::composer::THREAD_REFRESH).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }
+            .fuse() => {}
+            _ = async {
                 if poll_remote {
                     remote_poll.tick().await;
                 } else {
@@ -14608,7 +14662,9 @@ async fn connected(
                     Reply::Recent(generation,directory,result)=>if let Modal::Workspaces(workspaces)=&mut app.modal {
                         workspaces.apply_recent(generation,directory,result);
                     },
-                    Reply::Usage(response)=>if let Modal::Usage(usage)=&mut app.modal {
+                    Reply::Usage(response)=>if let Some(usage)=app.side_usage.as_mut().filter(|usage| usage.owns(&response)) {
+                        usage_jobs(&mut jobs,client,&app.location,usage.apply(response));
+                    } else if let Modal::Usage(usage)=&mut app.modal {
                         usage_jobs(&mut jobs,client,&app.location,usage.apply(response));
                         match usage.take_jump() {
                             Some(crate::usage::Jump::Session(id))=>{
@@ -15081,6 +15137,16 @@ pub(crate) fn epoch_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+fn shown_side_usage(app: &mut App) -> Option<&mut crate::usage::Usage> {
+    if matches!(app.modal, Modal::Usage(_))
+        || app.rail.tab != crate::rail::side::Tab::Usage
+        || !crate::rail::visible(app)
+    {
+        return None;
+    }
+    app.side_usage.as_deref_mut()
 }
 
 fn usage_jobs(
@@ -16029,6 +16095,40 @@ mod tests {
             app.actions.toast.as_ref().unwrap().message,
             "Attachment upload failed: Attachment is too large"
         );
+    }
+
+    #[test]
+    fn a_prompt_refused_for_a_full_disk_returns_to_the_composer_with_the_reason() {
+        let reason =
+            "Not sent: less than 256 MB free on this disk. Free some space, then send again.";
+        let mut app = image_app("Review ");
+        let text = app.draft.text().to_owned();
+        let files = app.draft.attachments();
+        let submission = Submission {
+            id: "msg_full".into(),
+            prompt: Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap(),
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        app.begin_submission(submission, true);
+        app.busy = None;
+        let refusal = server_settlement(
+            &Mutation::Admitted,
+            "ycoding.v5.InvalidRequestError",
+            &json!({"kind":"disk-full","message":reason}),
+        );
+        assert!(!app.settle_prompt(false, Err(refusal)));
+        assert_eq!(app.draft.text(), text);
+        assert_eq!(app.draft.attachments(), files);
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now() + Duration::from_secs(60)),
+            OutboxDispatch::None
+        ));
+        app.transcript.still = true;
+        assert_eq!(app.actions.toast.take().unwrap().message, reason);
+        let frame = image_frame(&app);
+        assert!(!frame.contains("⋯"), "{frame}");
     }
 
     #[test]

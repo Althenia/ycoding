@@ -80,6 +80,7 @@
 .preferences__rail h3:first-child { margin-block-start: 4px; }
 .preferences__rail button, .preferences__link, .preferences__back, .preferences__origin, .preferences__reset, .preferences__choices button { display: flex; align-items: center; text-align: start; color: var(--pref-soft); border: none; border-radius: 10px; background: transparent; font: 470 15px/1.35 var(--yc-font-sans); gap: 12px; padding: 0 12px; min-block-size: 38px; margin-block-end: 2px; inline-size: 100%; }
 .preferences__rail button svg { flex: none; }
+.preferences__rail nav button { justify-content: flex-start; }
 .preferences__rail button[aria-current="page"], .preferences__choices button[aria-pressed="true"] { color: var(--yc-accent-ink); background: var(--pref-wash); font-weight: 580; }
 .preferences__rail > button { border-block-start: 1px solid var(--pref-rule); border-radius: 0; padding: 12px 10px; }
 .preferences__rail > .preferences__person {

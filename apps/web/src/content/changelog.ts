@@ -22,6 +22,382 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.4.5",
+    date: "2026-12-24",
+    title: "Pre-release: fixes for Undo, a full disk and other 0.4.4 faults",
+    tags: ["Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Changed",
+        text: "Saving terminal settings no longer reloads your open projects, and the log says why each reload happened.",
+      },
+      {
+        tag: "Changed",
+        text: "When the service drops events for a slow listener, its log now says why, once per burst.",
+      },
+      {
+        tag: "Changed",
+        text: "Harness²: In a test with a small model, 16 of 20 failures produced a usable lesson. In 10 of 10 cases with that lesson the working command ran at once; without it, in none of 10, because the model gave up. The commands were written for the test, so everyday repositories and larger models have not been measured. An outdated lesson can make the model run an outdated command first.",
+      },
+      {
+        tag: "Fixed",
+        text: "A full disk no longer stops the service, also when it is completely full.",
+      },
+      {
+        tag: "Fixed",
+        text: "Below 256 MB free, a new message is refused with `Not sent: less than 256 MB free on this disk.` and its text is kept.",
+      },
+      {
+        tag: "Fixed",
+        text: "Below 256 MB free, a run that is already going saves its current step, then stops with `Stopped:` and the reason.",
+      },
+      {
+        tag: "Fixed",
+        text: "Below 32 MB free, a running turn waits and ends by itself once you free space, and waiting messages then run.",
+      },
+      {
+        tag: "Fixed",
+        text: "A message the full disk held back is not lost: free some space, and your next message delivers it first, then itself, each once.",
+      },
+      {
+        tag: "Fixed",
+        text: "Undo and Redo no longer delete or overwrite files that no snapshot saved; they keep them and list them.",
+      },
+      {
+        tag: "Fixed",
+        text: "Undo no longer deletes or changes files through a folder that became a symbolic link, including files outside your project.",
+      },
+      {
+        tag: "Fixed",
+        text: "Undo names a file over 2 MiB that it cannot bring back, instead of saying nothing.",
+      },
+      {
+        tag: "Fixed",
+        text: "`ycoding-runtime harness status` and `ycoding-runtime harness restore` work again instead of answering `Unknown argument: harness`.",
+      },
+      {
+        tag: "Fixed",
+        text: "Harness² no longer sends the values of environment variables to the model that writes lessons, and learns from commands that start with them.",
+      },
+      {
+        tag: "Fixed",
+        text: "The service no longer runs out of event subscriptions after many configuration or folder reloads, which stopped notifications, goal waiting and Dots.",
+      },
+      {
+        tag: "Fixed",
+        text: "A Session no longer stops with `Compaction heartbeat is not owned by this lease` after its history was summarized.",
+      },
+      {
+        tag: "Fixed",
+        text: "A request that arrives as a command, terminal or extension process ends now gets an answer instead of waiting forever.",
+      },
+      {
+        tag: "Fixed",
+        text: "Browser, computer control, MCP and keep-awake requests queued as their helper stops now get an answer.",
+      },
+      {
+        tag: "Fixed",
+        text: "Automatic cleanup of old Sessions no longer fails when rebuilding the performance figures takes more than a few seconds.",
+      },
+      {
+        tag: "Fixed",
+        text: "Performance figures no longer stop updating when a busy computer keeps changing the history while they are rebuilt.",
+      },
+      {
+        tag: "Fixed",
+        text: "`ycoding api` accepts `--param sessionID=<id>` for the Session operations that could not be given a Session.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal, a skill picked from `/skills` that has no slash command is written as `$name`, so the prompt invokes it.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal, Jump to message from the Board opens that turn, and returning restores the Board.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal, dragging an assembly drawing turns it and keeps it open.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal, an open Usage report updates itself, so one opened just after a start no longer stays on partial totals.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal, the Side chats page shows the chosen chat's newest messages, so a message you send appears there.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, a refused change, such as an undo or a message on a full disk, shows the service's own reason once instead of `sent no result`, and a refused message goes back into the message box and no longer blocks later messages.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, Profile & effort shows the default model's values instead of `Model not in catalog`.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, a meeting page you opened, such as Translation, Sources or Ask, stays open when an ended meeting finishes loading.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, the recall page no longer says older recalls are still loading and also not listed.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, VoiceOver no longer loses controls that shared an accessibility ID, as in the goal dialog and the Context panel.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, Decision history heads each entry with its recorded rules and shows the Session, instead of `Action unrecorded` and `Scope unrecorded` on every entry.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, selecting a row under Keyboard shortcuts shows `Record shortcut`, `Unbind` and `Use default` right below it, instead of hiding them inside All commands.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, sign-in shows when it expires as a time.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, file links and notices work with accessibility tools such as VoiceOver.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, accessibility tools can read the text of a question.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, a skill conflict card shows the skill's instructions instead of `Instructions not reported.`",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, settings pages no longer show sections twice, and a wrong link label and hint are corrected.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, a Session you restore is followed again instead of staying `Archived`.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, the Providers page has one search box, and the list below follows the `Connected` filter.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, VoiceOver can read why an undo or a form answer was refused.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, a panel tab no longer moves into More in a narrow window while work is running.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, a notice that changes in place shows its new text.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Web app, the Side chats page lists the Session's side chats with the Session panel closed, on a phone too.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Web app's folder picker, a path you type before the folder list has loaded is no longer replaced by the home folder.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Web app's Timeline, you keep your place when a new event arrives.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Web app, Browser targets shows the controlled tab.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Web app, one reply it cannot read no longer cuts the connection.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Web app, a finished subagent shows as finished.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Web app, Remove offers Restore.",
+      },
+      {
+        tag: "Fixed",
+        text: "Usage counts guardrail requests that waited for your answer under Escalated. Earlier ones aren't added.",
+      },
+      {
+        tag: "Fixed",
+        text: "The incident list on Usage no longer says `timed out` because something was being saved at the same moment.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Web app, incident guidance on Usage loads and clears without an open Session. The hosted Web app needs its next deploy for this, and its relay the new protocol contract.",
+      },
+      {
+        tag: "Fixed",
+        text: "With Dots on, a Dots call to a Session that isn't loaded no longer holds up the service.",
+      },
+      {
+        tag: "Fixed",
+        text: "Project tool calls and Dots catalog reads no longer hold up other work while they wait.",
+      },
+      {
+        tag: "Fixed",
+        text: "With Dots on, a subscribed thread is now told of a waiting request that a burst of activity made it miss.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Web app, the menu on the left of Settings and management pages is left-aligned.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the Mac app, the title of an interactive answer no longer breaks after every letter while a saved scenario is open.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, while a full disk holds a message back, it is still labelled `Steering the running turn`, although nothing is running.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, Ctrl+C doesn't quit the app although Help lists it, and `ctrl+x q` doesn't quit inside a Session.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, if joining a Google Meet from a link fails, the Meeting chat doesn't say so. `/meetings` shows only `Outcome unknown · check the room before acting again`, without the reason. Nothing claims you joined.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, if no answer to your choice on a permission request arrives within 5 seconds, it says `The earlier decision was not recorded. Choose again.` and the request stays open. Nothing is allowed by it.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In Desktop, `Manage` on a Session that isn't selected opens with an empty title box. Select the Session first.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: The redesign isn't finished: on Web, Mac and in the terminal most pages still look different from the planned design (of those compared, 84 of 94 on the Web, 58 of 69 on the Mac and 49 of 49 in the terminal).",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: On one Mac running 0.4.3, the service stopped at 14:53, 16:50 and 20:17 local time on 23 December. The causes are not known. One way to stop 0.4.3 was found: a Git worktree folder is deleted but still listed while another project is slow to open. That stopped 0.4.3 in 2 of 2 tries and 0.4.4 in none of 2. It is not proven that the three stops had this cause.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: MCP servers can't ask you for input. YCoding answers such a request with an error.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: A local MCP server that exits right after starting can stay `Connecting` for about 28 seconds and then report a timeout, instead of failing at once. Wait for the timeout, then check the server's command. A related fix is included, but it is not shown to cure this.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: If saving goes on without a break for 2 seconds, the incident list on Usage can still say `timed out`. Retry loads it.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: If you run `git init` during a Session, changes made before the service next restarts can't be undone.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Mac app, a refused form answer does not say which field is wrong.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Mac app, a link to a bare file name such as `release-note.md` shows as plain text, and one written as `./release-note.md` is refused with Access denied. A path with a folder, such as `docs/release-note.md`, works.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: ChatGPT connectors show no tools, so the assistant can't use them, as in 0.4.4. If the service you need has its own MCP server, add that server instead.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In Chrome live control, Resume does nothing after you pause from the Web. Stop live control and start it again. 0.4.4 has the same code.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, the Timeline does not say that the context was compacted.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: A file link written as `./name` shows Access denied. The same path without `./` opens.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: A memory search filtered by type or tag can return entries outside the filter, as in 0.4.4. Check the type and tags of each result.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal's Usage report, a task's details show no duration.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: For up to 10 minutes after a start, while old usage data is cleared, stopping or restarting the service can take up to a minute.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Mac app, quitting loses a message that is still waiting to be sent.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: `ycoding-runtime harness restore` counts the files it kept as restored.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, clicking a part in a 3D drawing does nothing; the part list beside it works.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: A prompt sent to a Session whose agent no longer exists stays pending without an error, as in 0.4.4.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: After `/compact`, the turns it summarised are no longer shown and you can't scroll back to them, as in 0.4.4. If the summary was made on your computer, a later cleanup also deletes them from YCoding's store.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Mac app, opening the More tools page from the screen index while another page is open shows no menu, as in 0.4.3; pressing More tools works.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: The full automated runtime, store, terminal and Mac test suites did not run on this build.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Live meetings and meeting translation: they need meeting capture turned on (`meeting.enable`), a Google or OpenAI API key (translation: Google) and a real call with audio.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Live voice and voice input, including listening, speech, mute, persona and sounds: they need a cloud voice account or a Gemini Live or OpenAI Realtime API key, a microphone and someone listening.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Mac Live Control where it needs permissions granted or removed in System Settings, overlays on your own screen, or taking over a session that you start with Work with me.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Signed-in accounts and devices: provider accounts, Dots with a ChatGPT account, and remote pairing and invitations with an enrolled device.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: macOS notification permission, file panels, system dialogs, and installing a newer published build from inside the app.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: A second machine, files of a remote runtime, and a model list that fails to load in the terminal.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Keep awake with the lid closed: only closing a real lid proves it.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Typing a goal into the Goal field and a name for a new project in the Mac app: the offscreen test app can't enter text there.",
+      },
+    ],
+  },
+  {
     version: "0.4.4",
     date: "2026-12-23",
     title: "Untested pre-release: fixes for dropped connections, long histories and Undo, and more of the new design",
@@ -65,7 +441,7 @@ export const RELEASES: readonly ReleaseEntry[] = [
       },
       {
         tag: "Added",
-        text: "`ycoding-runtime harness status` shows Harness² lessons, how often matching ones were shown or held back and the failure then returned, the estimated tokens used and the last error.",
+        text: "`ycoding-runtime harness status` shows Harness² lessons, how often matching ones were shown or held back and the failure then returned, the estimated tokens used and the last error. Not working in this release, see Known problems.",
       },
       {
         tag: "Added",
@@ -105,7 +481,7 @@ export const RELEASES: readonly ReleaseEntry[] = [
       },
       {
         tag: "Changed",
-        text: "Lessons saved by earlier versions are kept unchanged but used only once learned again. `ycoding-runtime harness restore` copies the old files back.",
+        text: "Lessons saved by earlier versions are kept unchanged but used only once learned again. `ycoding-runtime harness restore` copies the old files back. Not working in this release, see Known problems.",
       },
       {
         tag: "Changed",
@@ -129,7 +505,7 @@ export const RELEASES: readonly ReleaseEntry[] = [
       },
       {
         tag: "Fixed",
-        text: "A usage database failure or a full disk no longer ends the service. Usage then says since when its figures stopped, until the service restarts.",
+        text: "A usage database failure no longer ends the service. Usage then says since when its figures stopped, until the service restarts. A full disk still can, see Known problems.",
       },
       {
         tag: "Fixed",
@@ -173,7 +549,7 @@ export const RELEASES: readonly ReleaseEntry[] = [
       },
       {
         tag: "Fixed",
-        text: "Undo keeps files you edited after the turn, and large files it could not save, and lists every file it did not restore.",
+        text: "Undo keeps files you edited after the turn, and large files it could not save, and lists the files it did not restore. It can still lose a file in the cases under Known problems.",
       },
       {
         tag: "Fixed",
@@ -225,6 +601,22 @@ export const RELEASES: readonly ReleaseEntry[] = [
       },
       {
         tag: "Changed",
+        text: "Known problem: Undo and Redo can delete or overwrite a file you changed after the turn, without saying so: Undo deletes a file the turn created if you edited it and then added it to `.gitignore`; Undo overwrites a file over 2 MiB that you wrote where the turn had deleted one; Redo overwrites a file over 2 MiB that you wrote where Undo had removed one. Copy such files somewhere else before you use Undo or Redo. This will be fixed in 0.4.5.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: Undo can delete a file outside your project through a link. If a turn replaced a symbolic link with a real folder, Undo can delete files of the same names in the folder the link pointed to. The only message is \"Session revert unavailable\". Don't use Undo for such a turn; put the link back yourself. This will be fixed in 0.4.5.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: A full disk can stop the service: a few seconds after you send a message the terminal shows `Reconnecting…`. Free some space and the terminal connects again. Your history is kept, and the message is marked `The server stopped before this run finished`; send it again. If the disk fills up while a command is running, the Session can stay busy and leave later messages unanswered, even after you free space: restart the service with `ycoding service restart`. This will be fixed in 0.4.5.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: `ycoding-runtime harness status` and `ycoding-runtime harness restore` do not work in this release: both answer `Unknown argument: harness`. Your lessons and the old lesson files are not affected. This will be fixed in 0.4.5.",
+      },
+      {
+        tag: "Changed",
         text: "Known problem: In the terminal, Ctrl+C doesn't quit the app although Help lists it, and `ctrl+x q` doesn't quit inside a Session.",
       },
       {
@@ -245,7 +637,7 @@ export const RELEASES: readonly ReleaseEntry[] = [
       },
       {
         tag: "Changed",
-        text: "Known problem: On one Mac running 0.4.3, the service stopped at 14:53, 16:50 and 20:17 local time on 23 December. The causes are not known. In one 2.5-minute load comparison neither 0.4.3 nor a 0.4.4 test build froze; this does not show the freeze is fixed.",
+        text: "Known problem: On one Mac running 0.4.3, the service stopped at 14:53, 16:50 and 20:17 local time on 23 December. The causes are not known. One way to stop 0.4.3 was found: a Git worktree folder is deleted but still listed while another project is slow to open. That stopped 0.4.3 in 2 of 2 tries and 0.4.4 in none of 2. It is not proven that the three stops had this cause.",
       },
       {
         tag: "Changed",
@@ -262,6 +654,34 @@ export const RELEASES: readonly ReleaseEntry[] = [
       {
         tag: "Changed",
         text: "Known problem: With Dots on (it is off by default), a Dots call to a Session that isn't loaded can hold up the service for several seconds on a busy Mac. Open that Session first, or turn Dots off. Found by reading the code, not reproduced; 0.4.3 has the same code.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Web app built from this release, not the hosted one, the Side chats page stays empty unless the Session panel is open, on a phone too. To see your side chats, open the Session panel. 0.4.3 doesn't have this fault.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: After very many configuration or folder reloads, the service can run out of its 1,024 event subscriptions. Notifications, goal waiting and Dots then stop updating. Restart the service. Seen on 0.4.3 on 23 December; 0.4.4 has the same code, but it has not been seen there.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, the Side chats page shows the chosen chat's title, Message box and Send, but not its messages, so a message you send doesn't appear there. Open the side chat itself from the list. 0.4.3 has no such page.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: A local MCP server that exits right after starting can stay `Connecting` for about 28 seconds and then report a timeout, instead of failing at once. Wait for the timeout, then check the server's command. Seen in 3 of 27 starts on 0.4.4 and none of 27 on 0.4.3; 71 more starts on 0.4.4, with a slightly different command, showed none. The cause is not known.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: A Session can stop with \"Compaction heartbeat is not owned by this lease\" just after its history was summarized. The summary is saved. Send a message to continue. This will be fixed in 0.4.5.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: Web: in the folder picker, a path you type before the folder list has loaded is replaced by the home folder. Wait for the list, then type the path. This will be fixed in 0.4.5.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: Some performance figures can stop updating on a busy computer. With a large history and a lot of work running, YCoding can keep restarting the rebuild of its performance figures without finishing it. Provider timing, terminal drawing and task figures then stay old, and the disk is written to the whole time. Your Sessions and history are not affected. There is no setting to avoid it; the figures catch up once work pauses long enough. Also present in 0.4.3.",
       },
       {
         tag: "Changed",

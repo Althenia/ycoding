@@ -308,6 +308,69 @@ impl DraftEditor {
         &self.picks
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn restore_refused(&mut self, refused: Self, after: usize) -> usize {
+        let mut earlier = self.clone();
+        earlier.edit(self.text[..after].to_owned());
+        earlier.evidence.clear();
+        let mut newer = self.clone();
+        newer.edit(self.text[after..].trim_start_matches('\n').to_owned());
+        let returned = earlier.followed_by(refused);
+        let end = returned.text.len();
+        *self = returned.followed_by(newer);
+        end
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn followed_by(mut self, later: Self) -> Self {
+        let mut text = later.text;
+        let mut images = later.images;
+        for image in &mut images {
+            if !self.text.contains(&image.marker) {
+                continue;
+            }
+            let free = (1..)
+                .map(|index| format!("[Image {index}]"))
+                .find(|marker| !self.text.contains(marker) && !text.contains(marker))
+                .expect("finite draft text");
+            text = text.replace(&image.marker, &free);
+            image.marker = free;
+        }
+        let mut pastes = later.pastes;
+        for paste in &mut pastes {
+            if !self.text.contains(&paste.label) {
+                continue;
+            }
+            let stem = paste.label.trim_end_matches(']');
+            let stem = stem.split(" #").next().unwrap_or(stem);
+            let free = (2..)
+                .map(|index| format!("{stem} #{index}]"))
+                .find(|label| !self.text.contains(label) && !text.contains(label))
+                .expect("finite draft text");
+            text = text.replace(&paste.label, &free);
+            paste.label = free;
+        }
+        self.text = [std::mem::take(&mut self.text), text]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        for pick in later.picks {
+            if !self.picks.contains(&pick) {
+                self.picks.push(pick);
+            }
+        }
+        self.images.extend(images);
+        self.pastes.extend(pastes);
+        self.evidence.extend(later.evidence);
+        self.directory = later.directory.or(self.directory);
+        self.model = later.model.or(self.model);
+        self.autonomy = later.autonomy.or(self.autonomy);
+        self.restored = self.restored.or(later.restored);
+        self.awaiting = None;
+        self
+    }
+
     pub fn restore(&mut self, text: String, picks: Vec<MentionPick>) {
         self.clear();
         self.edit(text);
@@ -1682,6 +1745,17 @@ pub(crate) struct ToolItem {
     pub copy_text: String,
 }
 
+fn restates_content(result: &str, content: &[String]) -> bool {
+    let shown = |text: &str| content.iter().any(|item| item.trim() == text.trim());
+    shown(result)
+        || serde_json::from_str::<Vec<serde_json::Value>>(result).is_ok_and(|parts| {
+            !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|part| part["text"].as_str().is_some_and(shown))
+        })
+}
+
 pub(crate) fn build_tool_item(part: &crate::ui::MessagePart) -> Option<ToolItem> {
     let crate::ui::MessagePart::Tool {
         id,
@@ -1716,7 +1790,7 @@ pub(crate) fn build_tool_item(part: &crate::ui::MessagePart) -> Option<ToolItem>
     }
     if let Some(res) = result
         && !res.trim().is_empty()
-        && !output_sections.iter().any(|existing| existing == res)
+        && !restates_content(res, content)
     {
         output_sections.push(bounded_transcript_text(res));
     }
@@ -3015,6 +3089,29 @@ mod transcript_link_and_tool_tests {
                 message: "exit status 2".into(),
             }),
         }
+    }
+
+    #[test]
+    fn a_result_that_restates_the_tool_content_is_shown_once() {
+        let mut part = tool("shell", None);
+        let crate::ui::MessagePart::Tool {
+            content, result, ..
+        } = &mut part
+        else {
+            unreachable!()
+        };
+        *content = vec![
+            "row-79-output\n".into(),
+            "Command exited with code 0.".into(),
+        ];
+        *result = serde_json::to_string_pretty(&serde_json::json!([
+            {"type": "text", "text": "row-79-output\n"},
+            {"type": "text", "text": "Command exited with code 0."}
+        ]))
+        .ok();
+        let output = build_tool_item(&part).unwrap().output.unwrap();
+        assert_eq!(output.matches("row-79-output").count(), 1, "{output}");
+        assert_eq!(output.matches("Command exited").count(), 1, "{output}");
     }
 
     #[test]

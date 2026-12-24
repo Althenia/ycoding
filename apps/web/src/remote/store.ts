@@ -827,6 +827,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (sessionID === undefined) return true
     return sessionID === team.rootID || sessionID === activeSessionID || team.tasks.some((task) => task.sessionID === sessionID)
   }
+  const taskNoticeMatchesFamily = (notice: unknown, team: TeamView): boolean => {
+    if (typeof notice !== "object" || notice === null || Reflect.get(notice, "kind") !== "INDEX_NOTICE_TASK") return false
+    return Reflect.get(notice, "parent_id") === team.rootID || team.tasks.some((task) => task.sessionID === Reflect.get(notice, "session_id"))
+  }
   const stopTeamReads = (selecting = false) => {
     stopFamilyActivity()
     teamWatchToken += 1
@@ -4606,6 +4610,21 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     })
   }
 
+  const returnToDraft = (progress: SendProgress, reason: string, phase: PendingMutation["phase"]) => {
+    const mutation = progress.mutation
+    const text = mutationText(mutation)
+    if (progress.files?.length || !text) {
+      finishMutation(mutation.id, "failed", reason, phase)
+      return
+    }
+    dismissSend(mutation.id)
+    const draft = container.state.drafts[mutation.sessionID]
+    setState({
+      drafts: { ...container.state.drafts, [mutation.sessionID]: draft ? `${text}\n${draft}` : text },
+      mutationToasts: [...(container.state.mutationToasts ?? []), { id: mutation.id, label: mutation.label, state: "failed" as const, detail: reason, sessionID: mutation.sessionID }].slice(-3),
+    })
+  }
+
   const dismissSend = (id: string) => {
     const progress = sends.get(id)
     if (progress) forgetJustSent(progress.mutation.sessionID, id)
@@ -4754,6 +4773,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
               : `Model switch refused. ${outcome.error.message}`, "preparing")
             return
           }
+          if (outcome.status === "failed" && outcome.error.code === "disk_full") {
+            if (sends.get(progress.mutation.id) === progress) returnToDraft(progress, outcome.error.message, "preparing")
+            return
+          }
           if (outcome.status !== "ok") {
             if (progress.evidenceCurrent) {
               if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, outcome.status === "failed" ? "failed" : "unknown", describeOutcome(outcome, "Prompt"), "evidence")
@@ -4780,6 +4803,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           if (progress.mutation.kind === "prompt") latency.recordClient("prompt.admit", monotonicNow() - progress.admittedFrom)
           const sent = container.state.justSent?.[sessionID]
           if (sent?.id === progress.mutation.id) setState({ justSent: { ...container.state.justSent, [sessionID]: { ...sent, woken: true } } })
+          return
+        }
+        if (admission.status === "failed" && admission.error.code === "disk_full") {
+          if (sends.get(progress.mutation.id) === progress) returnToDraft(progress, admission.error.message, "admitting")
           return
         }
         if (progress.evidenceCurrent) {
@@ -5831,6 +5858,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           if (teamWatching && team !== undefined && team.shellStatus !== "unsupported" && selectionReadyToken === selectionToken &&
             notices.some((notice) => shellNoticeMatchesFamily(notice, active, team))) {
             void loadTeamShells(created, selectionToken, team.rootID)
+          }
+          if (teamWatching && team !== undefined && team.status !== "unsupported" && selectionReadyToken === selectionToken &&
+            notices.some((notice) => taskNoticeMatchesFamily(notice, team))) {
+            void loadTeam(created, selectionToken, team.rootID, undefined, "all")
           }
           if (!notices.some((notice) => {
             if (typeof notice !== "object" || notice === null) return false

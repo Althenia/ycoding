@@ -347,11 +347,12 @@ pub fn parse_launch(
     if compact && args.len() > 1 {
         return Err(LaunchError::Usage(format!("Unknown argument: {}", args[1])));
     }
-    let mut position = if adoption.is_some() || plugin_init.is_some() || compact {
-        args.len()
-    } else {
-        usize::from(args.first().is_some_and(|arg| arg == "serve"))
-    };
+    let mut position =
+        if lessons.is_some() || adoption.is_some() || plugin_init.is_some() || compact {
+            args.len()
+        } else {
+            usize::from(args.first().is_some_and(|arg| arg == "serve"))
+        };
     let mut hostname = None::<String>;
     let mut port = None::<u16>;
     let mut cors = Vec::new();
@@ -470,7 +471,7 @@ pub fn parse_launch(
         .unwrap_or_else(std::env::temp_dir);
     let mut roots = config::Roots::runtime(&home, &temp, &environment).map_err(message)?;
     roots.apply_channel(&channel, &environment);
-    if !paths {
+    if !paths && lessons.is_none() {
         roots
             .migrate_legacy(&channel, &environment)
             .map_err(message)?;
@@ -1182,6 +1183,7 @@ async fn run_hosted(
     };
     let (announce, ready) = see::sync::channel(false);
     let store_metadata = client.metadata().clone();
+    let guard_disk = disk_guard(&config.storage, client.clone());
     let building = build_services(owner, config, client, identity, Some(ready));
     let built = match managed.as_ref().map(|managed| managed.stopped.clone()) {
         Some(mut stopped) => {
@@ -1215,10 +1217,27 @@ async fn run_hosted(
     let result = match managed {
         Some(managed) => {
             managed
-                .serve(config, services, started, announce, store_metadata)
+                .serve(
+                    config,
+                    services,
+                    started,
+                    announce,
+                    store_metadata,
+                    guard_disk,
+                )
                 .await
         }
-        None => serve_until_stopped(config, services, started, announce, store_metadata).await,
+        None => {
+            serve_until_stopped(
+                config,
+                services,
+                started,
+                announce,
+                store_metadata,
+                guard_disk,
+            )
+            .await
+        }
     };
     let suspended = match (&core, config.mode) {
         (Some(core), Mode::Service) => core
@@ -1507,6 +1526,7 @@ impl ManagedLaunch {
         started: Instant,
         announce: see::sync::Sender<bool>,
         store_metadata: Metadata,
+        guard_disk: impl FnOnce(),
     ) -> Result<(), LaunchError> {
         if *self.stopped.borrow() {
             return self.close_http().await;
@@ -1536,6 +1556,7 @@ impl ManagedLaunch {
         if installed {
             startup_stage("listener_publication", publication_started);
             startup_stage("ready", started);
+            guard_disk();
             let _ = announce.send_replace(true);
             cleanup_store_rollback_after_readiness(config, store_metadata).await;
         }
@@ -1636,6 +1657,7 @@ async fn serve_until_stopped(
     started: Instant,
     announce: see::sync::Sender<bool>,
     store_metadata: Metadata,
+    guard_disk: impl FnOnce(),
 ) -> Result<(), LaunchError> {
     let publication_started = Instant::now();
     let identity = services.identity.clone();
@@ -1663,6 +1685,7 @@ async fn serve_until_stopped(
 
     startup_stage("listener_publication", publication_started);
     startup_stage("ready", started);
+    guard_disk();
     let _ = announce.send_replace(true);
     cleanup_store_rollback_after_readiness(config, store_metadata).await;
     let mut shutdown = std::pin::pin!(wait_for_shutdown(config.mode, stop, signals).fuse());
@@ -1826,9 +1849,18 @@ async fn wait_for_shutdown(
     let mut stop_wait = std::pin::pin!(stop.wait().fuse());
     let mut stdin_wait = std::pin::pin!(stdin_closed.fuse());
     futures_util::select! {
-        _ = signal => None,
-        _ = stop_wait => Some(signals),
-        _ = stdin_wait => Some(signals),
+        _ = signal => {
+            tracing::info!("runtime stopping on a termination signal");
+            None
+        }
+        _ = stop_wait => {
+            tracing::info!("runtime stopping on a stop request");
+            Some(signals)
+        }
+        _ = stdin_wait => {
+            tracing::info!("runtime stopping because stdin closed");
+            Some(signals)
+        }
     }
 }
 
@@ -2479,6 +2511,23 @@ async fn cleanup_store_rollback_after_readiness(config: &LaunchConfig, store_met
                 %error,
                 "store upgrade rollback cleanup task failed after verified readiness"
             );
+        }
+    }
+}
+
+fn disk_guard(
+    storage: &Storage,
+    client: ycoding_core::ycoding_store::Client,
+) -> impl FnOnce() + use<> {
+    let directory = match storage {
+        Storage::File(storage) => storage.file.parent().map(std::path::Path::to_path_buf),
+        Storage::Memory { .. } => None,
+    };
+    move || {
+        if let Some(directory) = directory {
+            client.require_free_space(move || {
+                ycoding_core::session::history_pruning::free_bytes(&directory).ok()
+            });
         }
     }
 }

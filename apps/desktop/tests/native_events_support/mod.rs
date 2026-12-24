@@ -850,3 +850,165 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
     );
     assert_eq!(fixture.health.load(Ordering::SeqCst), 1);
 }
+
+fn index_frame(ordinal: u64, session: &str, event_type: &str) -> Vec<u8> {
+    track_event_frame(
+        "track-index",
+        v5::Scope {
+            target: Some(v5::scope::Target::Machine(v5::Empty {})),
+        },
+        Some(ordinal),
+        vec![v5::EventRecord {
+            event_id: format!("idx-{ordinal}"),
+            created_ms: 0,
+            durable: None,
+            event: v5::TypedPayload {
+                type_name: v5::IndexNotice::full_name(),
+                payload: v5::IndexNotice {
+                    kind: v5::IndexNoticeKind::IndexNoticeSessionLifecycle as i32,
+                    session_id: Some(session.into()),
+                    event_type: Some(event_type.into()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            },
+        }],
+    )
+}
+
+fn session_frame(subscription: &str, session: &str, ordinal: u64, id: &str) -> Vec<u8> {
+    track_event_frame(
+        subscription,
+        v5::Scope {
+            target: Some(v5::scope::Target::Session(session.into())),
+        },
+        Some(ordinal),
+        vec![v5::EventRecord {
+            event_id: id.into(),
+            created_ms: 0,
+            durable: None,
+            event: payload(
+                "ycoding.v5.PublicEvent",
+                json!({"id": id, "created": 0, "sourceEpoch": SOURCE, "type": "models-dev.refreshed", "data": {}}),
+            ),
+        }],
+    )
+}
+
+fn notice_type(event: Result<Option<ClientEvent>, ClientError>) -> String {
+    let Ok(Some(ClientEvent::Event(event))) = event else {
+        panic!("expected an index notice, got {event:?}");
+    };
+    serde_json::from_str::<Value>(&event).unwrap()["event_type"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn live_pair(
+    native: &NativeClient,
+    requests: &async_channel::Receiver<ycoding_moq::TrackRequest>,
+) -> (ycoding_moq::TrackPublisher, ycoding_moq::TrackPublisher) {
+    native.set_live_sessions(vec!["ses_a".into(), "ses_b".into()]);
+    let (first, pubs) = futures_util::join!(next(native), async {
+        (
+            accept(requests, "session/ses_a/live").await,
+            accept(requests, "session/ses_b/live").await,
+        )
+    });
+    assert_eq!(first, Ok(Some(ClientEvent::SessionResync("ses_a".into()))));
+    assert_eq!(
+        next(native).await,
+        Ok(Some(ClientEvent::SessionResync("ses_b".into())))
+    );
+    pubs
+}
+
+#[compio::test]
+async fn a_restored_session_is_followed_again_and_an_archived_one_is_left_alone() {
+    let mut fixture = Fixture::bind().await;
+    let (native, mut runtime) = fixture.connect_tracks().await;
+    let requests = runtime.socket.take_track_requests().unwrap();
+    let (_, index_pub) = futures_util::join!(next(&native), accept(&requests, "index"));
+    let (ses_a, ses_b) = live_pair(&native, &requests).await;
+    let covered_b = native.session_coverage("ses_b");
+
+    ses_a.end(PublishDoneCode::TrackEnded, "session archived");
+    assert_eq!(
+        next(&native).await,
+        Ok(Some(ClientEvent::SessionEnded("ses_a".into())))
+    );
+
+    for (ordinal, session, event_type) in [
+        (1, "ses_a", "session.archived.2"),
+        (2, "ses_a", "session.updated.1"),
+        (3, "ses_c", "session.unarchived.2"),
+    ] {
+        assert!(index_pub.send(index_frame(ordinal, session, event_type)));
+        assert_eq!(notice_type(next(&native).await), event_type);
+        assert_eq!(native.session_coverage("ses_a"), None);
+    }
+
+    assert!(index_pub.send(index_frame(4, "ses_a", "session.unarchived.2")));
+    let (restored, again) =
+        futures_util::join!(next(&native), accept(&requests, "session/ses_a/live"));
+    assert_eq!(notice_type(restored), "session.unarchived.2");
+    assert_eq!(
+        next(&native).await,
+        Ok(Some(ClientEvent::SessionResync("ses_a".into())))
+    );
+    assert!(native.session_coverage("ses_a").is_some());
+    assert_eq!(native.session_coverage("ses_b"), covered_b);
+    assert!(again.send(session_frame("track-a2", "ses_a", 1, "evt-a-after")));
+    assert_eq!(event_id(next(&native).await), "evt-a-after");
+    assert!(ses_b.send(session_frame("track-b", "ses_b", 1, "evt-b-after")));
+    assert_eq!(event_id(next(&native).await), "evt-b-after");
+}
+
+#[compio::test]
+async fn a_restore_seen_before_the_archived_track_ends_still_replaces_it() {
+    let mut fixture = Fixture::bind().await;
+    let (native, mut runtime) = fixture.connect_tracks().await;
+    let requests = runtime.socket.take_track_requests().unwrap();
+    let (_, index_pub) = futures_util::join!(next(&native), accept(&requests, "index"));
+    let (ses_a, _ses_b) = live_pair(&native, &requests).await;
+
+    assert!(index_pub.send(index_frame(1, "ses_a", "session.unarchived.2")));
+    let (restored, again) =
+        futures_util::join!(next(&native), accept(&requests, "session/ses_a/live"));
+    assert_eq!(notice_type(restored), "session.unarchived.2");
+    assert_eq!(
+        next(&native).await,
+        Ok(Some(ClientEvent::SessionResync("ses_a".into())))
+    );
+    assert!(timeout(GUARD, ses_a.closed()).await.is_ok());
+    assert!(again.send(session_frame("track-a2", "ses_a", 1, "evt-a-after")));
+    assert_eq!(event_id(next(&native).await), "evt-a-after");
+}
+
+#[compio::test]
+async fn a_resubscribed_index_retries_ended_sessions_once() {
+    let mut fixture = Fixture::bind().await;
+    let (native, mut runtime) = fixture.connect_tracks().await;
+    let requests = runtime.socket.take_track_requests().unwrap();
+    let (_, index_pub) = futures_util::join!(next(&native), accept(&requests, "index"));
+    let (ses_a, _ses_b) = live_pair(&native, &requests).await;
+    ses_a.end(PublishDoneCode::TrackEnded, "session archived");
+    assert_eq!(
+        next(&native).await,
+        Ok(Some(ClientEvent::SessionEnded("ses_a".into())))
+    );
+
+    index_pub.end(PublishDoneCode::TooFarBehind, "slow");
+    let (resync, _pubs) = futures_util::join!(next(&native), async {
+        (
+            accept(&requests, "index").await,
+            accept(&requests, "session/ses_a/live").await,
+        )
+    });
+    assert_eq!(resync, Ok(Some(ClientEvent::IndexResync)));
+    assert_eq!(
+        next(&native).await,
+        Ok(Some(ClientEvent::SessionResync("ses_a".into())))
+    );
+}

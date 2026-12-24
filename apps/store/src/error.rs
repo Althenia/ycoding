@@ -17,6 +17,7 @@ pub enum Error {
     QueueFull,
     SnapshotLimit,
     StorageBudgetExceeded,
+    DiskFull,
     WriterFenced,
     WriterPanicked,
     Closed,
@@ -78,6 +79,9 @@ impl fmt::Display for Error {
             Self::QueueFull => f.write_str("storage request queue full"),
             Self::SnapshotLimit => f.write_str("read snapshot limit reached"),
             Self::StorageBudgetExceeded => f.write_str("canonical storage budget exhausted"),
+            Self::DiskFull => f.write_str(
+                "Not sent: less than 256 MB free on this disk. Free some space, then send again.",
+            ),
             Self::WriterFenced => {
                 f.write_str("writer fenced; close, reopen and reconcile before mutation")
             }

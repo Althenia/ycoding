@@ -228,13 +228,11 @@ pub async fn record(store: &Service, step: Step<'_>, now: i64) -> Result<(), Err
         type_: "session.lifecycle.recorded.1".into(),
         data,
     };
-    store
-        .client
-        .submit(move |tx| {
-            projector::append(tx, &event)?;
-            Ok(())
-        })?
-        .await
+    projector::closing_write(&store.client, move |tx| {
+        projector::append(tx, &event)?;
+        Ok(())
+    })
+    .await
 }
 
 #[derive(Clone, Default)]

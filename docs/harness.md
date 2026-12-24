@@ -20,7 +20,7 @@ The first matching row is used, so a run teaches at most one lesson.
 
 | Contrast | What the runtime saw |
 | --- | --- |
-| Tool failure later fixed | A tool call failed and a later call of the same tool with another input succeeded. When both inputs name a path, the file names match; when both name a command, the programs match. |
+| Tool failure later fixed | A tool call failed and a later call of the same tool with another input succeeded. When both inputs name a path, the file names match; when both name a command, the programs match. The program is the first word after any leading `cd … &&`, `NAME=value`, `env` and `export` parts, and a command made only of assignments matches nothing. |
 | Denial | A permission or guardrail refused a call. |
 | User correction | A user message followed the agent's work, either during the run or after an interrupted or failed run. |
 | Reopened rework | A `goal` call opened rework. |
@@ -28,7 +28,7 @@ The first matching row is used, so a run teaches at most one lesson.
 
 A run that is interrupted or fails is not reflected on by itself. Its records join the next run, so the interrupt and the user's next message are read together. A run whose last Step failed also joins the next run and is never reported as completed. This carried window is held by the running process; a restart drops it.
 
-The reflection request carries the agent name, the kind of contrast, the tool, the error text, the failed input, the later input and the user's or rework's note. Each value is at most 500 characters, and secrets are redacted with the same rules that protect guardrail records. The helper runs under the Session's agent with every permission denied, on the `decision` helper model, and its usage is recorded under the request source `harness-reflect`. The reply is `{"lesson":null}` or `{"lesson":{"cue":"…","lesson":"…"}}`.
+The reflection request carries the agent name, the kind of contrast, the tool, the error text, the failed input, the later input and the user's or rework's note. Each value is at most 500 characters, and secrets are redacted with the same rules that protect guardrail records. An environment assignment in a command is sent as `NAME=<hidden>`, never with its value, and the failed call's own values are removed from its error text. The helper keeps a lesson only when the error text does not reveal the fix and the fix is a stable flag, file, order or setting of the repository or its tools; a YCoding refusal never teaches a way around it. The helper runs under the Session's agent with every permission denied, on the `decision` helper model, and its usage is recorded under the request source `harness-reflect`. The reply is `{"lesson":null}` or `{"lesson":{"cue":"…","lesson":"…"}}`.
 
 ## Lessons
 

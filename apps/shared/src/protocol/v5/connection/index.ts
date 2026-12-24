@@ -99,7 +99,7 @@ export type Decision =
   | {
       type: "settled"
       requestID: string
-      status: "unsent" | "unavailable" | "unknown" | "success" | "rejected"
+      status: "unsent" | "unavailable" | "unknown" | "success" | "rejected" | "unreadable"
       settlement?: Settlement
       payload?: TypedPayload
     }
@@ -1218,7 +1218,7 @@ export class Connection {
     }
     if (body.case === "result") {
       const pending = this.inbound.get(body.value.requestId)
-      if (!unsupported && (!pending || !this.validResult(body.value, pending.operation)))
+      if (!unsupported && (!pending || this.validResult(body.value, pending.operation) !== true))
         return this.close(FailureCategory.MALFORMED)
       if (
         (body.value.outcome.case === "assetMetadata" && pending?.assetCount !== undefined) ||
@@ -2255,8 +2255,13 @@ export class Connection {
         this.dropped.results++
         return [...consumed, { type: "dropped", reason: "late" }]
       }
-      if (!pending.transmitted || !this.validResult(result, pending.operation))
-        return this.close(FailureCategory.MALFORMED)
+      const validity = pending.transmitted && this.validResult(result, pending.operation)
+      const unreadable =
+        validity === "unreadable" &&
+        this.options.role === PeerRole.REMOTE_CLIENT &&
+        pending.operation.streaming !== Streaming.EVENTS &&
+        pending.operation.streaming !== Streaming.ASSET_BULK
+      if (validity !== true && !unreadable) return this.close(FailureCategory.MALFORMED)
       if ([...this.transfers.values()].some((transfer) => transfer.start.requestId === result.requestId))
         return this.close(FailureCategory.MALFORMED)
       if (result.outcome.case === "assetMetadata") {
@@ -2285,7 +2290,7 @@ export class Connection {
         {
           type: "settled",
           requestID: result.requestId,
-          status: result.outcome.case === "success" ? "success" : "rejected",
+          status: unreadable ? "unreadable" : result.outcome.case === "success" ? "success" : "rejected",
           settlement: result.settlement,
           payload: result.outcome.value,
         },
@@ -2804,7 +2809,7 @@ export class Connection {
         : result.outcome.case !== "error" || !operation.errorTypes.includes(payload.typeName))
     )
       return false
-    return validPayload(payload.typeName, payload.payload, this.remote)
+    return validPayload(payload.typeName, payload.payload, this.remote) || "unreadable"
   }
 
   private removeQueued(predicate: (frame: Frame) => boolean) {

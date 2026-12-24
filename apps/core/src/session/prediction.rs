@@ -175,14 +175,6 @@ impl Drop for Inner {
 
 impl Inner {
     fn stop(&self) {
-        if let Some((mut watcher, _)) = self
-            .watcher
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            watcher.abort();
-        }
         let tasks = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.stopped = true;
@@ -191,6 +183,14 @@ impl Inner {
             state.order.clear();
             std::mem::take(&mut state.auto_tasks)
         };
+        if let Some((mut watcher, _)) = self
+            .watcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            watcher.abort();
+        }
         for (_, mut task) in tasks {
             task.abort();
         }

@@ -1,7 +1,154 @@
-use std::{fs, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use ycoding_runtime::launch::{HarnessOperation, LaunchError, Parsed, parse_launch};
 
 fn now_ms() -> u128 {
     std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()
+}
+
+fn parse(line: &str) -> Result<Parsed, LaunchError> {
+    let args = line
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    parse_launch(&args, |key| (key == "HOME").then(|| "/synthetic".into()))
+}
+
+fn tree(directory: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut entries = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    entries.sort();
+    entries
+        .into_iter()
+        .flat_map(|path| {
+            if path.is_dir() {
+                let mut nested = vec![(path.clone(), None)];
+                nested.extend(tree(&path));
+                nested
+            } else {
+                let content = fs::read(&path).unwrap();
+                vec![(path, Some(content))]
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn status_and_restore_select_their_own_action() {
+    for (line, restores) in [("harness status", false), ("harness restore", true)] {
+        let parsed = parse(line);
+        assert!(
+            matches!(&parsed, Ok(Parsed::HarnessLessons { restore, .. }) if *restore == restores),
+            "{line}: {parsed:?}"
+        );
+    }
+}
+
+#[test]
+fn every_other_command_form_in_the_usage_text_is_accepted() {
+    for line in [
+        "",
+        "serve",
+        "serve --hostname 127.0.0.1 --port 0 --service --cors http://localhost --meeting",
+        "serve --stdio --frontend-executable /opt/ycoding",
+    ] {
+        assert!(matches!(parse(line), Ok(Parsed::Run(_))), "{line}");
+    }
+    assert!(matches!(parse("compact"), Ok(Parsed::Compact(_))));
+    assert!(matches!(parse("--paths"), Ok(Parsed::Paths(_))));
+    assert!(matches!(parse("--help"), Ok(Parsed::Help)));
+    assert!(matches!(parse("--version"), Ok(Parsed::Version(_))));
+    assert!(matches!(
+        parse("harness report pairs.json"),
+        Ok(Parsed::HarnessReport(path)) if path == Path::new("pairs.json")
+    ));
+    for scope in ["user", "repository"] {
+        for (action, validates) in [("validate", true), ("adopt", false)] {
+            let line = format!("harness {action} {scope} AGENTS.md before after");
+            assert!(
+                matches!(
+                    parse(&line),
+                    Ok(Parsed::HarnessAdopt {
+                        operation: HarnessOperation::Adopt { validate_only, .. },
+                        ..
+                    }) if validate_only == validates
+                ),
+                "{line}"
+            );
+        }
+    }
+    assert!(matches!(
+        parse("harness rollback transaction before after"),
+        Ok(Parsed::HarnessAdopt {
+            operation: HarnessOperation::Rollback { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse("harness plugin-init identity binary"),
+        Ok(Parsed::HarnessPluginInit { .. })
+    ));
+}
+
+#[test]
+fn unknown_harness_words_and_extra_words_are_refused() {
+    for line in [
+        "harness",
+        "harness bogus",
+        "harness status extra",
+        "harness restore extra",
+        "harness status --paths",
+        "harness restore one two",
+    ] {
+        assert!(matches!(parse(line), Err(LaunchError::Usage(_))), "{line}");
+    }
+}
+
+#[test]
+fn status_writes_nothing_and_restore_keeps_existing_files() {
+    let home = std::env::temp_dir().join(format!("ycoding-harness-readonly-{}", now_ms()));
+    let harness = home.join(".ycoding/data/repositories/repo_fixture/harness");
+    let lessons = "repository/repo_fixture/experiences";
+    let archive = harness.join("experience-archive").join(lessons);
+    let current = harness.join("experience").join(lessons);
+    let legacy = home.join(".local/share/ycoding/marker");
+    for directory in [archive.as_path(), &current, legacy.parent().unwrap()] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    fs::write(archive.join("one.md"), "archived one").unwrap();
+    fs::write(archive.join("two.md"), "archived two").unwrap();
+    fs::write(current.join("one.md"), "kept").unwrap();
+    fs::write(&legacy, "legacy").unwrap();
+    let run = |action: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ycoding-runtime"))
+            .args(["harness", action])
+            .env_clear()
+            .env("HOME", &home)
+            .env("TMPDIR", &home)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let before = tree(&home);
+    run("status");
+    assert_eq!(tree(&home), before, "status must write nothing");
+    run("restore");
+    assert_eq!(fs::read_to_string(current.join("one.md")).unwrap(), "kept");
+    assert_eq!(
+        fs::read_to_string(current.join("two.md")).unwrap(),
+        "archived two"
+    );
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), "legacy");
+    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

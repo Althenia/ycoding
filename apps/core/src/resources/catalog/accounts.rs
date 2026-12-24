@@ -671,54 +671,6 @@ fn persistent_effort(model: &mut model::Info, row: &JsonValue) {
     }
 }
 
-#[cfg(test)]
-mod persistent_tests {
-    use super::*;
-
-    fn model() -> model::Info {
-        let mut model = super::super::empty_model(
-            ycoding_schema::provider::Id("openai".into()),
-            "gpt-6.3-astra".into(),
-        )
-        .unwrap();
-        model.variants = vec![model::Variant {
-            id: "persistent".into(),
-            settings: Some(
-                provider::Settings::decode(&object(&[(
-                    "reasoningEffort",
-                    JsonValue::String("disabled".into()),
-                )]))
-                .unwrap(),
-            ),
-            headers: None,
-            body: None,
-        }];
-        model
-    }
-
-    #[test]
-    fn the_account_catalog_supplies_the_persistent_text_and_budget_or_withdraws_the_variant() {
-        let row = ycoding_schema::parse_json(
-            r#"{"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":"persistent"}],"model_messages":{"persistent_instructions":"account text","persistent_turn_budget":{"budget_seconds":3600}}}"#,
-        )
-        .unwrap();
-        let mut listed = model();
-        persistent_effort(&mut listed, &row);
-        let settings = listed.variants[0].settings.as_ref().unwrap();
-        let stored =
-            ycoding_schema::stringify_json(settings.0.get(&"persistentMode".into()).unwrap());
-        assert!(stored.contains("account text"), "{stored}");
-        assert!(stored.contains("3600"), "{stored}");
-        let row = ycoding_schema::parse_json(
-            r#"{"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":"max"}]}"#,
-        )
-        .unwrap();
-        let mut unlisted = model();
-        persistent_effort(&mut unlisted, &row);
-        assert!(unlisted.variants.is_empty());
-    }
-}
-
 fn fingerprint(value: &JsonValue) -> String {
     ring::digest::digest(
         &ring::digest::SHA256,
@@ -814,4 +766,52 @@ async fn json(response: cyper::Response) -> Result<JsonValue, models_dev::Error>
         std::str::from_utf8(&bytes).map_err(|_| models_dev::Error::InvalidSource)?,
     )
     .map_err(|_| models_dev::Error::InvalidSource)
+}
+
+#[cfg(test)]
+mod persistent_tests {
+    use super::*;
+
+    fn model() -> model::Info {
+        let mut model = super::super::empty_model(
+            ycoding_schema::provider::Id("openai".into()),
+            "gpt-6.3-astra".into(),
+        )
+        .unwrap();
+        model.variants = vec![model::Variant {
+            id: "persistent".into(),
+            settings: Some(
+                provider::Settings::decode(&object(&[(
+                    "reasoningEffort",
+                    JsonValue::String("disabled".into()),
+                )]))
+                .unwrap(),
+            ),
+            headers: None,
+            body: None,
+        }];
+        model
+    }
+
+    #[test]
+    fn the_account_catalog_supplies_the_persistent_text_and_budget_or_withdraws_the_variant() {
+        let row = ycoding_schema::parse_json(
+            r#"{"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":"persistent"}],"model_messages":{"persistent_instructions":"account text","persistent_turn_budget":{"budget_seconds":3600}}}"#,
+        )
+        .unwrap();
+        let mut listed = model();
+        persistent_effort(&mut listed, &row);
+        let settings = listed.variants[0].settings.as_ref().unwrap();
+        let stored =
+            ycoding_schema::stringify_json(settings.0.get(&"persistentMode".into()).unwrap());
+        assert!(stored.contains("account text"), "{stored}");
+        assert!(stored.contains("3600"), "{stored}");
+        let row = ycoding_schema::parse_json(
+            r#"{"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":"max"}]}"#,
+        )
+        .unwrap();
+        let mut unlisted = model();
+        persistent_effort(&mut unlisted, &row);
+        assert!(unlisted.variants.is_empty());
+    }
 }

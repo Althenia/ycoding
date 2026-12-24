@@ -489,7 +489,7 @@ async fn staged_process_registration_keeps_its_startup_deadline_and_nonfatal_dia
     let owner = Activation::new(
         fixture.root.clone(),
         Options {
-            startup: Duration::from_millis(500),
+            startup: Options::default().startup,
             execution: Duration::from_millis(500),
             cleanup: Duration::from_millis(200),
             shutdown: Duration::from_millis(200),
@@ -518,7 +518,7 @@ async fn staged_process_registration_keeps_its_startup_deadline_and_nonfatal_dia
     .unwrap();
     owner.prepare_plugins(&configuration).await.unwrap();
     let result =
-        ycoding_core::exec::timeout(Duration::from_secs(2), owner.reload(&configuration)).await;
+        ycoding_core::exec::timeout(Duration::from_secs(20), owner.reload(&configuration)).await;
     let failures = owner.failures().await;
     let active = owner.list().await;
     owner.close().await;

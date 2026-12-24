@@ -151,6 +151,7 @@ pub struct Cleanups {
     loaded_directories: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     snapshot_references: data_housekeeping::ReferenceScanner,
     worktrees: data_housekeeping::Worktrees,
+    pass_time: Duration,
 }
 impl Cleanups {
     pub fn new(
@@ -171,6 +172,7 @@ impl Cleanups {
             loaded_directories: Arc::new(Vec::new),
             snapshot_references: data_housekeeping::ReferenceScanner::default(),
             worktrees: data_housekeeping::Worktrees::default(),
+            pass_time: data_housekeeping::PASS_TIME,
         }
     }
     pub fn process(
@@ -204,6 +206,10 @@ impl Cleanups {
     }
     pub fn with_directory_leases(mut self, leases: DirectoryLeases) -> Self {
         self.worktrees.leases = leases;
+        self
+    }
+    pub fn with_pass_time(mut self, time: Duration) -> Self {
+        self.pass_time = time;
         self
     }
     fn loaded(&self) -> Vec<PathBuf> {
@@ -241,7 +247,7 @@ impl Cleanups {
             loop {
                 let removed = self
                     .client
-                    .submit_background(move |tx| delete_expired_facts(tx, cutoff))?
+                    .submit_reclaim(move |tx| delete_expired_facts(tx, cutoff))?
                     .await?;
                 deleted += removed;
                 if removed < CLEANUP_ROWS {
@@ -266,7 +272,7 @@ impl Cleanups {
             loop {
                 let removed = self
                     .client
-                    .submit_background(move |tx| model_incident::delete_expired(tx, cutoff))?
+                    .submit_reclaim(move |tx| model_incident::delete_expired(tx, cutoff))?
                     .await?;
                 deleted += removed;
                 if removed < model_incident::CLEANUP_ROWS {
@@ -290,7 +296,7 @@ impl Cleanups {
                 let after = cursor.take();
                 let batch = self
                     .client
-                    .submit_background(move |tx| {
+                    .submit_reclaim(move |tx| {
                         delete_expired_external_invocations_batch(
                             tx,
                             cutoff,
@@ -317,7 +323,7 @@ impl Cleanups {
             loop {
                 let removed = self
                     .client
-                    .submit_background(move |tx| delete_expired_quota_samples(tx, cutoff))?
+                    .submit_reclaim(move |tx| delete_expired_quota_samples(tx, cutoff))?
                     .await?;
                 deleted += removed;
                 if removed < CLEANUP_ROWS {
@@ -370,7 +376,7 @@ impl Cleanups {
         let cancel = crate::exec::CancellationToken::new();
         let _guard = cancel.clone().drop_guard();
         crate::exec::spawn_blocking(move || {
-            let pass = data_housekeeping::Pass::new(cancel);
+            let pass = data_housekeeping::Pass::new(cancel, cleanups.pass_time);
             cleanup(&cleanups, &data, cleanups.retention_cutoff(), &pass)
         })
         .await
@@ -539,7 +545,7 @@ impl Cleanups {
                     let target = session.clone();
                     let (batch, next) = self
                         .client
-                        .submit_background(move |tx| {
+                        .submit_reclaim(move |tx| {
                             let mut exempt = initial;
                             exempt.extend(active().into_iter().map(|id| id.as_lossless().clone()));
                             let batch = cleanup_batch(

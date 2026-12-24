@@ -110,28 +110,19 @@ fn server_reason(error: &v5::TypedPayload) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-fn refuses_reply(name: &str, type_name: &str) -> bool {
+fn refused_change(error: &v5::TypedPayload) -> bool {
     matches!(
-        name,
-        "session.form.reply"
-            | "session.form.cancel"
-            | "session.permission.reply"
-            | "session.question.reply"
-            | "session.question.reject"
-            | "session.guardrail.request.reply"
-            | "session.guardrail.request.cancel"
-            | "session.guardrail.request.retry"
-            | "session.review.decide"
-            | "session.subagent.answer"
-            | "session.resolveSkillConflict"
-    ) && matches!(
-        type_name.strip_prefix("ycoding.v5."),
+        error.type_name.strip_prefix("ycoding.v5."),
         Some(
             "InvalidRequestError"
                 | "ForbiddenError"
                 | "ConflictError"
                 | "UnauthorizedError"
+                | "SessionBusyError"
                 | "SessionNotFoundError"
+                | "MessageNotFoundError"
+                | "CommandNotFoundError"
+                | "PendingInputNotFoundError"
                 | "FormAlreadySettledError"
                 | "FormInvalidAnswerError"
                 | "FormNotFoundError"
@@ -141,12 +132,30 @@ fn refuses_reply(name: &str, type_name: &str) -> bool {
                 | "ReviewItemNotFoundError"
                 | "SkillConflictNotFoundError"
         )
-    )
+    ) && domain_json::decode(&error.type_name, &error.payload).is_ok_and(|payload| {
+        !ycoding_client::Error::Server {
+            type_name: error.type_name.clone(),
+            payload,
+        }
+        .service_unavailable()
+    })
+}
+
+fn sentence(mut reason: String) -> String {
+    if !reason.ends_with(['.', '!', '?']) {
+        reason.push('.');
+    }
+    reason
 }
 
 fn refused_error(error: v5::TypedPayload) -> WorkspaceError {
+    let reason =
+        server_reason(&error).unwrap_or_else(|| "The backend rejected the request.".into());
     WorkspaceError::Refused(
-        server_reason(&error).unwrap_or_else(|| "The backend rejected the request.".into()),
+        reason
+            .strip_prefix("Not sent: ")
+            .unwrap_or(&reason)
+            .to_owned(),
     )
 }
 
@@ -424,7 +433,7 @@ pub struct Draft {
 #[derive(Default)]
 pub struct DraftProgress {
     owner: Option<(Draft, Option<ModelChoice>, Option<crate::ui::Autonomy>)>,
-    created: bool,
+    pub(crate) created: bool,
     model_attempted: bool,
     autonomy_attempted: bool,
     pub(crate) desktop: Option<DesktopDraft>,
@@ -897,26 +906,6 @@ impl Workspace {
             {
                 return Err(command_not_found_error(error));
             }
-            Some(v5::result::Outcome::Error(error))
-                if matching
-                    && matches!(
-                        name,
-                        "session.command" | "session.prompt" | "session.switchModel"
-                    )
-                    && matches!(
-                        error.type_name.as_str(),
-                        "ycoding.v5.InvalidRequestError"
-                            | "ycoding.v5.ForbiddenError"
-                            | "ycoding.v5.CommandNotFoundError"
-                    ) =>
-            {
-                return Err(refused_error(error));
-            }
-            Some(v5::result::Outcome::Error(error))
-                if matching && name == "session.subagent.message" =>
-            {
-                return Err(refused_error(error));
-            }
             Some(v5::result::Outcome::Error(error)) if matching && name == "shell.remove" => {
                 if error.type_name == "ycoding.v5.ShellNotFoundError" {
                     return Ok(to_domain(json!({"data":{}})));
@@ -935,9 +924,16 @@ impl Workspace {
                     .map_or_else(|| after(FAILED), WorkspaceError::OutputRefused));
             }
             Some(v5::result::Outcome::Error(error))
-                if matching && refuses_reply(name, &error.type_name) =>
+                if matching && mutation && !name.starts_with("dots.") =>
             {
-                return Err(refused_error(error));
+                return Err(if refused_change(&error) {
+                    refused_error(error)
+                } else {
+                    server_reason(&error).map_or_else(
+                        || after(FAILED),
+                        |reason| WorkspaceError::Reported(sentence(reason)),
+                    )
+                });
             }
             _ if project_read => return Err(WorkspaceError::ProjectFence(FAILED.into())),
             _ => return Err(after(FAILED)),
@@ -2290,8 +2286,9 @@ impl Workspace {
             .await
             .map_err(|_| WorkspaceError::NotSent("Upload timed out."))?
             .map(from_domain)
-            .map_err(|_| {
-                WorkspaceError::NotSent("Upload failed. Retry send to upload it again.")
+            .map_err(|error| match error {
+                WorkspaceError::Refused(_) => error,
+                _ => WorkspaceError::NotSent("Upload failed. Retry send to upload it again."),
             })?;
             if if last {
                 result["uri"].as_str() != Some(expected_uri.as_str())
@@ -5722,6 +5719,111 @@ mod image_tests {
         let error = workspace.send(&draft).await.unwrap_err();
         assert!(matches!(error, WorkspaceError::Refused(_)), "{error:?}");
         assert_eq!(error.to_string(), "Not sent: Image data is invalid");
+    }
+
+    #[compio::test]
+    async fn a_change_the_runtime_answers_shows_its_reason() {
+        struct Answering(&'static str, &'static str);
+        impl Client for Answering {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment read")
+            }
+
+            fn next_event(
+                &self,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn request(
+                &self,
+                request: v5::Request,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                Box::pin(async move {
+                    let operation = OPERATIONS
+                        .iter()
+                        .find(|op| op.operation_id == request.operation_id)
+                        .unwrap();
+                    let type_name = "ycoding.v5.InvalidRequestError".to_owned();
+                    let payload = domain_json::encode(
+                        &type_name,
+                        &to_domain(json!({
+                            "_tag":"InvalidRequestError","message":self.0,"kind":self.1
+                        })),
+                        1024,
+                    )
+                    .unwrap();
+                    Ok(v5::Result {
+                        request_id: request.request_id,
+                        operation_id: operation.operation_id,
+                        settlement: operation.settlement,
+                        outcome: Some(v5::result::Outcome::Error(v5::TypedPayload {
+                            type_name,
+                            payload,
+                        })),
+                    })
+                })
+            }
+        }
+        let shown = async |message: &'static str, kind: &'static str| {
+            let workspace = Workspace::default();
+            workspace
+                .connect(1, Arc::new(Answering(message, kind)))
+                .unwrap();
+            workspace
+                .mutate(
+                    &workspace.lease(Some(1), true).unwrap(),
+                    "session.revert.stage",
+                    session_scope(SESSION),
+                    json!({"params":{"sessionID":SESSION},"payload":{"messageID":MESSAGE,"files":true}}),
+                )
+                .await
+                .unwrap_err()
+        };
+        let refused = shown("No snapshot to restore", "rejected").await;
+        assert!(matches!(refused, WorkspaceError::Refused(_)), "{refused:?}");
+        assert_eq!(refused.to_string(), "Not sent: No snapshot to restore");
+        assert_eq!(
+            shown("Session revert unavailable", "unavailable")
+                .await
+                .to_string(),
+            "Not confirmed: Session revert unavailable. Refresh before deciding what to do next."
+        );
+    }
+
+    #[test]
+    fn a_refusal_says_not_sent_once_whether_or_not_the_runtime_wrote_it() {
+        let shown = |message: &str| {
+            let type_name = "ycoding.v5.InvalidRequestError".to_owned();
+            let payload = domain_json::encode(
+                &type_name,
+                &to_domain(json!({"_tag":"InvalidRequestError","message":message})),
+                1024,
+            )
+            .unwrap();
+            refused_error(v5::TypedPayload { type_name, payload }).to_string()
+        };
+        assert_eq!(
+            shown(
+                "Not sent: less than 256 MB free on this disk. Free some space, then send again."
+            ),
+            "Not sent: less than 256 MB free on this disk. Free some space, then send again."
+        );
+        assert_eq!(
+            shown("Image data is invalid"),
+            "Not sent: Image data is invalid"
+        );
     }
 
     #[compio::test]

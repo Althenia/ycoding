@@ -204,17 +204,8 @@ impl Desktop {
         let source = self.model_source();
         let menus = view::visible(&self.state.models, self.state.connection.revision())
             .filter(|catalog| catalog.source == source)
-            .and_then(|catalog| {
-                let (identity, profile, variant) = self.model_prior(catalog)?;
-                let item = catalog
-                    .items
-                    .iter()
-                    .find(|item| &item.identity == identity)?;
-                Some(model_menus(&catalog.items, item, profile, variant))
-            })
-            .unwrap_or_else(|| {
-                ["Profile", "Reasoning", "Speed"]
-                    .map(|name| (name, "Model not in catalog".to_owned(), Vec::new()))
+            .map_or_else(unlisted_model_menus, |catalog| {
+                page_model_menus(catalog, self.model_prior(catalog))
             });
         let mut rows = div().flex().flex_col();
         for (name, current, choices) in menus {
@@ -447,6 +438,35 @@ impl Desktop {
 
 type ModelMenu = (&'static str, String, Vec<(String, bool, ui::ModelChoice)>);
 
+fn page_model_menus(
+    catalog: &ui::ModelCatalog,
+    prior: Option<(&ui::ModelIdentity, Option<&str>, Option<&str>)>,
+) -> [ModelMenu; 3] {
+    prior
+        .or_else(|| {
+            catalog.next_choice().map(|choice| {
+                (
+                    &choice.identity,
+                    choice.profile.as_deref(),
+                    choice.variant.as_deref(),
+                )
+            })
+        })
+        .and_then(|(identity, profile, variant)| {
+            let item = catalog
+                .items
+                .iter()
+                .find(|item| &item.identity == identity)?;
+            Some(model_menus(&catalog.items, item, profile, variant))
+        })
+        .unwrap_or_else(unlisted_model_menus)
+}
+
+fn unlisted_model_menus() -> [ModelMenu; 3] {
+    ["Profile", "Reasoning", "Speed"]
+        .map(|name| (name, "Model not in catalog".to_owned(), Vec::new()))
+}
+
 fn model_menus(
     items: &[ui::ModelItem],
     item: &ui::ModelItem,
@@ -515,6 +535,53 @@ fn model_menus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_on_the_backend_default_shows_that_models_values() {
+        let identity = |id: &str| ui::ModelIdentity {
+            provider_id: "openai".into(),
+            id: id.into(),
+        };
+        let choice = |id: &str, variant: Option<&str>| ui::ModelChoice {
+            identity: identity(id),
+            profile: None,
+            variant: variant.map(str::to_owned),
+        };
+        let mut catalog = ui::ModelCatalog {
+            source: ui::ModelSource::Session("ses_a".into()),
+            items: vec![ui::ModelItem {
+                identity: identity("sol"),
+                name: "Sol".into(),
+                enabled: true,
+                context_limit: 128_000,
+                variants: vec!["high".into()],
+                profiles: Vec::new(),
+                speed: None,
+            }],
+            current: None,
+            default: Some(choice("sol", Some("high"))),
+            running: false,
+            agents: Vec::new(),
+            location_default: None,
+        };
+        fn values(
+            catalog: &ui::ModelCatalog,
+            prior: Option<(&ui::ModelIdentity, Option<&str>, Option<&str>)>,
+        ) -> [String; 3] {
+            page_model_menus(catalog, prior).map(|row| row.1)
+        }
+        assert_eq!(
+            values(&catalog, None),
+            ["Provider default", "high", "Not offered by this model"]
+        );
+        let removed = identity("removed");
+        assert_eq!(
+            values(&catalog, Some((&removed, None, None))),
+            ["Model not in catalog"; 3]
+        );
+        catalog.default = Some(choice("removed", None));
+        assert_eq!(values(&catalog, None), ["Model not in catalog"; 3]);
+    }
 
     #[test]
     fn profile_reasoning_and_speed_rows_offer_only_what_the_catalog_reports() {

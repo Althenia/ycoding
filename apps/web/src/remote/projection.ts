@@ -1893,8 +1893,14 @@ function readAssistantRetry(value: unknown): Extract<RemoteMessageView, { kind: 
   return attempt === undefined || at === undefined || at < 0 ? undefined : { attempt, at, code: error?.code ?? "unknown", ...(error ? { message: error.message } : {}) }
 }
 
-function applyStatus(view: SessionView, data: Record<string, unknown>, now: number): SessionView {
+const waitingForSpace = "waiting_for_space"
+
+function applyStatus(current: SessionView, data: Record<string, unknown>, now: number): SessionView {
   const status = isRecord(data.status) ? data.status : {}
+  const messages = current.messages.filter((message) => message.id !== waitingForSpace)
+  const view = messages.length === current.messages.length ? current : bump({ ...current, messages })
+  if (status.type === "retry" && numberField(status.attempt) === 0)
+    return pushMessage(view, { kind: "assistant", id: waitingForSpace, parts: [{ kind: "text", ordinal: 0, text: stringField(status.message) ?? "" }], created: now })
   if (status.type === "busy") return { ...view, status: "running", updatedAt: now }
   if (status.type === "idle") return { ...clearAssistantRetry(view), status: view.status === "failed" || view.status === "interrupted" ? view.status : "idle", executionStarted: undefined, updatedAt: now }
   if (status.type === "retry") {

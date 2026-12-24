@@ -272,6 +272,7 @@ impl Execution {
         self.coordinator.await_idle(id).await
     }
     pub async fn shutdown(&self) -> Outcome {
+        self.store.client.stop_waiting_for_space();
         self.coordinator.shutdown().await
     }
 
@@ -1337,39 +1338,37 @@ async fn settle_task(
     };
     let id = id.clone();
     let succeeded = matches!(terminal, Terminal::Succeeded);
-    let settled = store
-        .client
-        .submit(move |tx| {
-            let successors = successors.lock().unwrap_or_else(|error| error.into_inner());
-            let key = super::key(&event.aggregate_id);
-            if !tx
-                .get::<TaskTable>(&key)?
-                .is_some_and(|task| task.state.as_str() == Some("running"))
-            {
-                return Ok(false);
-            }
-            if succeeded
-                && (successors.woken.contains(&id)
-                    || !tx
-                        .index_range::<PendingTable>(
-                            "session_pending_session_admitted_seq_idx",
-                            IndexQuery {
-                                lower: Bound::Unbounded,
-                                upper: Bound::Unbounded,
-                                prefix: Some(&key),
-                                order: IndexOrder::Ascending,
-                                after: None,
-                                limit: 1,
-                            },
-                        )?
-                        .is_empty())
-            {
-                return Ok(false);
-            }
-            super::projector::append(tx, &event)?;
-            Ok(true)
-        })?
-        .await?;
+    let settled = super::projector::closing_write(&store.client, move |tx| {
+        let successors = successors.lock().unwrap_or_else(|error| error.into_inner());
+        let key = super::key(&event.aggregate_id);
+        if !tx
+            .get::<TaskTable>(&key)?
+            .is_some_and(|task| task.state.as_str() == Some("running"))
+        {
+            return Ok(false);
+        }
+        if succeeded
+            && (successors.woken.contains(&id)
+                || !tx
+                    .index_range::<PendingTable>(
+                        "session_pending_session_admitted_seq_idx",
+                        IndexQuery {
+                            lower: Bound::Unbounded,
+                            upper: Bound::Unbounded,
+                            prefix: Some(&key),
+                            order: IndexOrder::Ascending,
+                            after: None,
+                            limit: 1,
+                        },
+                    )?
+                    .is_empty())
+        {
+            return Ok(false);
+        }
+        super::projector::append(tx, &event)?;
+        Ok(true)
+    })
+    .await?;
     if settled {
         ycoding_store::analytics::operations::record(
             ycoding_store::analytics::operations::Metric::AgentTask,
@@ -1485,31 +1484,29 @@ async fn lifecycle(
     let clear_suspended = !matches!(terminal, Some(Terminal::Interrupted(_)));
     let withdraw = matches!(terminal, Some(Terminal::Interrupted(InterruptReason::User)));
     let starting = terminal.is_none();
-    store
-        .client
-        .submit(move |tx| {
-            let Some(mut row) =
-                tx.get::<ycoding_store::session::SessionTable>(&super::key(&event.aggregate_id))?
-            else {
-                return Ok(false);
-            };
-            if starting
-                && let Some(task) = tx.get::<TaskTable>(&super::key(&event.aggregate_id))?
-                && (!ledger::locally_owned(&task) || interrupted::open(tx, &event.aggregate_id)?)
-            {
-                return Ok(false);
-            }
-            if withdraw && let Some(turn) = &turn {
-                super::pending::withdraw_app_turn_in(tx, &event.aggregate_id, turn, event.created)?;
-            }
-            if clear_suspended && row.time_suspended.is_some() {
-                row.time_suspended = None;
-                ycoding_store::session::SessionTable::put(tx, &row)?;
-            }
-            super::projector::append(tx, &event)?;
-            Ok(true)
-        })?
-        .await
+    super::projector::closing_write(&store.client, move |tx| {
+        let Some(mut row) =
+            tx.get::<ycoding_store::session::SessionTable>(&super::key(&event.aggregate_id))?
+        else {
+            return Ok(false);
+        };
+        if starting
+            && let Some(task) = tx.get::<TaskTable>(&super::key(&event.aggregate_id))?
+            && (!ledger::locally_owned(&task) || interrupted::open(tx, &event.aggregate_id)?)
+        {
+            return Ok(false);
+        }
+        if withdraw && let Some(turn) = &turn {
+            super::pending::withdraw_app_turn_in(tx, &event.aggregate_id, turn, event.created)?;
+        }
+        if clear_suspended && row.time_suspended.is_some() {
+            row.time_suspended = None;
+            ycoding_store::session::SessionTable::put(tx, &row)?;
+        }
+        super::projector::append(tx, &event)?;
+        Ok(true)
+    })
+    .await
 }
 
 #[cfg(test)]

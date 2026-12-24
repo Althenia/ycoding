@@ -245,6 +245,17 @@ pub fn record(tx: &mut Write<'_>, change: Change) -> Result<u64, Error> {
                 .ok_or(Error::Incompatible("analytics intent accounting"))?;
             if count > INTENT_LIMIT || bytes > INTENT_BYTES {
                 state.valid = false;
+                tracing::warn!(
+                    reason = if count > INTENT_LIMIT {
+                        "intent_count"
+                    } else {
+                        "intent_bytes"
+                    },
+                    intents = count,
+                    bytes,
+                    rebuilding = state.rebuilding,
+                    "analytics mirror fell behind and will rebuild from the start"
+                );
             } else {
                 tx.put::<IntentTable>(&intent)?;
                 state.intents = count;

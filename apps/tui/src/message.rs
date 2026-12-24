@@ -5404,11 +5404,11 @@ fn compaction_lifecycle(frame: &mut Frame, message: &Value, zone: Option<i64>) {
             format!("~ compacting · {trigger}")
         }),
         ("completed", Some((excluded, input, retained))) => format!(
-            "~ compacted · {excluded} items excluded · {} → {} tokens",
+            "~ Conversation compacted · {excluded} items excluded · {} → {} tokens",
             tokens(input),
             tokens(retained)
         ),
-        ("completed", None) => "~ compacted".to_owned(),
+        ("completed", None) => "~ Conversation compacted".to_owned(),
         _ => match field(message, "code") {
             Some("cancelled") => "~ compaction cancelled".to_owned(),
             Some("superseded") => "~ compaction superseded".to_owned(),
@@ -5765,7 +5765,7 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
             let cancelled = status == "failed" && message["error"]["type"] == "aborted";
             frame.blank();
             let mut label = if status == "completed" {
-                "~ compacted"
+                "~ Conversation compacted"
             } else {
                 "Compaction"
             }
@@ -6095,7 +6095,7 @@ mod tests {
             markdown_cache: &mut cache,
             root: true,
             latest_todo: None,
-            closing: false,
+            closing: true,
             waiting: false,
             now: 100,
             still: true,
@@ -7939,7 +7939,8 @@ width boundary|t14
         let mut quiet = app(messages);
         quiet.subagents = 1;
         let rows = rows_of(&quiet);
-        assert!(row(&rows, "Test Model").is_none(), "{rows:#?}");
+        assert!(row(&rows, "╰─ YCoding").is_none(), "{rows:#?}");
+        assert!(row(&rows, "Build · test/Test Model").is_none(), "{rows:#?}");
         assert!(row(&rows, super::NO_ANSWER).is_none(), "{rows:#?}");
     }
 

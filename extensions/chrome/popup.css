@@ -251,7 +251,7 @@ button:disabled {
   }
 }
 
-/* generated:fonts begin - regenerate with bun packages/cli/script/generate-extension-fonts.ts; do not edit */
+/* generated:fonts begin - regenerate with bun script/extension-fonts.ts; do not edit */
 /*! Geist and Geist Mono font data. Upstream copyright and license, copied verbatim from assets/brand/fonts/OFL.txt:
 
 Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font)

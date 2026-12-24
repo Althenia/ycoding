@@ -529,9 +529,10 @@ impl Desktop {
             (Some(change), Some(name)) => {
                 let label = match change.failure {
                     None => "Applying",
-                    Some(crate::workspace::WorkspaceError::NotConfirmed(_)) => {
-                        "Unconfirmed · Review"
-                    }
+                    Some(
+                        crate::workspace::WorkspaceError::NotConfirmed(_)
+                        | crate::workspace::WorkspaceError::Reported(_),
+                    ) => "Unconfirmed · Review",
                     Some(_) => "Not applied · Retry",
                 };
                 Some(format!("{label}: {name}"))

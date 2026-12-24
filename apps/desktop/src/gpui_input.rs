@@ -893,6 +893,38 @@ impl Input {
         window.cast()
     }
     #[cfg(feature = "visual-fixture")]
+    pub(crate) fn return_for_fixture(&self, shift: bool) {
+        if shift {
+            let editor = &*self.editor as *const AnyObject as usize;
+            let consumed = perform(editor, sel!(insertNewline:), false, 1 << 17, false, None);
+            if !consumed.as_bool() {
+                let _: () = unsafe {
+                    msg_send![&*self.editor, insertNewline: std::ptr::null_mut::<AnyObject>()]
+                };
+            }
+            return;
+        }
+        let characters = native_string("\r");
+        unsafe {
+            let window: *mut AnyObject = msg_send![&*self.editor, window];
+            let number: isize = msg_send![window, windowNumber];
+            let event: *mut AnyObject = msg_send![
+                class!(NSEvent),
+                keyEventWithType: 10usize,
+                location: NativePoint { x: 0., y: 0. },
+                modifierFlags: 0usize,
+                timestamp: 0.0f64,
+                windowNumber: number,
+                context: std::ptr::null_mut::<AnyObject>(),
+                characters: &*characters,
+                charactersIgnoringModifiers: &*characters,
+                isARepeat: Bool::NO,
+                keyCode: 36u16
+            ];
+            let _: () = msg_send![&*self.editor, keyDown: event];
+        }
+    }
+    #[cfg(feature = "visual-fixture")]
     pub(crate) fn check_composer_alignment(&self) -> Result<(), String> {
         unsafe {
             let layout: *mut AnyObject = msg_send![&*self.editor, layoutManager];

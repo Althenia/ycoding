@@ -26,7 +26,7 @@ fn configuration(fixture: &ToolFixture, mode: &str) -> Configuration {
 }
 fn options() -> Options {
     Options {
-        startup: Duration::from_millis(500),
+        startup: Options::default().startup,
         execution: Duration::from_millis(500),
         cleanup: Duration::from_millis(200),
         shutdown: Duration::from_millis(200),
@@ -47,6 +47,11 @@ async fn start(
         Host::default(),
     )
     .await
+}
+async fn step<T>(mode: &str, what: &str, future: impl std::future::Future<Output = T>) -> T {
+    ycoding_core::exec::timeout(Duration::from_secs(30), future)
+        .await
+        .unwrap_or_else(|_| panic!("{mode}: {what} did not finish within 30 s"))
 }
 fn input() -> JsonValue {
     JsonValue::Object(JsonObject::new())
@@ -149,12 +154,17 @@ async fn crash_timeout_stale_duplicate_and_unknown_settlement_never_replay() {
     ] {
         let fixture = ToolFixture::new();
         let registry = fixture.registry();
-        let extension = start(&fixture, mode, &registry).await.unwrap();
-        let materialized = registry.materialize(&[]);
-        let result = materialized
-            .invoke("demo_echo", input(), fixture.context())
+        let extension = step(mode, "start", start(&fixture, mode, &registry))
             .await
             .unwrap();
+        let materialized = registry.materialize(&[]);
+        let result = step(
+            mode,
+            "first call",
+            materialized.invoke("demo_echo", input(), fixture.context()),
+        )
+        .await
+        .unwrap();
         if mode == "duplicate" {
             assert!(result.error.is_none());
         } else {
@@ -167,10 +177,13 @@ async fn crash_timeout_stale_duplicate_and_unknown_settlement_never_replay() {
                 "{mode}"
             );
         }
-        let repeated = materialized
-            .invoke("demo_echo", input(), fixture.context())
-            .await
-            .unwrap();
+        let repeated = step(
+            mode,
+            "repeated call",
+            materialized.invoke("demo_echo", input(), fixture.context()),
+        )
+        .await
+        .unwrap();
         assert!(
             repeated.error.is_some(),
             "same call identity must never replay: {mode}"
@@ -195,7 +208,7 @@ async fn crash_timeout_stale_duplicate_and_unknown_settlement_never_replay() {
             );
         }
         let pid = extension.pid();
-        extension.shutdown().await;
+        step(mode, "shutdown", extension.shutdown()).await;
         assert!(!ycoding_core::platform::process::is_alive(pid).unwrap());
         assert!(registry.materialize(&[]).definitions.is_empty());
         fixture.cleanup();

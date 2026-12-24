@@ -263,6 +263,24 @@ describe("session library archive filter and side-chat return", () => {
     }
   }, 30_000)
 
+  test("the Side chats page lists the Session's side chats on a phone, where the Session panel stays closed", async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(375, 812)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&presentation=conversation&team=two`)
+      await waitForSelector(page, ".composer__input:not([disabled])")
+      await page.evaluate(`location.hash = '#screen/74'`)
+      await waitForSelector(page, ".session-tool-page")
+      await waitForExpression(
+        page,
+        `document.querySelector('.session-tool-page [aria-label="Side question"]') !== null`,
+        "the side chat on its page",
+      )
+    } finally {
+      await page.close()
+    }
+  }, 30_000)
+
   test("side-chat return restores the parent draft in memory and excludes ordinary and sibling sessions", async () => {
     const page = await browser!.openPage()
     const parentDraft = "Keep parent draft across side chat"

@@ -55,7 +55,7 @@ describe("live quota notices in the remote store", () => {
         if (calls.length === 1) return { status: "unknown", error: { code: "outcome_unknown", message: "Interrupted" } }
         return { status: "ok", value: { data: { status: "preparing" } } }
       } }, store.queryClient)
-      const loading = queries.loadUsageDashboard(scope, {}, "entry")
+      const loading = queries.loadUsageDashboard(scope, {}, "refresh")
       await Promise.resolve()
       const handlers = fixture.sockets.at(-1)!.handlers
       handlers.onIndexNotices?.([{ kind: "INDEX_NOTICE_SHELL_CHANGED" }])

@@ -185,7 +185,8 @@ impl LibraryProvider for Provider {
                     let lease = {
                         let locations = options.locations.upgrade().ok_or_else(unavailable)?;
                         let (actual, lease) = locations
-                            .session(&scope.session_id)
+                            .session_async(&scope.session_id)
+                            .await
                             .map_err(|_| unavailable())?;
                         if !same_session(&expected, &actual) || !locations.is_current(&lease) {
                             return Err(unavailable());

@@ -219,6 +219,17 @@ pub struct PendingDecision {
 }
 
 impl PendingDecision {
+    fn live_event(&self) -> Option<(&'static str, &'static str)> {
+        Some(match self.kind {
+            "permission" => ("session.permission.changed", "pending"),
+            "guardrail" => ("session.guardrail.changed", "pending"),
+            "question" => ("session.question.changed", "pending"),
+            "form" => ("session.form.changed", "pending"),
+            "subagent_question" => ("session.task.updated", "question_asked"),
+            _ => return None,
+        })
+    }
+
     fn encode(&self) -> JsonValue {
         let tools = self
             .follow_up_tools
@@ -759,6 +770,9 @@ struct RouterState {
     review_meta_order: VecDeque<String>,
     boards: BTreeMap<String, BoardSummary>,
     boards_order: VecDeque<String>,
+    resume: Option<i64>,
+    seen: Option<i64>,
+    handled: BTreeMap<LosslessString, i64>,
 }
 
 impl RouterState {
@@ -868,6 +882,7 @@ struct RouterInner {
     delegating: async_lock::Mutex<()>,
     feed: Feed,
     sessions: store::Service,
+    facts: store::FactHold,
     messenger: Option<Arc<dyn DotMessenger>>,
     host: Option<native::Host>,
     pending_reader: OnceLock<PendingReader>,
@@ -933,6 +948,7 @@ impl DotEventRouter {
         let router = Self(Arc::new(RouterInner {
             delegating: async_lock::Mutex::new(()),
             feed: feed.clone(),
+            facts: sessions.hold_facts(),
             sessions,
             messenger,
             host: host.clone(),
@@ -978,9 +994,15 @@ impl DotEventRouter {
                             let Some(inner) = weak.upgrade() else {
                                 break;
                             };
-                            DotEventRouter(inner).handle_item(item).await;
+                            let router = DotEventRouter(inner);
+                            if router.first_delivery(&item) {
+                                router.handle_item(item).await;
+                            }
                         }
                         Ok(None) => {
+                            if let Some(inner) = weak.upgrade() {
+                                DotEventRouter(inner).advance_resume().await;
+                            }
                             let mut stop = std::pin::pin!(stopped.changed().fuse());
                             let mut wait = std::pin::pin!(notify.wait().fuse());
                             futures_util::select_biased! {
@@ -998,6 +1020,9 @@ impl DotEventRouter {
                             {
                                 Ok(next_subscriber) => {
                                     subscriber = next_subscriber;
+                                    if let Some(inner) = weak.upgrade() {
+                                        DotEventRouter(inner).catch_up().await;
+                                    }
                                 }
                                 Err(_) => {
                                     let mut stop = std::pin::pin!(stopped.changed().fuse());
@@ -1056,6 +1081,7 @@ impl DotEventRouter {
             let _ = handle.await;
         }
         self.retire_all();
+        self.0.facts.set(None);
         self.0
             ._host_subscription
             .lock()
@@ -1152,6 +1178,20 @@ impl DotEventRouter {
         let Some((mapped, chain)) = self.map_item_tracked(item.clone(), seq).await else {
             return;
         };
+        let durable = match &item.payload {
+            event_feed::Payload::Durable(event) => Some(event),
+            event_feed::Payload::Ephemeral(_) => None,
+        };
+        self.deliver(mapped, chain, durable, only).await;
+    }
+
+    async fn deliver(
+        &self,
+        mapped: MappedEvent,
+        chain: Vec<String>,
+        durable: Option<&ycoding_store::session::Event>,
+        only: Option<&str>,
+    ) {
         let wanted = {
             let mut state = self
                 .0
@@ -1198,7 +1238,7 @@ impl DotEventRouter {
                 }
                 if let Some(route) = &sub.delegation
                     && mapped.reason.as_deref() == Some("work_completed")
-                    && let event_feed::Payload::Durable(event) = &item.payload
+                    && let Some(event) = durable
                     && !route.matches_work(event)
                 {
                     continue;
@@ -1272,6 +1312,175 @@ impl DotEventRouter {
                     }
                 }
             }
+        }
+    }
+
+    async fn fact_high_water(&self) -> Option<i64> {
+        let sessions = self.0.sessions.clone();
+        ycoding_core::exec::spawn_blocking(move || sessions.fact_high_water())
+            .await
+            .ok()?
+            .ok()
+    }
+
+    fn watch_from(&self, state: &mut RouterState, high_water: Option<i64>) {
+        if state.resume.is_none() {
+            state.resume = high_water;
+            state.seen = high_water;
+            self.0.facts.set(high_water);
+        }
+    }
+
+    async fn advance_resume(&self) {
+        let watching = !self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .subscriptions
+            .is_empty();
+        let high_water = if watching {
+            self.fact_high_water().await
+        } else {
+            None
+        };
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.subscriptions.is_empty() {
+            state.resume = None;
+            state.seen = None;
+            state.handled.clear();
+        } else if let Some(high_water) = high_water {
+            state.resume = state.seen.replace(high_water).or(Some(high_water));
+        }
+        self.0.facts.set(state.resume);
+    }
+
+    fn first_delivery(&self, item: &Item) -> bool {
+        match &item.payload {
+            event_feed::Payload::Durable(event) => self.first_time(event),
+            event_feed::Payload::Ephemeral(_) => true,
+        }
+    }
+
+    fn first_time(&self, event: &ycoding_store::session::Event) -> bool {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.resume.is_none() {
+            return true;
+        }
+        if state
+            .handled
+            .get(&event.aggregate_id)
+            .is_some_and(|seq| *seq >= event.seq)
+        {
+            return false;
+        }
+        state.handled.insert(event.aggregate_id.clone(), event.seq);
+        true
+    }
+
+    async fn catch_up(&self) {
+        let resume = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .resume;
+        if let Some(mut after) = resume
+            && let Some(end) = self.fact_high_water().await
+        {
+            while after < end {
+                let sessions = self.0.sessions.clone();
+                let Ok(Ok(page)) =
+                    ycoding_core::exec::spawn_blocking(move || sessions.events_after(after)).await
+                else {
+                    tracing::warn!("Event router could not read the events it missed");
+                    break;
+                };
+                if page.retired {
+                    tracing::warn!("Event router lost events that were already retired");
+                }
+                if page.through <= after {
+                    break;
+                }
+                after = page.through;
+                for event in page.events {
+                    if event
+                        .type_
+                        .as_str()
+                        .is_some_and(|kind| FEED_TYPES.contains(&kind))
+                        && self.first_time(&event)
+                    {
+                        self.handle_item(Arc::new(Item {
+                            position: 0,
+                            payload: event_feed::Payload::Durable(event),
+                        }))
+                        .await;
+                    }
+                }
+            }
+        }
+        self.resend_pending().await;
+    }
+
+    async fn resend_pending(&self) {
+        let events = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .subscriptions
+            .values()
+            .flat_map(|sub| sub.fingerprint.events.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if events.is_empty() {
+            return;
+        }
+        for pending in self.pending_decisions(None, true, &events).await {
+            let Some((name, event_state)) = pending.live_event() else {
+                continue;
+            };
+            let sessions = self.0.sessions.clone();
+            let session_id = pending.session_id.clone();
+            let chain =
+                ycoding_core::exec::spawn_blocking(move || ancestor_chain(&sessions, &session_id))
+                    .await
+                    .unwrap_or_default();
+            let child_question = pending.kind == "subagent_question";
+            let mapped = MappedEvent {
+                name,
+                state: event_state.to_owned(),
+                session_id: Some(pending.session_id.clone()),
+                parent_session_id: chain.get(1).cloned(),
+                root_session_id: chain.last().cloned(),
+                source_id: String::new(),
+                request_id: Some(pending.request_id.clone()),
+                item_id: None,
+                task_id: child_question.then(|| pending.session_id.clone()),
+                category: if child_question {
+                    Some("subagent_question".to_owned())
+                } else if pending.kind == "permission" {
+                    pending.summary.split(':').next().map(str::to_owned)
+                } else {
+                    None
+                },
+                reason: None,
+                created: crate::ids::now_millis(),
+                seq: self.0.next_seq.fetch_add(1, Ordering::Relaxed),
+                revision: None,
+                is_question_form: pending.is_question_form,
+                is_child_question: child_question,
+            };
+            self.deliver(mapped, chain, None, None).await;
         }
     }
 
@@ -1675,6 +1884,7 @@ impl DotEventRouter {
         fingerprint: SubscriptionFingerprint,
         mcp_push: Option<StdioPush>,
     ) -> external::Outcome {
+        let high_water = self.fact_high_water().await;
         let pending = self
             .pending_decisions(
                 fingerprint.session_id.as_deref(),
@@ -1729,8 +1939,16 @@ impl DotEventRouter {
             return completed(existing.encode_with_pending(Some(&pending)));
         }
         let id = format!("evsub_{}", self.0.next_id.fetch_add(1, Ordering::Relaxed));
+        self.watch_from(&mut state, high_water);
         let entry = self.insert_subscription(&mut state, id.clone(), fingerprint, mcp_push, None);
         let encoded = entry.encode_with_pending(Some(&pending));
+        if let Some(entry) = state.subscriptions.get_mut(&id) {
+            for item in &pending {
+                if let Some((name, event_state)) = item.live_event() {
+                    entry.record_dedup(name, &item.request_id, event_state);
+                }
+            }
+        }
         state.by_request.insert(request_id, id);
         completed(encoded)
     }
@@ -5567,6 +5785,159 @@ mod tests {
                 .contains(": completed")
         }));
         router.shutdown().await;
+    }
+
+    #[compio::test]
+    async fn a_subscribed_thread_is_woken_for_a_completion_lost_to_a_feed_overflow() {
+        let production = crate::production::tests::fixture("{}", "{}");
+        let client = production.client();
+        let sessions = production.sessions();
+        let locations = production.locations();
+        let (root, _) = production.root_location(&locations);
+        let feed = Feed::attach_with(&client, 4, 2);
+        let messenger = MockMessenger::new();
+        let host = HostFixture::new().await;
+        let router = DotEventRouter::with_messenger(
+            feed.clone(),
+            sessions.clone(),
+            Some(messenger.clone()),
+            Some(host.host.clone()),
+        );
+        create_session(
+            &sessions,
+            &root.project_id,
+            &root.location,
+            "ses_lost_done",
+            None,
+        )
+        .await;
+        subscribe_lost(&router, "ses_lost_done").await;
+        let now = crate::ids::now_millis();
+        let completed = NewEvent {
+            id: "evt_lost_done".into(),
+            aggregate_id: "ses_lost_done".into(),
+            created: now,
+            type_: "session.execution.succeeded.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", "ses_lost_done")
+                .finish(),
+        };
+        client
+            .submit(move |tx| ycoding_store::session::append(tx, &completed, None).map(|_| ()))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(client.drain_observers(Duration::from_secs(2)));
+        flood(&feed, "ses_lost_done", now);
+        wait_for_sent(&messenger, 1).await;
+        ycoding_core::exec::sleep(Duration::from_millis(100)).await;
+        let sent = messenger.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            text(get(&sent[0], "payload").and_then(|payload| get(payload, "text")))
+                .unwrap_or_default()
+                .contains(": completed")
+        );
+        router.shutdown().await;
+    }
+
+    #[compio::test]
+    async fn a_subscribed_thread_is_woken_for_a_permission_ask_lost_to_a_feed_overflow() {
+        let production = crate::production::tests::fixture("{}", "{}");
+        let client = production.client();
+        let sessions = production.sessions();
+        let locations = production.locations();
+        let (root, _) = production.root_location(&locations);
+        let feed = Feed::attach_with(&client, 4, 2);
+        let messenger = MockMessenger::new();
+        let host = HostFixture::new().await;
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let router = DotEventRouter::with_messenger(
+            feed.clone(),
+            sessions.clone(),
+            Some(messenger.clone()),
+            Some(host.host.clone()),
+        )
+        .with_pending_reader({
+            let asked = asked.clone();
+            Arc::new(move |_, _, _| {
+                if !asked.load(Ordering::Acquire) {
+                    return Vec::new();
+                }
+                vec![PendingDecision {
+                    kind: "permission",
+                    session_id: "ses_lost_ask".into(),
+                    parent_session_id: None,
+                    request_id: "per_lost".into(),
+                    summary: "bash: *".into(),
+                    follow_up_tools: Vec::new(),
+                    is_question_form: false,
+                }]
+            })
+        });
+        create_session(
+            &sessions,
+            &root.project_id,
+            &root.location,
+            "ses_lost_ask",
+            None,
+        )
+        .await;
+        subscribe_lost(&router, "ses_lost_ask").await;
+        asked.store(true, Ordering::Release);
+        flood(&feed, "ses_lost_ask", crate::ids::now_millis());
+        wait_for_sent(&messenger, 1).await;
+        ycoding_core::exec::sleep(Duration::from_millis(100)).await;
+        let sent = messenger.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            text(get(&sent[0], "payload").and_then(|payload| get(payload, "text")))
+                .unwrap_or_default()
+                .contains("waiting for a permission decision")
+        );
+        router.shutdown().await;
+    }
+
+    async fn subscribe_lost(router: &DotEventRouter, session_id: &str) {
+        router
+            .call(
+                "events_subscribe",
+                &ObjectEncoder::new()
+                    .field("requestID", "req-sub-lost")
+                    .field("profile", "verbose")
+                    .field("sessionID", session_id)
+                    .finish(),
+                &StdioContext {
+                    thread_id: Some("thr_task_1".into()),
+                    cwd: Some("/tmp".into()),
+                    push: None,
+                },
+                None,
+                Cancellation::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    fn flood(feed: &Feed, session_id: &str, now: i64) {
+        for index in 0..8 {
+            feed.publish(Ephemeral {
+                id: format!("evt_flood_{index}").into(),
+                created: now,
+                session: Some(session::Id::new(session_id).unwrap()),
+                location: None,
+                metadata: None,
+                data: Data::PermissionAsked(Box::new(
+                    permission::Request::decode(
+                        &ycoding_core::ycoding_schema::parse_json(&format!(
+                            r#"{{"id":"per_flood_{index}","sessionID":"{session_id}","action":"bash","resources":["*"],"metadata":{{}},"always":[]}}"#
+                        ))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                )),
+            });
+        }
     }
 
     #[test]

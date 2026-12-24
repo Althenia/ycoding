@@ -76,7 +76,7 @@ async fn start(
     Extension::start(
         configuration(fixture, mode),
         Options {
-            startup: Duration::from_secs(1),
+            startup: Options::default().startup,
             execution: Duration::from_secs(10),
             cleanup: Duration::from_millis(100),
             shutdown: Duration::from_millis(100),

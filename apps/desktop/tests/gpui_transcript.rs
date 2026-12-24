@@ -1814,3 +1814,44 @@ fn a_meeting_tool_result_renders_in_chat_as_a_live_card_without_a_tool_chip(
         "only the meeting tool gets the card"
     );
 }
+
+#[gpui::test]
+fn a_file_link_node_sits_on_its_text_and_opens_once_by_enter_and_by_a_press(
+    cx: &mut TestAppContext,
+) {
+    let mut state = interactive_state(vec![message(
+        "msg_a",
+        false,
+        "The note is at [release-note.md](./release-note.md).",
+    )]);
+    state.chat.selected_session = Some("ses_a".into());
+    let (actions, mut window) = mount(cx, state);
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let opened = || {
+        actions
+            .borrow()
+            .iter()
+            .filter(|intent| {
+                matches!(
+                    intent,
+                    ui::Intent::Artifact(ycoding_desktop::artifact::Command::Open {
+                        revision: 4,
+                        session_id,
+                        path,
+                    }) if session_id == "ses_a" && path == "./release-note.md"
+                )
+            })
+            .count()
+    };
+    for _ in 0..4 {
+        window.update(|window, cx| window.focus_next(cx));
+        window.simulate_keystrokes("enter");
+        if opened() > 0 {
+            break;
+        }
+    }
+    assert_eq!(opened(), 1, "Enter on the focused link");
+    let link = window.debug_bounds("transcript-link").unwrap();
+    window.simulate_click(link.center(), Default::default());
+    assert_eq!(opened(), 2, "a press at the centre of the link node");
+}

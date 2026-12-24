@@ -498,9 +498,10 @@ fn body(
                 ));
                 if folio.compacted {
                     let mut fold = Row::text("┄ ", SEPARATOR);
-                    fold.spans.push(("compacted ".into(), SUBDUED, false));
                     fold.spans
-                        .push(("┄".repeat(width.saturating_sub(12)), SEPARATOR, false));
+                        .push(("Conversation compacted ".into(), SUBDUED, false));
+                    fold.spans
+                        .push(("┄".repeat(width.saturating_sub(25)), SEPARATOR, false));
                     rows.push(fold);
                 }
             }
@@ -2129,6 +2130,61 @@ pub(crate) fn region(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn compactions_keep_the_last_real_turn_on_screen_and_say_so() {
+        let turn = |n: u64| {
+            [
+                json!({"id": format!("u{n}"), "type": "user", "text": format!("prompt-{n}"), "time": {"created": n}}),
+                json!({"id": format!("a{n}"), "type": "assistant", "content": [{"type": "text", "text": format!("answer-{n}")}], "time": {"created": n, "completed": n}}),
+            ]
+        };
+        let compaction = |n: u64| json!({"id": format!("c{n}"), "type": "compaction", "status": "completed", "boundary": {"messageID": format!("a{n}")}, "time": {"created": n}});
+        for compactions in 0..3 {
+            let mut messages = turn(1).to_vec();
+            if compactions > 0 {
+                messages.push(compaction(1));
+                messages.extend(turn(2));
+            }
+            if compactions > 1 {
+                messages.push(compaction(2));
+            }
+            let mut app = App::new(
+                ycoding_client::Location {
+                    directory: "/sample/atelier".into(),
+                    workspace_id: None,
+                },
+                crate::launch::Selection::Exact("ses_root".into()),
+            );
+            app.transcript
+                .latest(
+                    "ses_root",
+                    "epoch",
+                    json!({"sourceEpoch": "epoch", "session": {"id": "ses_root"}, "messages": messages,
+                        "watermark": {"aggregateID": "ses_root", "seq": 1}}),
+                )
+                .unwrap();
+            app.sheets.view = View::Board;
+
+            let (lines, _) = region(&app, 140, 42, 0);
+            let screen = lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let last = if compactions == 0 { 1 } else { 2 };
+            assert!(screen.contains(&format!("prompt-{last}")), "{screen}");
+            assert!(screen.contains(&format!("answer-{last}")), "{screen}");
+            assert_eq!(
+                screen.contains("Conversation compacted"),
+                compactions > 0,
+                "{screen}"
+            );
+            for missing in ["Earlier prompt", "no reply", "No answer yet"] {
+                assert!(!screen.contains(missing), "{missing}: {screen}");
+            }
+        }
+    }
 
     #[test]
     fn narrow_child_focus_preserves_actor_identity_focus_and_return_hotspot() {

@@ -3926,19 +3926,18 @@ impl Desktop {
                     let mut card =
                         column()
                             .gap_1()
-                            .child(title(
-                                &row.action
-                                    .as_deref()
-                                    .map_or_else(|| "Action unrecorded".into(), view::safe_text),
-                            ))
-                            .child(format!(
-                                "{} \u{b7} {} \u{b7} {}",
-                                row.decided_by_label(),
-                                row.scope
-                                    .as_deref()
-                                    .map_or_else(|| "Scope unrecorded".into(), view::safe_text),
-                                row.outcome,
-                            ))
+                            .child(title(&view::safe_text(&row.heading())))
+                            .child(
+                                [
+                                    Some(row.decided_by_label().to_owned()),
+                                    row.scope_line().map(|scope| view::safe_text(&scope)),
+                                    Some(row.outcome.to_owned()),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .collect::<Vec<_>>()
+                                .join(" \u{b7} "),
+                            )
                             .child(row.created.map_or_else(
                                 || "Time unrecorded".into(),
                                 crate::usage::utc_timestamp,
@@ -3950,17 +3949,11 @@ impl Desktop {
                                 Action::GuardrailDetails(key),
                             ));
                     if open {
-                        card = card
-                            .child(guardrail_field(
-                                "Rule",
-                                &row.rules.join(", "),
-                                "Rule unrecorded",
-                            ))
-                            .child(guardrail_field(
-                                "Resources",
-                                &row.resources.join(", "),
-                                "Resources unrecorded",
-                            ));
+                        card = card.child(guardrail_field(
+                            "Rule",
+                            &row.rules.join(", "),
+                            "Rule unrecorded",
+                        ));
                         for (label, value) in [
                             ("Session", &row.session),
                             ("Request", &row.request),
@@ -5412,7 +5405,7 @@ struct Surface {
     palette: presentation::ShellPalette,
 }
 
-const TAB_GAP: f32 = 12.;
+const TAB_GAP: f32 = 6.;
 const TAB_GAP_WIDE: f32 = 20.;
 const TAB_GAP_NARROW: f32 = 8.;
 const TAB_MORE: f32 = 56.;
@@ -5458,7 +5451,7 @@ fn surface(
     let (row_height, gap, text) = if surface.usage_mode {
         (32., TAB_GAP_NARROW, 11.)
     } else if surface.narrow {
-        (36., TAB_GAP, 13.)
+        (40., TAB_GAP, 12.)
     } else {
         (40., TAB_GAP_WIDE, 14.)
     };
@@ -6192,7 +6185,6 @@ fn captured_patch(path: &str, patch: &str, wrap: bool) -> gpui::Stateful<Div> {
         )
 }
 
-#[track_caller]
 fn reread_after_reconnect(owed: &mut bool, online: bool, failed: bool) -> bool {
     if !online {
         *owed = true;
@@ -6201,11 +6193,19 @@ fn reread_after_reconnect(owed: &mut bool, online: bool, failed: bool) -> bool {
     failed && std::mem::take(owed)
 }
 
-fn status(value: &str, error: bool) -> gpui::Stateful<Div> {
+#[track_caller]
+pub(super) fn status(value: &str, error: bool) -> gpui::Stateful<Div> {
+    let text = view::safe_text(value);
     div()
-        .id(std::panic::Location::caller())
+        .id(gpui::ElementId::NamedChild(
+            std::sync::Arc::new(gpui::ElementId::CodeLocation(
+                *std::panic::Location::caller(),
+            )),
+            text.clone().into(),
+        ))
         .role(if error { Role::Alert } else { Role::Status })
-        .child(view::safe_text(value))
+        .aria_label(text.clone())
+        .child(text)
 }
 
 fn snapshot_value(value: &DisplayValue) -> Div {
@@ -6331,6 +6331,20 @@ mod tests {
                 .a11y_role(),
             Some(gpui::Role::Status)
         );
+    }
+
+    #[test]
+    fn two_status_lines_of_one_panel_are_separate_accessibility_nodes() {
+        let children = status("No child tasks in this Session.", false);
+        let tasks = status("No session tasks.", false);
+        assert_ne!(gpui::Element::id(&children), gpui::Element::id(&tasks));
+    }
+
+    #[test]
+    fn one_status_line_per_failed_section_is_a_separate_accessibility_node() {
+        let [context, spend] = ["Context failed · offline", "Spend failed · offline"]
+            .map(|failure| gpui::Element::id(&status(failure, true)));
+        assert_ne!(context, spend);
     }
 
     #[test]
@@ -6639,7 +6653,14 @@ mod tests {
                             Surface {
                                 context_scroll: ScrollHandle::new(),
                                 usage_scroll: None,
-                                measure: Rc::new(|label: &str| label.chars().count() as f32 * 6.),
+                                measure: Rc::new(|label: &str| match label {
+                                    "Activity" => 46.1,
+                                    "Review 2" => 53.3,
+                                    "Running" => 47.7,
+                                    "Changes" => 51.3,
+                                    "Context" => 48.1,
+                                    other => panic!("unmeasured tab {other}"),
+                                }),
                                 selected: Tab::Context,
                                 usage_mode: false,
                                 running: self.running,
@@ -6703,7 +6724,7 @@ mod tests {
                 })
             });
             let header = cx.debug_bounds("companion-tabs").unwrap();
-            assert_eq!(header.size.height, px(32.));
+            assert_eq!(header.size.height, px(40.));
             assert!(cx.debug_bounds("companion-tab-more").is_none());
             let close = cx.debug_bounds("companion-close").unwrap();
             assert!(close.right() <= header.right());
@@ -6717,7 +6738,7 @@ mod tests {
                 };
                 let bounds = cx.debug_bounds(selector).unwrap();
                 assert_eq!(bounds.top(), close.top());
-                assert_eq!(bounds.size.height, px(32.));
+                assert_eq!(bounds.size.height, px(40.));
                 assert!(bounds.right() <= close.left());
                 let label = if tab == Tab::Review {
                     "Review 2"

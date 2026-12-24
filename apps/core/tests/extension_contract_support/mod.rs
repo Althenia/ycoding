@@ -18,7 +18,7 @@ pub const SHARED_CHILD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exten
 
 pub fn options() -> Options {
     Options {
-        startup: Duration::from_secs(2),
+        startup: Options::default().startup,
         execution: Duration::from_secs(3),
         cleanup: Duration::from_millis(300),
         shutdown: Duration::from_millis(300),

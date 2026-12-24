@@ -341,15 +341,34 @@ describe("Workspaces responsive redesign and arbitrary remote/local path picker"
     }
   }, 30_000)
 
-  test("an open Session reaches the machine file browser and inserts the selected path", async () => {
+  test("a folder path typed before the first listing arrives is not replaced and Go opens it", async () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(1440, 900)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&noSelection=1&theme=dark&latency=700`)
+      await until(page, `!!document.querySelector('button[aria-label="Browse machine files or folders"]:not(:disabled)')`, 20_000)
+      const address = `document.querySelector('.overlay--path-picker input[aria-label="Folder path on connected machine"]')`
+      await page.evaluate(`document.querySelector('button[aria-label="Browse machine files or folders"]').click()`)
+      await until(page, `!!${address}`)
+      await page.evaluate(`(() => { const input = ${address}; input.value = '/Users/me/Archive'; input.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
+      await until(page, `document.querySelectorAll('.overlay--path-picker .path-picker__row').length > 0`)
+      expect(await page.evaluate(`${address}.value`, decodeString)).toBe("/Users/me/Archive")
+      await page.evaluate(`document.querySelector('.overlay--path-picker .path-picker__address button[type="submit"]').click()`)
+      await until(page, `document.querySelector('.overlay--path-picker .path-picker__crumbs [aria-current="location"]')?.textContent.includes('Archive')`)
+    } finally {
+      await page.close()
+    }
+  }, 45_000)
+
+  test.each([[1440, 900], [375, 812]])("an open Session reaches the machine file browser and inserts the selected path at %ix%i", async (width, height) => {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width, height)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440&theme=dark`)
-      const add = `document.querySelector('.composer-resident button[aria-label="Add to conversation"]:not(:disabled)')`
-      await until(page, `!!${add}`)
-      await page.evaluate(`${add}.click()`)
-      const browse = `[...document.querySelectorAll('[role="menu"][aria-label="Add to conversation"] button[role="menuitem"]')].find((item) => item.textContent.trim().startsWith('Browse') && item.getClientRects().length > 0)`
+      const more = `[...document.querySelectorAll('button[aria-label="More workspace tools"]:not(:disabled)')].find((item) => item.getClientRects().length > 0)`
+      await until(page, `!!${more}`, 20_000)
+      await page.evaluate(`${more}.click()`)
+      const browse = `[...document.querySelectorAll('[role="menu"][aria-label="More workspace tools"] button[role="menuitem"]')].find((item) => item.textContent.trim().startsWith('Browse') && item.getClientRects().length > 0)`
       await until(page, `!!${browse}`)
       await page.evaluate(`${browse}.click()`)
       await until(page, `document.querySelectorAll('.overlay--path-picker .path-picker__row[data-kind="file"]').length > 0`)

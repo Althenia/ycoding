@@ -25,11 +25,16 @@ pub(super) struct Target {
     prefix: bool,
     role: Option<String>,
     within: Option<String>,
+    row: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "do", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum Step {
+    In {
+        window: String,
+        step: Box<Step>,
+    },
     Open {
         screen: usize,
     },
@@ -78,6 +83,13 @@ pub(super) enum Step {
     Size {
         width: f32,
         height: f32,
+    },
+    Composer {
+        text: String,
+    },
+    Return {
+        #[serde(default)]
+        shift: bool,
     },
     Reconnect,
     Picture {
@@ -500,6 +512,11 @@ fn find(nodes: &[Node], target: &Target) -> Result<Vec<Node>, String> {
             matches_name(&node.name, target)
                 && target.role.as_deref().is_none_or(|role| node.role == role)
                 && inside(node.rect)
+                && target.row.as_ref().is_none_or(|anchor| {
+                    nodes.iter().any(|other| {
+                        &other.name == anchor && (other.centre().1 - node.centre().1).abs() < 4.
+                    })
+                })
         })
         .cloned()
         .collect())
@@ -907,10 +924,69 @@ async fn runtime_read(
         .map_err(|_| "the runtime read stopped".to_owned())?
 }
 
+async fn focus_composer(
+    window: gpui::WindowHandle<Root>,
+    cx: &mut gpui::AsyncApp,
+    deadline: Instant,
+) -> Result<(), String> {
+    let until = deadline.min(Instant::now() + Duration::from_secs(10));
+    loop {
+        let focused = window
+            .update(cx, |root, window, cx| {
+                let desktop = root.0.as_ref().ok_or("Desktop root missing")?;
+                if desktop.composer.is_native_first_responder() {
+                    return Ok::<_, String>(true);
+                }
+                window.focus(&desktop.composer.focus_handle(cx), cx);
+                Ok(false)
+            })
+            .map_err(|error| error.to_string())??;
+        if focused {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            return Err("the composer editor did not become first responder".into());
+        }
+        settle_frames(window, cx, 3).await;
+        cx.background_executor().timer(POLL_INTERVAL).await;
+    }
+}
+
 fn until(context: &Context<'_>, secs: Option<u64>) -> Instant {
     context
         .deadline
         .min(Instant::now() + Duration::from_secs(secs.unwrap_or(20)))
+}
+
+pub(super) async fn resolve<'a>(
+    step: &'a Step,
+    main: gpui::WindowHandle<Root>,
+    cx: &mut gpui::AsyncApp,
+    deadline: Instant,
+) -> Result<(&'a Step, gpui::WindowHandle<Root>), String> {
+    let Step::In { window, step } = step else {
+        return Ok((step, main));
+    };
+    if window != "meeting" {
+        return Err(format!(
+            "unknown window `{window}`; only `meeting` can be named"
+        ));
+    }
+    let until = deadline.min(Instant::now() + Duration::from_secs(10));
+    loop {
+        let found = main
+            .update(cx, |root, _, _| {
+                root.0.as_ref().and_then(|desktop| desktop.meeting_window)
+            })
+            .map_err(|error| error.to_string())?;
+        if let Some(found) = found {
+            return Ok((step, found));
+        }
+        if Instant::now() >= until {
+            return Err("no meeting window is open".into());
+        }
+        cx.background_executor().timer(POLL_INTERVAL).await;
+    }
 }
 
 pub(super) async fn run(
@@ -922,6 +998,7 @@ pub(super) async fn run(
     let deadline = context.deadline;
     let done = |value: Value| -> Result<(Value, Option<String>), String> { Ok((value, None)) };
     match step {
+        Step::In { .. } => Err("a step names one window".into()),
         Step::Open { screen } => {
             let target = |name: &str| Target {
                 name: Some(name.into()),
@@ -984,6 +1061,39 @@ pub(super) async fn run(
                 key(keys, window, cx).await?;
             }
             done(json!({"keys": keys}))
+        }
+        Step::Composer { text } => {
+            focus_composer(window, cx, deadline).await?;
+            let until = until(context, None);
+            loop {
+                let (typed, draft) = window
+                    .update(cx, |root, _, _| {
+                        let desktop = root.0.as_ref().ok_or("Desktop root missing")?;
+                        Ok::<_, String>((desktop.composer.text(), desktop.draft.text().to_owned()))
+                    })
+                    .map_err(|error| error.to_string())??;
+                if typed == *text && draft == *text {
+                    return done(json!({"composer": typed}));
+                }
+                if Instant::now() >= until {
+                    return Err(format!(
+                        "the composer holds {typed:?} and the draft {draft:?}, expected {text:?}"
+                    ));
+                }
+                cx.background_executor().timer(POLL_INTERVAL).await;
+            }
+        }
+        Step::Return { shift } => {
+            focus_composer(window, cx, deadline).await?;
+            window
+                .update(cx, |root, _, _| {
+                    let desktop = root.0.as_ref().ok_or("Desktop root missing")?;
+                    desktop.composer.return_for_fixture(*shift);
+                    Ok::<_, String>(())
+                })
+                .map_err(|error| error.to_string())??;
+            settle_frames(window, cx, 3).await;
+            done(json!({"return": true, "shift": shift}))
         }
         Step::Scroll { target, dy } => {
             let node = one(target, window, cx, deadline).await?;

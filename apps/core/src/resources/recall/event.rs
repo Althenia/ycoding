@@ -55,7 +55,7 @@ impl NormalizedError {
         let line = lines()
             .filter(own)
             .find(marked)
-            .or_else(|| lines().filter(own).last())
+            .or_else(|| lines().rfind(own))
             .or_else(|| lines().next())?;
         Some(Self(normalize(line)))
     }

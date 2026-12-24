@@ -307,6 +307,38 @@ enum HandleKind<T> {
     Empty,
 }
 
+pub(crate) struct Drained<T> {
+    queue: async_channel::Receiver<T>,
+    settle: fn(T),
+}
+
+impl<T> Drained<T> {
+    pub(crate) fn new(queue: async_channel::Receiver<T>) -> Self {
+        Self::settling(queue, drop)
+    }
+
+    pub(crate) fn settling(queue: async_channel::Receiver<T>, settle: fn(T)) -> Self {
+        Self { queue, settle }
+    }
+}
+
+impl<T> std::ops::Deref for Drained<T> {
+    type Target = async_channel::Receiver<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.queue
+    }
+}
+
+impl<T> Drop for Drained<T> {
+    fn drop(&mut self) {
+        self.queue.close();
+        while let Ok(message) = self.queue.try_recv() {
+            (self.settle)(message);
+        }
+    }
+}
+
 #[must_use = "dropping TaskHandle cancels the task; call detach() to run it in the background"]
 pub struct TaskHandle<T> {
     kind: HandleKind<T>,

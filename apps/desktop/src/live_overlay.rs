@@ -81,13 +81,18 @@ pub(crate) struct TranscriptOverlay {
     active_messages: BTreeMap<String, BTreeMap<String, Vec<DeltaKey>>>,
     tool_names: BTreeMap<(String, String, String), String>,
     tool_executed: BTreeMap<(String, String, String), bool>,
+    waiting: BTreeMap<String, String>,
 }
+
+const WAITING_FOR_SPACE: &str = "waiting_for_space";
 
 impl TranscriptOverlay {
     pub(crate) fn has_live_messages(&self, session: &str) -> bool {
-        self.active_messages
-            .get(session)
-            .is_some_and(|messages| !messages.is_empty())
+        self.waiting.contains_key(session)
+            || self
+                .active_messages
+                .get(session)
+                .is_some_and(|messages| !messages.is_empty())
     }
 
     pub(crate) fn observe_event(&mut self, value: &Value, selected: Option<&str>) -> bool {
@@ -98,6 +103,18 @@ impl TranscriptOverlay {
             return false;
         }
         match kind {
+            "session.status" => match payload["status"]["message"]
+                .as_str()
+                .filter(|_| payload["status"]["type"] == "retry")
+            {
+                Some(text) => {
+                    self.waiting
+                        .insert(session_id.to_owned(), text.to_owned())
+                        .as_deref()
+                        != Some(text)
+                }
+                None => self.waiting.remove(session_id).is_some(),
+            },
             "session.text.delta" | "session.reasoning.delta" => {
                 let (Some(message_id), Some(ordinal), Some(delta)) = (
                     payload.get("assistantMessageID").and_then(Value::as_str),
@@ -322,7 +339,33 @@ impl TranscriptOverlay {
         }
     }
 
+    pub(crate) fn changes_wait(&self, value: &Value) -> bool {
+        matches!(
+            event_parts(value),
+            Some(("session.status", session, payload))
+                if payload["status"]["type"] == "retry" || self.waiting.contains_key(session)
+        )
+    }
+
     pub(crate) fn apply_to_messages(&self, session_id: &str, messages: &mut Vec<ui::Message>) {
+        messages.retain(|message| message.id != WAITING_FOR_SPACE);
+        self.apply_fragments(session_id, messages);
+        if let Some(text) = self.waiting.get(session_id) {
+            messages.push(ui::Message {
+                id: WAITING_FOR_SPACE.into(),
+                created: 0,
+                streaming: true,
+                author: "Assistant".into(),
+                text: String::new(),
+                from_user: false,
+                delivery: ui::DeliveryStatus::Sent,
+                parts: vec![ui::MessagePart::Text(text.clone())],
+                rating: None,
+            });
+        }
+    }
+
+    fn apply_fragments(&self, session_id: &str, messages: &mut Vec<ui::Message>) {
         let Some(message_ids) = self.active_messages.get(session_id) else {
             return;
         };
@@ -389,6 +432,7 @@ impl TranscriptOverlay {
     pub(crate) fn clear_session(&mut self, session_id: &str) {
         self.inner.clear_session(session_id);
         self.active_messages.remove(session_id);
+        self.waiting.remove(session_id);
         self.tool_names.retain(|(sid, _, _), _| sid != session_id);
         self.tool_executed
             .retain(|(sid, _, _), _| sid != session_id);
@@ -397,6 +441,7 @@ impl TranscriptOverlay {
     pub(crate) fn clear_all(&mut self) {
         self.inner.clear_all();
         self.active_messages.clear();
+        self.waiting.clear();
         self.tool_names.clear();
         self.tool_executed.clear();
     }
@@ -630,6 +675,24 @@ fn tool_progress_text(payload: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_wait_for_disk_space_is_shown_once_until_the_session_moves_on() {
+        let mut overlay = TranscriptOverlay::default();
+        let status = |status: Value| json!({"type":"session.status","data":{"sessionID":"ses_a","status":status}});
+        let waiting = "Waiting: less than 256 MB free on this disk.";
+        overlay.observe_event(
+            &status(json!({"type":"retry","attempt":0,"message":waiting,"next":1})),
+            Some("ses_a"),
+        );
+        let mut messages = Vec::new();
+        overlay.apply_to_messages("ses_a", &mut messages);
+        overlay.apply_to_messages("ses_a", &mut messages);
+        assert_eq!(messages.len(), 1, "the reason must be on screen once");
+        overlay.observe_event(&status(json!({"type":"busy"})), Some("ses_a"));
+        overlay.apply_to_messages("ses_a", &mut messages);
+        assert!(messages.is_empty());
+    }
 
     #[test]
     fn review_desktop_coalesced_parts_keep_first_seen_order_across_publications() {

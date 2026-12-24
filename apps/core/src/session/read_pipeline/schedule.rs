@@ -343,7 +343,12 @@ impl Work {
         match result {
             Ok(true) => state.schedule_transcript_maintenance(),
             Ok(false) | Err(Error::UnregisteredTable(_) | Error::Closed | Error::WriterFenced) => {}
-            Err(Error::QueueFull | Error::SnapshotLimit | Error::StorageBudgetExceeded) => {
+            Err(
+                Error::QueueFull
+                | Error::SnapshotLimit
+                | Error::StorageBudgetExceeded
+                | Error::DiskFull,
+            ) => {
                 self.retry = Some(backoff(&mut self.failures));
                 state
                     .dirty

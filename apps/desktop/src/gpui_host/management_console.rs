@@ -2065,7 +2065,9 @@ impl Desktop {
                 }
             },
             Action::ProviderFilter(filter) => self.management_console.provider_filter = filter,
-            Action::SelectProvider(id) => self.management_console.selected_provider = Some(id),
+            Action::SelectProvider(id) => {
+                self.handle_service_form(Form::Provider(id), window, cx);
+            }
             Action::SelectAccount(key) => self.management_console.selected_account = Some(key),
             Action::ConnectAccount => {
                 self.management_console.connecting = !self.management_console.connecting;
@@ -2493,8 +2495,16 @@ impl Desktop {
                 cx,
             ),
             palette,
+        )
+        .scene_probe("provider-search");
+        let mut section = column().gap(px(14.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().child(search))
+                .child(div().flex_none().child(self.provider_refresh(palette))),
         );
-        let mut section = column().gap(px(14.)).child(search);
         if more {
             section = section.child(filters);
         }
@@ -2652,7 +2662,21 @@ impl Desktop {
             }
         }
         if more || items.is_empty() {
-            section = section.child(self.provider_forms(system, window, cx));
+            section = section.child(div().flex().child(action_btn(
+                "custom-provider",
+                "Custom OpenAI endpoint",
+                None,
+                false,
+                palette,
+                {
+                    let tx = self.sender.clone();
+                    move || {
+                        let _ = tx.try_send(HostAction::ServiceForm(Form::CustomProviders));
+                    }
+                },
+            )));
+            section =
+                section.children(self.provider_connect(system, selected_id.as_deref(), window, cx));
         }
         section
     }

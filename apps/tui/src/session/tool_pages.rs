@@ -27,6 +27,11 @@ impl App {
             }
         };
         let act = page.key(self, &key, size);
+        if page.kind == Kind::SideChats
+            && let Some(chat) = page.cursor.writing.as_ref().or(page.cursor.target.as_ref())
+        {
+            crate::composer::side_watch(self, chat);
+        }
         match act {
             Some(Act::Close) => {
                 if page.kind == Kind::SideChats {

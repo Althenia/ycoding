@@ -13,7 +13,7 @@ use std::{
 };
 use ycoding_core::{
     event_feed::Feed,
-    harness::{Arm, Draft, Engine, Ledger, State},
+    harness::{Arm, Draft, Engine, Kind as Contrast, Ledger, State, Trigger, signal},
     resources::{
         agent,
         domain_state::DomainState,
@@ -34,7 +34,8 @@ use ycoding_core::{
     },
 };
 use ycoding_schema::{
-    DomainDecode, JsonValue, parse_json, project_id::ProjectId, session, stringify_json,
+    DomainDecode, JsonValue, parse_json, project_id::ProjectId, session, session_message::Info,
+    stringify_json,
 };
 use ycoding_store::Store;
 
@@ -577,5 +578,103 @@ async fn the_same_failure_in_a_later_session_reaches_the_request_unless_withheld
         bodies[..4]
             .iter()
             .all(|body| !body.contains("the subcommand is cargo test"))
+    );
+}
+
+fn shell_contrast(failed: &str, output: &str, later: &str) -> Option<Trigger> {
+    let call = |id: &str, command: &str, exit: u8, output: &str| {
+        serde_json::json!({
+            "type": "tool",
+            "id": id,
+            "name": "shell",
+            "time": {"created": 1},
+            "state": {
+                "status": "completed",
+                "input": {"command": command},
+                "content": [{"type": "text", "text": output}],
+                "structured": {"exit": exit},
+            },
+        })
+    };
+    let message = serde_json::json!({
+        "type": "assistant",
+        "id": "msg_one",
+        "agent": "build",
+        "model": {"providerID": "test", "id": "model"},
+        "time": {"created": 1},
+        "content": [call("call_one", failed, 1, output), call("call_two", later, 0, "done")],
+    });
+    let message = Info::decode(&parse_json(&message.to_string()).unwrap()).unwrap();
+    signal::detect(&session::Id::new("ses_one").unwrap(), &[message])
+}
+
+#[test]
+fn a_command_fixed_by_leading_assignments_is_one_contrast() {
+    for (failed, later) in [
+        ("python3 t.py", "PYTHONPATH=src python3 t.py"),
+        (
+            "python3 t.py",
+            "MODE=\"release build\" LEVEL='a b' python3 t.py",
+        ),
+        ("python3 t.py", "REV=$(git rev-parse HEAD) python3 t.py"),
+        ("python3 t.py", "env PYTHONPATH=src python3 t.py"),
+        ("python3 t.py", "env -u HOME PYTHONPATH=src python3 t.py"),
+        ("python3 t.py", "export PYTHONPATH=src && python3 t.py"),
+        ("python3 t.py", "PYTHONPATH=src\npython3 t.py"),
+        ("cd app && make all", "cd app && MODE=release make all"),
+        ("MODE=debug python3 t.py", "MODE=release python3 t.py"),
+    ] {
+        let trigger = shell_contrast(failed, "error: build failed", later);
+        assert_eq!(
+            trigger.map(|trigger| trigger.kind),
+            Some(Contrast::FixedFailure),
+            "{failed} then {later}"
+        );
+    }
+}
+
+#[test]
+fn a_different_program_or_a_command_of_only_assignments_is_no_contrast() {
+    for (failed, later) in [
+        ("python3 t.py", "PYTHONPATH=src node t.js"),
+        ("python3 t.py", "RUNNER=python3 node t.js"),
+        ("python3 t.py", "PYTHONPATH=src"),
+        ("FIRST=1", "SECOND=2"),
+        ("export FIRST=1", "export SECOND=2"),
+    ] {
+        assert_eq!(
+            shell_contrast(failed, "error: build failed", later),
+            None,
+            "{failed} then {later}"
+        );
+    }
+}
+
+#[test]
+fn a_lesson_request_names_environment_variables_and_never_their_values() {
+    let trigger = shell_contrast(
+        "DEPLOY_STAGE=amber-field python3 t.py",
+        "error: unknown stage amber-field",
+        "env BUILD_DIR=\"/srv/inner dir\" DEPLOY_STAGE=blue-horizon python3 t.py && REGION_PIN=far-north python3 u.py",
+    )
+    .unwrap();
+    let request = format!(
+        "{}\n{}\n{}\n{}",
+        trigger.error_text, trigger.failed_input, trigger.later_input, trigger.note
+    );
+    for value in ["amber-field", "blue-horizon", "inner dir", "far-north"] {
+        assert!(!request.contains(value), "{value}: {request}");
+    }
+    for name in [
+        "DEPLOY_STAGE=<hidden> python3 t.py",
+        "BUILD_DIR=<hidden> DEPLOY_STAGE=<hidden>",
+        "REGION_PIN=<hidden> python3 u.py",
+    ] {
+        assert!(request.contains(name), "{name}: {request}");
+    }
+    assert!(
+        trigger.error_text.contains("unknown stage <hidden>"),
+        "{}",
+        trigger.error_text
     );
 }

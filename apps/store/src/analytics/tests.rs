@@ -1814,13 +1814,14 @@ fn completed_read_rechecks_canonical_consent_before_releasing_rows() {
         Some(false)
     );
     assert!(worker.read_state().unwrap().pending_purge());
-    worker
-        .execute(
-            Operation::Purge,
+    while worker
+        .maintain(
             &Cancellation::default(),
-            Instant::now() + REPORT_DEADLINE,
+            Instant::now() + crate::analytics::MAINTENANCE_DEADLINE,
         )
-        .unwrap();
+        .unwrap()
+        == crate::analytics::Maintenance::Pending
+    {}
     assert!(!worker.read_state().unwrap().pending_purge());
 }
 

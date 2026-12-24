@@ -7,13 +7,24 @@ use super::{
 use std::sync::Arc;
 use ycoding_schema::{LosslessString, ObjectEncoder, session, session_message};
 use ycoding_store::{
-    Client, Error,
+    Client, Error, TableSpec,
+    analytics::facts,
     resources::{ExternalInvocation, ExternalInvocationTable},
-    session::{MessageTable, NewEvent, SessionTable},
+    session::{Event, EventTable, MessageTable, NewEvent, SessionTable},
     workspace_view::{self, View},
 };
 
 pub(crate) mod projection;
+
+pub use super::index::FactHold;
+
+const FACT_PAGE: usize = 256;
+
+pub struct FactEvents {
+    pub events: Vec<Event>,
+    pub through: i64,
+    pub retired: bool,
+}
 
 #[derive(Clone)]
 pub struct Service {
@@ -37,6 +48,35 @@ impl Service {
     /// activity of this store's index.
     pub fn live_source(&self, kind: super::index::Live) -> super::activity::Source {
         super::activity::Source::new(Arc::clone(&self.index), kind)
+    }
+
+    pub fn hold_facts(&self) -> FactHold {
+        self.index.hold_facts()
+    }
+
+    pub fn fact_high_water(&self) -> Result<i64, Error> {
+        Ok(facts::position(&self.client.snapshot()?, "")?.high_water)
+    }
+
+    pub fn events_after(&self, after: i64) -> Result<FactEvents, Error> {
+        let snapshot = self.client.snapshot()?;
+        let floor = facts::retained_floor(&snapshot)?;
+        let mut through = after.max(floor);
+        let mut events = Vec::new();
+        for fact in facts::page(&snapshot, through, FACT_PAGE)? {
+            through = fact.sequence;
+            if fact.change == facts::Change::Put
+                && fact.kind.as_str() == Some(EventTable::NAME)
+                && let Some(event) = snapshot.get::<EventTable>(&fact.identity)?
+            {
+                events.push(event);
+            }
+        }
+        Ok(FactEvents {
+            events,
+            through,
+            retired: floor > after,
+        })
     }
 
     pub fn index_snapshot(&self) -> Result<Arc<SessionIndexSnapshot>, Error> {
@@ -345,7 +385,7 @@ impl Service {
     pub async fn suspend(&self, ids: &[session::Id], now: i64) -> Result<(), Error> {
         let ids = ids.to_vec();
         self.client
-            .submit(move |tx| {
+            .submit_closing(move |tx| {
                 for id in ids {
                     if let Some(mut row) = tx.get::<SessionTable>(&key(id.as_lossless()))?
                         && row.time_suspended.is_none()

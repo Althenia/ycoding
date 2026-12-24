@@ -13,6 +13,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     io,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -61,7 +62,7 @@ const RANGES: [&str; 6] = [
 const RANGE_ERROR: &str = "Enter valid From..To UTC dates (YYYY-MM-DD..YYYY-MM-DD).";
 const PAGE_SIZE: usize = 100;
 const PAGE_ROWS: usize = 400;
-const REPORT_ATTEMPTS: u8 = 30;
+const REPORT_SPACING: Duration = Duration::from_secs(2);
 const STATS_PAGE_SIZE: usize = 200;
 const RECENT_LIMIT: usize = 20;
 const VIEWS: [&str; 13] = [
@@ -174,12 +175,13 @@ pub(crate) enum Request {
     Report {
         token: u64,
         query: Value,
-        attempt: u8,
+        wait: Wait,
     },
     Stats {
         token: u64,
         query: Value,
         offset: Option<u64>,
+        wait: Wait,
     },
     Incidents {
         token: u64,
@@ -257,6 +259,21 @@ impl Request {
     }
 }
 
+pub(crate) struct Wait {
+    time: Duration,
+    ticket: Weak<()>,
+}
+
+async fn due(request: &Request) -> bool {
+    let (Request::Report { wait, .. } | Request::Stats { wait, .. }) = request else {
+        return true;
+    };
+    if !wait.time.is_zero() {
+        compio::time::sleep(wait.time).await;
+    }
+    wait.ticket.strong_count() > 0
+}
+
 pub(crate) struct Response {
     request: Request,
     result: io::Result<Value>,
@@ -287,8 +304,14 @@ pub(crate) async fn read(client: &Client, location: &Location, request: Request)
         let result = controls::resolve(client, target).await;
         return Response { request, result };
     }
-    if let Request::Chart { attempt, .. } | Request::Report { attempt, .. } = &request {
+    if let Request::Chart { attempt, .. } = &request {
         controls::delay(*attempt).await;
+    }
+    if !due(&request).await {
+        return Response {
+            request,
+            result: Err(io::ErrorKind::Interrupted.into()),
+        };
     }
     let (operation, scope) = operation_scope(&request, location);
     let body = if operation == "usage.dashboard" {
@@ -512,6 +535,9 @@ struct Report {
     failed: bool,
     stale: bool,
     preparing: bool,
+    reading: bool,
+    behind: bool,
+    ticket: Arc<()>,
 }
 
 pub(crate) struct Usage {
@@ -548,6 +574,7 @@ pub(crate) struct Usage {
     selected: Option<String>,
     report: Report,
     report_token: u64,
+    report_sent: Option<Instant>,
     report_scroll: Cell<usize>,
     page_step: Cell<usize>,
     confirm_shown: Cell<bool>,
@@ -627,6 +654,7 @@ impl Usage {
             selected: None,
             report: Report::default(),
             report_token: 0,
+            report_sent: None,
             report_scroll: Cell::new(0),
             page_step: Cell::new(0),
             confirm_shown: Cell::new(false),
@@ -711,11 +739,69 @@ impl Usage {
         })
     }
 
-    pub(crate) fn event(&mut self, kind: &str) -> Option<Request> {
-        EVENTS
-            .contains(&kind)
-            .then(|| self.refresh(false, true))
-            .flatten()
+    pub(crate) fn event(&mut self, kind: &str) -> Vec<Request> {
+        if !EVENTS.contains(&kind) {
+            return Vec::new();
+        }
+        let mut requests = Vec::from_iter(self.refresh(false, true));
+        requests.extend(self.follow_report());
+        requests
+    }
+
+    fn follow_report(&mut self) -> Option<Request> {
+        if !self.reports_mounted() {
+            return None;
+        }
+        if self.report.reading {
+            self.report.behind |= self.report_sent.is_some_and(|sent| sent <= Instant::now());
+            return None;
+        }
+        let selected = self.selected.clone();
+        let request = self.read_report(self.spacing_left());
+        self.selected = selected;
+        request
+    }
+
+    fn spacing_left(&self) -> Duration {
+        self.report_sent.map_or(Duration::ZERO, |sent| {
+            (sent + REPORT_SPACING).saturating_duration_since(Instant::now())
+        })
+    }
+
+    fn schedule_report(&mut self, time: Duration) -> Wait {
+        self.report_sent = Some(Instant::now() + time);
+        self.report.reading = true;
+        self.report.behind = false;
+        Wait {
+            time,
+            ticket: Arc::downgrade(&self.report.ticket),
+        }
+    }
+
+    fn report_settled(&mut self) -> Option<Request> {
+        self.report.reading = false;
+        if std::mem::take(&mut self.report.behind) {
+            return self.follow_report();
+        }
+        None
+    }
+
+    pub(crate) fn owns(&self, response: &Response) -> bool {
+        match &response.request {
+            Request::Dashboard { token, .. } => token / 2 == self.dashboard_token,
+            Request::Report { token, .. } | Request::Stats { token, .. } => {
+                *token == self.report_token
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn abandon_reads(&mut self) {
+        self.loading = false;
+        self.queued = false;
+        self.report.reading = false;
+        self.report.behind = false;
+        self.report.ticket = Arc::default();
     }
 
     pub(crate) fn reconnect(&mut self) -> Vec<Request> {
@@ -803,6 +889,10 @@ impl Usage {
     }
 
     fn load_report(&mut self) -> Option<Request> {
+        self.read_report(Duration::ZERO)
+    }
+
+    fn read_report(&mut self, time: Duration) -> Option<Request> {
         let view = self.report_view().filter(|_| self.reports_mounted())?;
         let query = self.report_query(view);
         let key = json!([VIEWS[view], query]).to_string();
@@ -829,17 +919,18 @@ impl Usage {
             self.selected = None;
         }
         self.paging = None;
-        if VIEWS[view] == "stats" {
-            return Some(Request::Stats {
-                token: self.report_token,
+        self.report.ticket = Arc::default();
+        let wait = self.schedule_report(time);
+        let token = self.report_token;
+        Some(if VIEWS[view] == "stats" {
+            Request::Stats {
+                token,
                 query,
                 offset: None,
-            });
-        }
-        Some(Request::Report {
-            token: self.report_token,
-            query,
-            attempt: 0,
+                wait,
+            }
+        } else {
+            Request::Report { token, query, wait }
         })
     }
 
@@ -866,34 +957,38 @@ impl Usage {
                 ..
             } => self.settle_chart(token, surface, first, days, attempt, response.result),
             Request::Source { token, target } => self.settle_source(token, target, response.result),
-            Request::Report {
-                token,
-                query,
-                attempt,
-            } => {
-                if token == self.report_token && self.settle_report(response.result) {
-                    if attempt < REPORT_ATTEMPTS {
-                        return vec![Request::Report {
-                            token,
-                            query,
-                            attempt: attempt + 1,
-                        }];
-                    }
-                    self.report_failed();
+            Request::Report { token, query, .. } => {
+                if token != self.report_token {
+                    return Vec::new();
                 }
-                Vec::new()
+                if self.settle_report(response.result) {
+                    let wait = self.schedule_report(self.spacing_left());
+                    return vec![Request::Report { token, query, wait }];
+                }
+                self.report_settled().into_iter().collect()
             }
             Request::Stats {
                 token,
                 query,
                 offset,
+                ..
             } => {
                 if token != self.report_token {
                     return Vec::new();
                 }
-                self.settle_stats(query, offset, response.result)
-                    .into_iter()
-                    .collect()
+                if let Some(next) = self.settle_stats(query.clone(), offset, response.result) {
+                    return vec![next];
+                }
+                if self.report.preparing {
+                    let wait = self.schedule_report(self.spacing_left());
+                    return vec![Request::Stats {
+                        token,
+                        query,
+                        offset: None,
+                        wait,
+                    }];
+                }
+                self.report_settled().into_iter().collect()
             }
             Request::Incidents { token, .. } => self.settle_incidents(token, response.result),
             Request::Recent { token, .. } => {
@@ -1007,10 +1102,15 @@ impl Usage {
             paging.rows.extend(rows);
         }
         if let Some(offset) = next {
+            let wait = Wait {
+                time: Duration::ZERO,
+                ticket: Arc::downgrade(&self.report.ticket),
+            };
             return Some(Request::Stats {
                 token: self.report_token,
                 query,
                 offset: Some(offset),
+                wait,
             });
         }
         let paging = self.paging.take()?;
@@ -6438,7 +6538,7 @@ mod tests {
     fn review_tui_reconnect_replaces_interrupted_dashboard_and_rejects_old_reply() {
         let (mut usage, mut pending) = Usage::open();
         usage.table = true;
-        assert!(usage.event("session.usage.updated").is_none());
+        assert!(usage.event("session.usage.updated").is_empty());
         let mut replacements = usage.reconnect();
         assert_eq!(replacements.len(), 1);
         let replacement = replacements.pop().unwrap();
@@ -6583,10 +6683,7 @@ mod tests {
             request,
             result: Ok(json!({"status":"ready"})),
         });
-        assert!(matches!(
-            follow.as_slice(),
-            [Request::Report { attempt: 1, .. }]
-        ));
+        assert!(matches!(follow.as_slice(), [Request::Report { .. }]));
         assert!(!usage.report.failed);
         let frame = usage.frame((160, 40), usage.now(), &Keymap::default());
         row_of(
@@ -6811,12 +6908,19 @@ mod tests {
             Request::Report {
                 token: 1,
                 query: json!({}),
-                attempt: 0,
+                wait: Wait {
+                    time: Duration::ZERO,
+                    ticket: Weak::new(),
+                },
             },
             Request::Stats {
                 token: 1,
                 query: json!({}),
                 offset: None,
+                wait: Wait {
+                    time: Duration::ZERO,
+                    ticket: Weak::new(),
+                },
             },
         ] {
             let (name, scope) = operation_scope(&request, &location);
@@ -7474,5 +7578,169 @@ mod tests {
             .find(|row| row.contains("Total") && !row.contains("Total spend"))
             .unwrap();
         assert!(total.contains("\u{2265}987,654/0"), "{total}");
+    }
+
+    fn report_reads(requests: impl IntoIterator<Item = Request>) -> Vec<Request> {
+        requests
+            .into_iter()
+            .filter(|request| matches!(request, Request::Report { .. } | Request::Stats { .. }))
+            .collect()
+    }
+
+    fn ready_again(usage: &Usage, request: Request) -> Response {
+        Response {
+            request,
+            result: Ok(json!({"status":"ready","breakdown":usage.report.report.clone()})),
+        }
+    }
+
+    #[test]
+    fn an_open_report_follows_usage_events_and_keeps_the_view() {
+        let (mut usage, _) = rendered("usage-daily-160x40");
+        usage.filters[0] = Some("anthropic".into());
+        let filtered = usage.load_report().unwrap();
+        let mut response = ready_again(&usage, filtered);
+        response.result.as_mut().unwrap()["breakdown"]["marker"] = json!(1);
+        usage.apply(response);
+        usage.report_key(Key::Down);
+        usage.report_scroll.set(1);
+        let selected = usage.selected.clone();
+        assert!(selected.is_some());
+        let query = usage.report_query(usage.view);
+
+        let mut reads = report_reads(usage.event("session.usage.updated"));
+        assert_eq!(reads.len(), 1, "an open report must follow usage events");
+        let read = reads.pop().unwrap();
+        assert_eq!(read.payload()["breakdown"], query);
+        assert_eq!(usage.selected, selected);
+        assert_eq!(usage.report_scroll.get(), 1);
+        let frame = usage.frame((160, 40), usage.now(), &Keymap::default());
+        row_of(
+            &crate::testing::grid(&frame).rows(),
+            "Updating · showing the last totals",
+        );
+
+        let mut response = ready_again(&usage, read);
+        response.result.as_mut().unwrap()["breakdown"]["marker"] = json!(2);
+        usage.apply(response);
+        assert_eq!(usage.report.report.as_ref().unwrap()["marker"], 2);
+        assert_eq!(usage.selected, selected);
+        assert_eq!(usage.filters[0].as_deref(), Some("anthropic"));
+
+        usage.select_view(0);
+        assert!(report_reads(usage.event("session.usage.updated")).is_empty());
+    }
+
+    #[test]
+    fn events_during_a_report_read_cause_exactly_one_more_read_after_it() {
+        let (mut usage, _) = rendered("usage-daily-160x40");
+        let read = usage.load_report().unwrap();
+        for _ in 0..3 {
+            assert!(report_reads(usage.event("session.usage.updated")).is_empty());
+        }
+        let response = ready_again(&usage, read);
+        let mut follow = report_reads(usage.apply(response));
+        assert_eq!(
+            follow.len(),
+            1,
+            "events that arrive during a read must be read after it"
+        );
+        for _ in 0..3 {
+            assert!(report_reads(usage.event("session.usage.updated")).is_empty());
+        }
+        let response = ready_again(&usage, follow.pop().unwrap());
+        assert!(report_reads(usage.apply(response)).is_empty());
+    }
+
+    #[test]
+    fn an_event_between_statistics_pages_is_read_after_the_last_page() {
+        let (mut usage, _) = Usage::open();
+        usage.table = true;
+        let stats = VIEWS.iter().position(|name| *name == "stats").unwrap();
+        let request = report_reads(usage.select_view(stats)).pop().unwrap();
+        let mut page = report_reads(usage.apply(Response {
+            request,
+            result: Ok(json!({
+                "status":"ready", "revision":"r1", "daily":{"rows":[{"key":"a"}],"nextOffset":1},
+                "monthly":{"rows":[]}, "breakdown":{"rowCount":1}
+            })),
+        }));
+        assert_eq!(page.len(), 1);
+        assert!(report_reads(usage.event("session.usage.updated")).is_empty());
+        let follow = report_reads(usage.apply(Response {
+            request: page.pop().unwrap(),
+            result: Ok(json!({"status":"ready", "revision":"r1", "daily":{"rows":[{"key":"b"}]}})),
+        }));
+        assert_eq!(
+            follow.len(),
+            1,
+            "an event between pages must be read after the last page"
+        );
+    }
+
+    #[test]
+    fn a_preparing_report_is_asked_again_until_it_is_ready() {
+        let preparing = || -> io::Result<Value> { Ok(json!({"status":"preparing"})) };
+        let (mut usage, _) = Usage::open();
+        usage.table = true;
+        let stats = VIEWS.iter().position(|name| *name == "stats").unwrap();
+        let request = report_reads(usage.select_view(stats)).pop().unwrap();
+        let again = report_reads(usage.apply(Response {
+            request,
+            result: preparing(),
+        }));
+        assert_eq!(again.len(), 1, "preparing statistics must be asked again");
+
+        let (mut usage, _) = rendered("usage-daily-160x40");
+        let mut read = usage.load_report().unwrap();
+        for attempt in 0..40 {
+            let mut again = report_reads(usage.apply(Response {
+                request: read,
+                result: preparing(),
+            }));
+            assert_eq!(
+                again.len(),
+                1,
+                "preparing was given up after {attempt} reads"
+            );
+            assert!(!usage.report.failed);
+            read = again.pop().unwrap();
+        }
+        let response = ready_again(&usage, read);
+        usage.apply(response);
+        assert!(!usage.report.preparing && !usage.report.loading);
+    }
+
+    #[compio::test]
+    async fn an_automatic_report_read_is_spaced_and_never_sent_once_usage_is_closed() {
+        let (mut usage, _) = rendered("usage-daily-160x40");
+        let asked = usage.load_report().unwrap();
+        let Request::Report { wait, .. } = &asked else {
+            panic!("the daily view reads a report");
+        };
+        assert!(wait.time.is_zero());
+        let response = ready_again(&usage, asked);
+        usage.apply(response);
+
+        let read = report_reads(usage.event("session.usage.updated"))
+            .pop()
+            .unwrap();
+        let Request::Report { wait, .. } = &read else {
+            panic!("the daily view reads a report");
+        };
+        assert!(wait.time > Duration::from_secs(1) && wait.time <= REPORT_SPACING);
+        assert!(usage.owns(&Response {
+            request: read,
+            result: Err(io::Error::other("unread")),
+        }));
+
+        let request = usage.load_report().unwrap();
+        let response = ready_again(&usage, request);
+        usage.apply(response);
+        let read = report_reads(usage.event("session.usage.updated"))
+            .pop()
+            .unwrap();
+        drop(usage);
+        assert!(!due(&read).await);
     }
 }

@@ -154,3 +154,22 @@ async fn capture_uses_real_pipe_and_does_not_dispatch_a_password_screenshot() {
         cdp.shutdown().await.unwrap();
     }
 }
+
+#[compio::test]
+async fn a_second_shutdown_queued_behind_the_first_returns() {
+    use futures_util::FutureExt;
+    let (client, _server) = duplex(4096);
+    let (read, write) = client.into_split();
+    let cdp = Client::connect(read, write, Duration::from_secs(1));
+    let mut first = std::pin::pin!(cdp.shutdown());
+    assert!(first.as_mut().now_or_never().is_none());
+    let mut second = std::pin::pin!(cdp.shutdown());
+    assert!(second.as_mut().now_or_never().is_none());
+    let (first, second) = ycoding_core::exec::timeout(Duration::from_secs(5), async {
+        futures_util::join!(first, second)
+    })
+    .await
+    .expect("a second shutdown queued behind the first waited forever");
+    first.unwrap();
+    second.unwrap();
+}

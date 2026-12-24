@@ -32,18 +32,28 @@ pub(crate) struct State {
 struct Position {
     session: Option<String>,
     anchor: Option<Anchor>,
+    view: Option<crate::sheet::View>,
 }
 
 pub(crate) fn hold(app: &mut App) {
     app.navigation.origin = Some(Position {
         session: app.id.clone(),
         anchor: app.transcript.anchor.clone(),
+        view: None,
     });
 }
 
 pub(crate) fn jumped(app: &mut App) {
     if let Some(origin) = app.navigation.origin.take() {
         app.navigation.returns = Some(origin);
+    }
+}
+
+pub(crate) fn jumped_from_view(app: &mut App) {
+    jumped(app);
+    let view = app.sheets.view;
+    if let Some(position) = &mut app.navigation.returns {
+        position.view = Some(view);
     }
 }
 
@@ -132,6 +142,9 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
                 app.transcript.anchor = position.anchor;
                 app.navigation.aligned = None;
                 app.navigation.paging = None;
+                if let Some(view) = position.view {
+                    app.sheets.view = view;
+                }
             }
             Next::None
         }

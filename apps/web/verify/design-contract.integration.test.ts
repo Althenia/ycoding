@@ -116,7 +116,7 @@ describe("web design contract inventory", () => {
         const text = await page.evaluate(surface, decodeString)
         return scenario.expectedText.every(expected => text.includes(expected))
       }
-      await page.evaluate(`document.querySelectorAll('.preferences__more:not([open]) summary').forEach(node => node.click())`)
+      await page.evaluate(`document.querySelectorAll('.preferences__more:not([open]) summary, .usage-more:not([open]) summary').forEach(node => node.click())`)
       for (let attempt = 0; attempt < 50 && !(await ready()); attempt += 1) await Bun.sleep(100)
       const visibleText = await page.evaluate(surface, decodeString)
       for (const expected of scenario.expectedText) {
@@ -133,7 +133,10 @@ describe("web design contract inventory", () => {
       for (const subpage of scenario.subpages ?? []) {
         await page.evaluate(`location.hash = ${JSON.stringify(subpage.hash)}`)
         const subSettled = `location.hash === ${JSON.stringify(subpage.hash)} && ${JSON.stringify(subpage.expectedText)}.every((text) => document.body.innerText.includes(text))`
-        for (let attempt = 0; attempt < 50 && !(await page.evaluate(subSettled)); attempt += 1) await Bun.sleep(100)
+        for (let attempt = 0; attempt < 50 && !(await page.evaluate(subSettled)); attempt += 1) {
+          await page.evaluate(`document.querySelectorAll('.preferences__more:not([open]) summary, .usage-more:not([open]) summary').forEach(node => node.click())`)
+          await Bun.sleep(100)
+        }
         const subText = await page.evaluate("document.body.innerText", decodeString)
         for (const expected of subpage.expectedText) {
           expect({ id: `${scenario.id}${subpage.hash}`, missing: subText.includes(expected) ? undefined : expected }).toEqual({ id: `${scenario.id}${subpage.hash}`, missing: undefined })
@@ -238,6 +241,7 @@ describe("web design contract inventory", () => {
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('a[href="/remote/settings"]') !== null`); attempt += 1) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
     for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[aria-label="Color scheme"]') !== null`); attempt += 1) await Bun.sleep(50)
+    await page.evaluate(`document.querySelectorAll('.preferences__more:not([open]) summary, .usage-more:not([open]) summary').forEach(node => node.click())`)
     await page.evaluate(`document.querySelector('[aria-label="Color scheme"]')?.click()`)
     const dropdown = await page.evaluate(`(() => {
       const trigger = document.querySelector('[aria-label="Color scheme"]')

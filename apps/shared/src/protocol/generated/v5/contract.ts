@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "559780f9b63cc0816e3a3c9597405b61c86b51213b109f5ef5c48798d44e6d98"
+export const CONTRACT_DIGEST = "1c6bbe1efc91915e8647286907dce05d8eb7be906765241dc1607f13e525198c"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,

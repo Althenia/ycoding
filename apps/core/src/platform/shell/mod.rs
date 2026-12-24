@@ -904,6 +904,13 @@ async fn join(session: &Active) -> io::Result<()> {
     }
     Ok(())
 }
+fn stop(control: &process::Control) {
+    let control = control.clone();
+    crate::exec::spawn(async move {
+        let _ = control.terminate(Termination::Killed).await;
+    })
+    .detach();
+}
 async fn drive(
     session: &Active,
     process: &mut process::Process,
@@ -937,11 +944,11 @@ async fn drive(
                 Ok((Err(error), returned)) => {
                     file = Some(returned);
                     failure = Some(error);
-                    let _ = control.terminate(Termination::Killed).await;
+                    stop(&control);
                 }
                 Err(error) => {
                     failure = Some(io::Error::other(error));
-                    let _ = control.terminate(Termination::Killed).await;
+                    stop(&control);
                 }
             }
         }
@@ -1043,7 +1050,7 @@ async fn drive(
         }
     };
     let (exit, monitor_error) = exit?;
-    capture?;
+    let monitor_error = monitor_error.or(capture.err());
     if session.removing.load(Ordering::Acquire) {
         return Ok(None);
     }

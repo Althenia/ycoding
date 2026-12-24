@@ -106,7 +106,7 @@ async fn watch_loop_exits_when_already_stopped() {
             notify,
             updates,
             true,
-            || async { panic!("stopped watcher must not reload") },
+            |_| async { panic!("stopped watcher must not reload") },
         ),
     )
     .await
@@ -141,20 +141,27 @@ async fn failed_watch_reload_backs_off_and_stop_interrupts_delay() {
         notify,
         updates,
         true,
-        move || {
+        move |cause: crate::locations::ReloadCause| {
             let reloads = reloads.clone();
             async move {
-                reloads.send(()).await.unwrap();
+                reloads.send((cause.name, cause.file)).await.unwrap();
                 false
             }
         },
     ));
-    sender.send(()).await.unwrap();
-    ycoding_core::exec::timeout(Duration::from_secs(2), observed.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    sender.send(()).await.unwrap();
+    let changed = crate::locations::ReloadCause {
+        name: "file_changed",
+        file: Some(PathBuf::from("ycoding.json")),
+    };
+    sender.send(changed.clone()).await.unwrap();
+    assert_eq!(
+        ycoding_core::exec::timeout(Duration::from_secs(2), observed.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        ("file_changed", Some(PathBuf::from("ycoding.json")))
+    );
+    sender.send(changed).await.unwrap();
     assert!(
         ycoding_core::exec::timeout(Duration::from_millis(200), observed.recv())
             .await

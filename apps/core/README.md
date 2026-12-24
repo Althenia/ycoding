@@ -194,8 +194,9 @@ The only Session exemption for projection cleanup is executor-active membership,
 `Execution::active()` through `Cleanups::process(client, roots, settings)`. Pins, goals,
 suspension, pending work, family membership and `time_active` do not independently
 exempt projections. Session rows, transcripts, durable events, context revisions
-and manifest blobs are retained. `Cleanups::with_data_directory`, `with_git`, and
-`with_loaded_directories` configure data-directory housekeeping (`tasks/`,
+and manifest blobs are retained. `Cleanups::with_data_directory`, `with_git`,
+`with_loaded_directories` and `with_pass_time` (the per-pass time budget, 3 seconds
+by default) configure data-directory housekeeping (`tasks/`,
 `tasks/decision-follow/`, `shell/`, `worktrees/` before `snapshot/`, `harness/comparisons`,
 and `computer-history/`).
 

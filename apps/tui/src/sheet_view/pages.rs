@@ -224,7 +224,8 @@ fn column(
     area: (usize, usize, usize),
 ) {
     match index {
-        0 => conversation(page, board, chosen, area),
+        0 => conversation(page, board, chosen, compacted(app), area),
+        1 if board.units.is_empty() && compacted(app) => {}
         1 => result(page, board.units.get(chosen), area),
         _ => saved(page, app, board, area),
     }
@@ -236,17 +237,34 @@ fn title(unit: &Unit) -> &str {
         .unwrap_or("Earlier prompt (history not loaded)")
 }
 
+fn compacted(app: &App) -> bool {
+    app.transcript
+        .messages
+        .iter()
+        .any(|message| message["type"] == "compaction" && message["status"] == "completed")
+}
+
 fn conversation(
     page: &mut Page,
     board: &Board,
     chosen: usize,
-    (x, y, limit): (usize, usize, usize),
+    compacted: bool,
+    (x, mut y, limit): (usize, usize, usize),
 ) {
-    if board.units.is_empty() {
+    let after = compacted && board.units.last().is_some_and(|unit| unit.compacted);
+    if compacted && !after {
+        page.put((x, y, limit), "Conversation compacted", SUBDUED, false);
+        y += 2;
+    } else if board.units.is_empty() {
         page.put((x, y, limit), "No messages yet", SUBDUED, false);
     }
-    let room = page.height.saturating_sub(y) / 2;
+    let room = page.height.saturating_sub(y + if after { 2 } else { 0 }) / 2;
     let first = chosen.saturating_sub(room.saturating_sub(1));
+    let listed = board.units.len().saturating_sub(first).min(room.max(1));
+    if after && first + listed == board.units.len() {
+        let below = y + listed * 2;
+        page.put((x, below, limit), "Conversation compacted", SUBDUED, false);
+    }
     for (offset, (index, unit)) in board
         .units
         .iter()

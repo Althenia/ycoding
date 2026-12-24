@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js"
+import { createEffect, createMemo, createRenderEffect, createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js"
 import { emptyRecall, recallHint } from "../presentation/cue-recall"
 import { Icon } from "../../ui/icon"
 import { SessionDefaultSwitches } from "./session-defaults"
@@ -34,6 +34,7 @@ type SettingsProps = {
   readonly connect: (target: CatalogTarget, returnFocus: HTMLElement) => void
   readonly dots: (returnFocus: HTMLElement) => void
   readonly onOpenSession?: (sessionID: string) => void
+  readonly onShownPage?: (pageID: number | undefined) => void
 }
 
 export function bindWorkspaceDisplay() {
@@ -603,6 +604,8 @@ export function SettingsPage(props: SettingsProps) {
   const [voiceScreen, setVoiceScreen] = createSignal(resolveVoicePageScreen(parseScreenHash(location.hash))?.screen ?? 56)
   const voiceOverview = () => current().id === 56 && voiceScreen() === 56
   const management = () => isManagementPage(current().id)
+  createRenderEffect(() => props.onShownPage?.(props.phoneLayout && list() ? undefined : current().id))
+  onCleanup(() => props.onShownPage?.(undefined))
   const [goalDrafts, setGoalDrafts] = createSignal<Readonly<Record<string, string>>>({})
   const setGoalDraft = (sessionID: string, value: string | undefined) => {
     setGoalDrafts((prev) => {

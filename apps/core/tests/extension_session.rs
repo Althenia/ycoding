@@ -33,7 +33,7 @@ async fn request(
     let extension = Extension::start(
         configuration,
         Options {
-            startup: Duration::from_secs(2),
+            startup: Options::default().startup,
             execution: Duration::from_secs(10),
             ..Options::default()
         },
@@ -217,7 +217,7 @@ async fn summary(fixture: &ToolFixture, scopes: &[&str], host: Host) -> Value {
     let extension = Extension::start(
         configuration(fixture, scopes),
         Options {
-            startup: Duration::from_secs(1),
+            startup: Options::default().startup,
             execution: Duration::from_secs(10),
             cleanup: Duration::from_millis(100),
             shutdown: Duration::from_millis(100),

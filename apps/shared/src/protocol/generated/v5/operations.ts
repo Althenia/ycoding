@@ -1010,12 +1010,12 @@ export const operations: readonly OperationDescriptor[] = [
     roleScopes: [
       {
         $typeName: "ycoding.v5.RoleScopes",
-        scopes: [3],
+        scopes: [3, 1],
         role: 2,
       },
       {
         $typeName: "ycoding.v5.RoleScopes",
-        scopes: [3],
+        scopes: [3, 1],
         role: 3,
       },
     ],
@@ -1039,12 +1039,12 @@ export const operations: readonly OperationDescriptor[] = [
     roleScopes: [
       {
         $typeName: "ycoding.v5.RoleScopes",
-        scopes: [3],
+        scopes: [3, 1],
         role: 2,
       },
       {
         $typeName: "ycoding.v5.RoleScopes",
-        scopes: [3],
+        scopes: [3, 1],
         role: 3,
       },
     ],

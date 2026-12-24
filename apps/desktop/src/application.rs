@@ -4552,8 +4552,7 @@ async fn window_loop(
                                 lock(&view.live_overlay).clear_session(session_id);
                                 if view.selected.as_ref() == Some(session_id) {
                                     update(&snapshot, |state| {
-                                        state.notice =
-                                            Some("The Session event track ended.".into());
+                                        state.notice = Some(SESSION_TRACK_ENDED.into());
                                     });
                                 }
                             }
@@ -4567,6 +4566,11 @@ async fn window_loop(
                                     .is_some_and(|data| data.owner.session == *session_id);
                                 if selected_matches {
                                     reload_scenarios(&workspace, &mut jobs, &view);
+                                    update(&snapshot, |state| {
+                                        if state.notice.as_deref() == Some(SESSION_TRACK_ENDED) {
+                                            state.notice = None;
+                                        }
+                                    });
                                 }
                                 if selected_matches || companion_matches {
                                     let page = lock(&snapshot).page;
@@ -4622,7 +4626,9 @@ async fn window_loop(
                                     | connection::Event::SessionEnded(_) => unreachable!(),
                                 };
                                 if let Some(ref event_value) = value {
-                                    if crate::live_overlay::is_fragment(event_value) {
+                                    if crate::live_overlay::is_fragment(event_value)
+                                        || lock(&view.live_overlay).changes_wait(event_value)
+                                    {
                                         let changed = lock(&view.live_overlay)
                                             .observe_event(event_value, view.selected.as_deref());
                                         if changed && let Some(id) = &view.selected {
@@ -5328,8 +5334,10 @@ async fn window_loop(
                                 );
                             }
                             Err(error) => {
-                                state.backend_settings_review =
-                                    matches!(error, WorkspaceError::NotConfirmed(_));
+                                state.backend_settings_review = matches!(
+                                    error,
+                                    WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_)
+                                );
                                 state.backend_settings_notice = Some(error.to_string());
                             }
                         }
@@ -5380,8 +5388,10 @@ async fn window_loop(
                                 state.service_notice = Some(message);
                             }
                             Err(error) => {
-                                state.service_review_required =
-                                    matches!(error, WorkspaceError::NotConfirmed(_));
+                                state.service_review_required = matches!(
+                                    error,
+                                    WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_)
+                                );
                                 state.service_notice = Some(error.to_string());
                             }
                         }
@@ -6280,6 +6290,7 @@ async fn window_loop(
                     }) {
                         entry.in_flight = None;
                         entry.progress = *progress;
+                        let mut refusal = None;
                         if let Some(editor) = &entry.progress.editor {
                             update(&snapshot, |state| {
                                 if let Some(report) = &mut state.editor_context {
@@ -6296,17 +6307,12 @@ async fn window_loop(
                                 if view.selected.is_none()
                                     && matches!(draft.target, ui::DraftTarget::New { .. })
                                 {
-                                    view.selected = Some(admission.value);
-                                    let epoch = view
-                                        .scenario_epoch
-                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                                        + 1;
-                                    update(&snapshot, |state| {
-                                        state.chat.selected_session = view.selected.clone();
-                                        state.scenarios.clear();
-                                        state.scenarios_session.clear();
-                                        state.scenarios_epoch = epoch;
-                                    });
+                                    show_new_session(
+                                        &view.scenario_epoch,
+                                        &mut view.selected,
+                                        &snapshot,
+                                        admission.value,
+                                    );
                                 }
                                 pending_reads.union(Reads {
                                     rail: true,
@@ -6315,10 +6321,12 @@ async fn window_loop(
                                 });
                             }
                             Err(
-                                error @ (WorkspaceError::NotSent(_)
-                                | WorkspaceError::CommandNotFound(_)
+                                error @ (WorkspaceError::CommandNotFound(_)
                                 | WorkspaceError::Refused(_)),
-                            ) if !workspace.meeting_window => {
+                            ) => refusal = Some(error.to_string()),
+                            Err(error @ WorkspaceError::NotSent(_))
+                                if !workspace.meeting_window =>
+                            {
                                 entry.held = true;
                                 update(&snapshot, |state| state.forget_sent(&draft.ids.session_id));
                                 set_send(
@@ -6327,7 +6335,10 @@ async fn window_loop(
                                     ui::SendOutcome::Unconfirmed(error.to_string()),
                                 );
                             }
-                            Err(error @ WorkspaceError::NotConfirmed(_)) => {
+                            Err(
+                                error @ (WorkspaceError::NotConfirmed(_)
+                                | WorkspaceError::Reported(_)),
+                            ) => {
                                 set_send(
                                     &snapshot,
                                     &draft,
@@ -6344,6 +6355,43 @@ async fn window_loop(
                                 entry.retry_at = workspace
                                     .revision()
                                     .map(|_| Instant::now() + retry_delay(entry.attempts));
+                            }
+                        }
+                        if let Some(reason) = refusal {
+                            let created = entry.progress.created;
+                            let new_chat = matches!(draft.target, ui::DraftTarget::New { .. });
+                            let session = draft.ids.session_id.clone();
+                            let mut returned = vec![draft];
+                            view.outbox.retain(|entry| {
+                                if entry.draft.ids.message_id == message_id {
+                                    return false;
+                                }
+                                if new_chat && !created && entry.draft.ids.session_id == session {
+                                    returned.push(entry.draft.clone());
+                                    return false;
+                                }
+                                true
+                            });
+                            update(&snapshot, |state| state.forget_sent(&session));
+                            if new_chat && created && view.selected.is_none() {
+                                show_new_session(
+                                    &view.scenario_epoch,
+                                    &mut view.selected,
+                                    &snapshot,
+                                    session,
+                                );
+                                pending_reads.union(Reads {
+                                    rail: true,
+                                    chat: true,
+                                    ..Reads::default()
+                                });
+                            }
+                            for draft in returned {
+                                let mut ids = draft.ids.clone();
+                                if new_chat && !created {
+                                    ids.session_id = String::new();
+                                }
+                                return_send(&snapshot, &draft, ids, reason.clone());
                             }
                         }
                         sync_chat_outbox(&view, &snapshot);
@@ -8983,6 +9031,7 @@ enum SystemJobKind {
     Dots,
 }
 
+const SESSION_TRACK_ENDED: &str = "The Session event track ended.";
 const DOTS_REFRESH_REQUIRED: &str = "Refresh Dots status before trying again.";
 
 fn begin_service_read(
@@ -9451,7 +9500,7 @@ fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
     ) {
         return Reads::default();
     }
-    if crate::live_overlay::is_fragment(value) {
+    if crate::live_overlay::is_fragment(value) || payload["status"]["type"] == "retry" {
         return Reads::default();
     }
     let rail = kind.starts_with("session.") || kind.starts_with("session_");
@@ -9908,9 +9957,11 @@ async fn refresh_with_overlay(
                 .model_changes
                 .get(&session.item.id)
                 .is_some_and(|change| {
-                    matches!(change.failure, Some(WorkspaceError::NotConfirmed(_)))
-                        && session.model_choice.as_ref()
-                            == change.choice.clone().map(native_model).as_ref()
+                    matches!(
+                        change.failure,
+                        Some(WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_))
+                    ) && session.model_choice.as_ref()
+                        == change.choice.clone().map(native_model).as_ref()
                 })
             {
                 state.model_changes.remove(&session.item.id);
@@ -11392,23 +11443,47 @@ fn meeting_draft_current(state: &ui::State, revision: Option<u64>, draft: &ui::D
         && state.chat.selected_session.as_deref() == Some(draft.ids.session_id.as_str())
 }
 
+fn show_new_session(
+    scenario_epoch: &std::sync::atomic::AtomicU64,
+    selected: &mut Option<String>,
+    snapshot: &Snapshot,
+    session: String,
+) {
+    *selected = Some(session);
+    let epoch = scenario_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    update(snapshot, |state| {
+        state.chat.selected_session = selected.clone();
+        state.scenarios.clear();
+        state.scenarios_session.clear();
+        state.scenarios_epoch = epoch;
+    });
+}
+
 fn reject_stale_send(snapshot: &Snapshot, draft: &ui::Draft) {
+    return_send(
+        snapshot,
+        draft,
+        draft.ids.clone(),
+        crate::view::STALE_ANSWER.into(),
+    );
+}
+
+fn return_send(snapshot: &Snapshot, draft: &ui::Draft, ids: ui::DraftIds, reason: String) {
     set_send(
         snapshot,
         draft,
-        ui::SendOutcome::Unconfirmed(crate::view::STALE_ANSWER.into()),
+        ui::SendOutcome::Unconfirmed(reason.clone()),
     );
     update(snapshot, |state| {
         if state.stale_sends.iter().any(|item| {
-            item.ids.session_id == draft.ids.session_id
-                && item.ids.message_id == draft.ids.message_id
+            item.ids.session_id == ids.session_id && item.ids.message_id == ids.message_id
         }) {
             return;
         }
         state.stale_sends.push(ui::StaleSend {
-            ids: draft.ids.clone(),
+            ids,
             targets: draft.answer_targets.clone(),
-            reason: crate::view::STALE_ANSWER.into(),
+            reason,
         });
         if state.stale_sends.len() > 32 {
             let overflow = state.stale_sends.len() - 32;
@@ -14330,7 +14405,32 @@ fn project_session_skill_item(item: &Value) -> Option<Value> {
             map.insert("conflicts".into(), Value::Array(projected));
         }
     }
+    if map.get("state").and_then(Value::as_str) == Some("active")
+        && map.contains_key("conflicts")
+        && let Some(content) = item.get("content").and_then(Value::as_str)
+    {
+        map.insert("content".into(), Value::String(skill_excerpt(content)));
+    }
     Some(Value::Object(map))
+}
+
+fn skill_excerpt(content: &str) -> String {
+    let body = content
+        .strip_prefix("<skill_content ")
+        .and_then(|envelope| envelope.split_once("\n# Skill: "))
+        .and_then(|(_, titled)| titled.split_once("\n\n"))
+        .map_or(content, |(_, body)| {
+            body.rsplit_once("\n\nBase directory for this skill: ")
+                .map_or(body, |(body, _)| body)
+        });
+    let body = crate::view::safe_text(body);
+    let mut lines = body.lines().filter(|line| !line.trim().is_empty());
+    let shown = lines.by_ref().take(8).collect::<Vec<_>>().join("\n");
+    let mut excerpt = shown.chars().take(600).collect::<String>();
+    if excerpt.len() < shown.len() || lines.next().is_some() {
+        excerpt.push('\u{2026}');
+    }
+    excerpt
 }
 
 fn server_url(value: &str) -> Option<String> {
@@ -19426,9 +19526,9 @@ mod workspace_page_tests {
     }
 
     const NO_CHANGES: &str = r#"{"data":[]}"#;
-    const FIRST_EDIT: &str = r#"{"data":[{"placementMessageID":"msg_1","path":"/repo/a.rs","status":"modified","additions":1,"deletions":1,"files":[{"path":"/repo/a.rs","diff":"-a\n+b\n"}]}]}"#;
-    const SECOND_EDIT: &str = r#"{"data":[{"placementMessageID":"msg_2","path":"a.rs","status":"modified","additions":2,"deletions":0,"files":[{"path":"a.rs","diff":"+c\n+d\n"}]}]}"#;
-    const OTHER_EDIT: &str = r#"{"data":[{"placementMessageID":"msg_3","path":"b.rs","status":"added","additions":1,"deletions":0,"files":[{"path":"b.rs","diff":"+e\n"}]}]}"#;
+    const FIRST_EDIT: &str = r#"{"data":[{"placementMessageID":"msg_1","path":"/repo/a.rs","status":"modified","additions":1,"deletions":1,"files":[{"path":"/repo/a.rs","diff":"-a\n+b\n","status":"modified","additions":1,"deletions":1}]}]}"#;
+    const SECOND_EDIT: &str = r#"{"data":[{"placementMessageID":"msg_2","path":"a.rs","status":"modified","additions":2,"deletions":0,"files":[{"path":"a.rs","diff":"+c\n+d\n","status":"modified","additions":2,"deletions":0}]}]}"#;
+    const OTHER_EDIT: &str = r#"{"data":[{"placementMessageID":"msg_3","path":"b.rs","status":"created","additions":1,"deletions":0,"files":[{"path":"b.rs","diff":"+e\n","status":"created","additions":1,"deletions":0}]}]}"#;
 
     fn summary(files: &[workspace::FileChange]) -> Vec<(&str, &str, u64, u64)> {
         files
@@ -22275,7 +22375,10 @@ mod workspace_page_tests {
                                     "state": "active",
                                     "activatedBy": "tool",
                                     "activationMessageID": "msg_1",
-                                    "content": "PRIVATE SESSION SKILL BODY",
+                                    "content": format!(
+                                        "<skill_content name=\"Rust developer\">\n# Skill: Rust developer\n\nRun cargo fmt before review.\n\n{}\n\nBase directory for this skill: /Users/secret/skills/rust\n<skill_files>\n</skill_files>\n</skill_content>",
+                                        "x".repeat(700)
+                                    ),
                                     "declarations": {
                                         "skills": ["legacy-rust"],
                                         "instructions": ["/Users/secret/AGENTS.md"]
@@ -22291,7 +22394,7 @@ mod workspace_page_tests {
                                     "state": "active",
                                     "activatedBy": "reference",
                                     "activationMessageID": "msg_2",
-                                    "content": "PRIVATE OTHER BODY",
+                                    "content": "step 1\nstep 2\n\nstep 3\nstep 4\nstep 5\nstep 6\nstep 7\nstep 8\nstep 9\nstep 10",
                                     "declarations": { "skills": ["rust-dev"], "instructions": [] },
                                     "conflicts": [
                                         { "type": "skill", "id": "rust-dev", "name": "Rust developer" }
@@ -22307,6 +22410,18 @@ mod workspace_page_tests {
                                     "declarations": { "skills": [], "instructions": [] },
                                     "content": "DO NOT CLONE",
                                     "conflicts": []
+                                },
+                                {
+                                    "id": "release-notes",
+                                    "name": "Release notes",
+                                    "state": "active",
+                                    "activatedBy": "tool",
+                                    "activationMessageID": "msg_4",
+                                    "declarations": { "skills": [], "instructions": [] },
+                                    "content": "PRIVATE UNRELATED BODY",
+                                    "conflicts": [
+                                        { "type": "instruction", "id": "/Users/secret/AGENTS.md", "name": "AGENTS" }
+                                    ]
                                 }
                             ]
                         }),
@@ -22371,12 +22486,20 @@ mod workspace_page_tests {
         assert!(crate::management::text(&skills[1], "scope").is_none());
 
         let session_skills = crate::management::rows(view.sections.get("Session skills"));
-        assert_eq!(session_skills.len(), 3);
+        assert_eq!(session_skills.len(), 4);
         assert_eq!(
             crate::management::text(&session_skills[0], "activatedBy"),
             Some("tool")
         );
-        assert!(crate::management::property(&session_skills[0], "content").is_none());
+        assert_eq!(
+            crate::management::text(&session_skills[0], "content"),
+            Some(format!("Run cargo fmt before review.\n{}\u{2026}", "x".repeat(571)).as_str())
+        );
+        assert_eq!(
+            crate::management::text(&session_skills[1], "content"),
+            Some("step 1\nstep 2\nstep 3\nstep 4\nstep 5\nstep 6\nstep 7\nstep 8\u{2026}")
+        );
+        assert!(crate::management::property(&session_skills[3], "content").is_none());
         assert!(crate::management::property(&session_skills[0], "declarations").is_none());
         assert!(crate::management::property(&session_skills[0], "activationMessageID").is_none());
         let session_conflicts =
@@ -23815,6 +23938,141 @@ mod workspace_page_tests {
                 panic!("unexpected managed start")
             }
         }
+    }
+
+    #[compio::test]
+    async fn a_refused_prompt_is_returned_with_the_runtime_reason_sent_once_and_blocks_nothing() {
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::AtomicBool;
+        use ycoding_protocol::{domain_json, domain_json::Domain, v5};
+
+        const REFUSED: &str = "msg_11111111-1111-4111-8111-111111111111";
+        const LATER: &str = "msg_22222222-2222-4222-8222-222222222222";
+        const REASON: &str =
+            "Not sent: less than 256 MB free on this disk. Free some space, then send again.";
+
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = prompts.clone();
+        let script = workspace_support::Script::new(move |request| {
+            let log = log.clone();
+            Box::pin(async move {
+                let operation = workspace_support::operation(&request);
+                let value = match operation.diagnostic_name.as_str() {
+                    "session.list" => json!({"data":{"data":[],"cursor":{}}}),
+                    "session.outstanding" => {
+                        json!({"data":[],"running":[],"failed":[],"lost":[]})
+                    }
+                    "session.get" => json!({"data":{
+                        "id":"ses_example","projectID":"prj_1","scope":"bound","cost":0,
+                        "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                        "time":{"created":1,"updated":2},"title":"Example","location":{"directory":"/work"}
+                    }}),
+                    "session.prompt" => {
+                        let input = workspace_support::request_data(&request);
+                        let payload = workspace_support::get(&input, "payload");
+                        let Domain::Text(units) = workspace_support::get(payload, "id") else {
+                            panic!("expected message id");
+                        };
+                        let id = String::from_utf16_lossy(units);
+                        log.lock().unwrap().push(id.clone());
+                        if id == REFUSED {
+                            let type_name = "ycoding.v5.InvalidRequestError".to_owned();
+                            let payload = domain_json::encode(
+                                &type_name,
+                                &workspace_support::json_domain(json!({
+                                    "_tag":"InvalidRequestError","message":REASON
+                                })),
+                                1024,
+                            )
+                            .unwrap();
+                            return Ok(v5::Result {
+                                request_id: request.request_id,
+                                operation_id: operation.operation_id,
+                                settlement: operation.settlement,
+                                outcome: Some(v5::result::Outcome::Error(v5::TypedPayload {
+                                    type_name,
+                                    payload,
+                                })),
+                            });
+                        }
+                        json!({"data":{
+                            "id":id,"sessionID":"ses_example","admittedSeq":1,"timeCreated":1,
+                            "type":"user","delivery":"steer"
+                        }})
+                    }
+                    _ => return Err(crate::client::ClientError::Unavailable),
+                };
+                Ok(workspace_support::success(request, value))
+            })
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-refused-send-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(Transport {
+                script,
+                connected: AtomicBool::new(false),
+            }))),
+            directory.join("preferences.json"),
+            Some("/work".into()),
+        )
+        .unwrap();
+        let draft = |message_id: &str, text: &str| ui::Draft {
+            revision: 0,
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_example".into(),
+                message_id: message_id.into(),
+            },
+            target: ui::DraftTarget::Existing,
+            text: text.into(),
+            picks: Vec::new(),
+            images: Default::default(),
+            pastes: Default::default(),
+            restored: None,
+            editor: None,
+            answer_targets: Vec::new(),
+            revert: None,
+        };
+        app.submit(Intent::Send(draft(REFUSED, "too big for this disk")))
+            .unwrap();
+        app.submit(Intent::Send(draft(LATER, "after it"))).unwrap();
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+
+        let sent = prompts.clone();
+        let state = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                if sent.lock().unwrap().iter().any(|id| id == LATER)
+                    && !state.stale_sends.is_empty()
+                {
+                    break state;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("the later prompt is sent although the earlier one was refused");
+
+        assert_eq!(*prompts.lock().unwrap(), [REFUSED, LATER]);
+        assert_eq!(
+            state
+                .stale_sends
+                .iter()
+                .map(|item| (item.ids.message_id.as_str(), item.reason.clone()))
+                .collect::<Vec<_>>(),
+            [(REFUSED, REASON.to_owned())]
+        );
+        assert!(state.retry_send.is_none());
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[compio::test]
@@ -25815,6 +26073,9 @@ mod workspace_page_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use ycoding_protocol::v5;
 
+        static UNANSWERED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+
         struct Backend;
         impl crate::backend::Backend for Backend {
             fn version(&self) -> &str {
@@ -25855,6 +26116,9 @@ mod workspace_page_tests {
                 request: v5::Request,
                 cancel: Cancellation,
             ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                if UNANSWERED.load(Ordering::SeqCst) {
+                    return Box::pin(std::future::pending());
+                }
                 self.script.request(request, cancel)
             }
             fn transcript_events<'a>(
@@ -26483,6 +26747,34 @@ mod workspace_page_tests {
         .await
         .unwrap();
         assert_eq!(usage_refreshes.load(Ordering::SeqCst), 1);
+
+        app.submit(Intent::SelectSession {
+            revision,
+            session_id: "ses_a".into(),
+        })
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while app.snapshot().chat.selected_session.as_deref() != Some("ses_a") {
+                crate::runtime::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        crate::runtime::sleep(Duration::from_millis(100)).await;
+        UNANSWERED.store(true, Ordering::SeqCst);
+        for (event, ended) in [
+            (ClientEvent::SessionEnded("ses_a".into()), true),
+            (ClientEvent::SessionResync("ses_a".into()), false),
+        ] {
+            event_tx.try_send(event).unwrap();
+            crate::runtime::timeout(Duration::from_secs(5), async {
+                while app.snapshot().notice.as_deref() != ended.then_some(SESSION_TRACK_ENDED) {
+                    crate::runtime::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("ended={ended}, notice: {:?}", app.snapshot().notice));
+        }
         app.shutdown();
     }
 
@@ -27373,8 +27665,8 @@ mod workspace_page_tests {
                     "agent.list" => Ok(workspace_support::success(
                         request,
                         json!({"location":{"directory":"/work","project":{"id":"prj_1","directory":"/work"}},"data":[
-                            {"id":"build","mode":"primary","hidden":false,"model":{"id":"build-model","providerID":"fixture"}},
-                            {"id":"plain","mode":"primary","hidden":false}
+                            {"id":"build","name":"Build","mode":"primary","hidden":false,"permissions":[],"request":{"settings":{},"headers":{},"body":{}},"model":{"id":"build-model","providerID":"fixture"}},
+                            {"id":"plain","name":"Plain","mode":"primary","hidden":false,"permissions":[],"request":{"settings":{},"headers":{},"body":{}}}
                         ]}),
                     )),
                     "session.snapshot" => {
@@ -27382,6 +27674,12 @@ mod workspace_page_tests {
                         let mut data = transcript_snapshot(rows, None);
                         data["data"]["session"]["id"] = json!(sid);
                         data["data"]["watermark"]["aggregateID"] = json!(sid);
+                        let (agent, model) = *served.lock().unwrap();
+                        data["data"]["session"]["agent"] = json!(agent);
+                        if let Some(model) = model {
+                            data["data"]["session"]["model"] =
+                                json!({"id":model,"providerID":"fixture"});
+                        }
                         Ok(workspace_support::success(request, data))
                     }
                     "session.prompt" => {
@@ -27549,6 +27847,9 @@ mod workspace_page_tests {
             )
             .await;
         }
+        assert!(full_reads.lock().unwrap().iter().any(|id| id == "ses_a"));
+        release_history.close();
+        app.shutdown();
     }
 
     #[compio::test]

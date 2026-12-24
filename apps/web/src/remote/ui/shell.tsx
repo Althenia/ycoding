@@ -161,6 +161,7 @@ import { SessionStatusDetails } from "./status-bar"
 import { StatusFooter, StatusFooterTail, openCommandPalette } from "./status-footer"
 import { sessionActivity, sessionCostText } from "./status-footer-model"
 import { isManagedSubagent, siblingTargets } from "./team-model"
+import { interactionWatched } from "./management-pages-model"
 import {
   activeWorkspaceTool,
   applyCompanionClose,
@@ -578,6 +579,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const [suiteOverlay, setSuiteOverlay] = createSignal<SuiteOverlayScreen>()
   const suitePageActive = createMemo(() => suiteOverlay() !== undefined)
   const [paletteHost, setPaletteHost] = createSignal<HTMLElement>()
+  const [settingsPageID, setSettingsPageID] = createSignal<number>()
   const suitePageSpec = () => {
     const screen = suiteOverlay()
     return screen === undefined ? undefined : suiteOverlaySpec(screen)
@@ -961,7 +963,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   })
   createEffect(() => remote.store.watchTeam(view() === "/remote/session" && state().activeSessionID !== undefined))
   onCleanup(() => remote.store.watchTeam(false))
-  createEffect(() => remote.store.watchInteraction(!conversationHidden() && selected()))
+  createEffect(() => remote.store.watchInteraction(interactionWatched({ conversationShown: !conversationHidden(), settingsPageID: settingsPageID(), sessionSelected: selected() })))
   onCleanup(() => remote.store.watchInteraction(false))
   createEffect(() => {
     if (interactionDocked() && (!teamOpen() || companionTab() !== "activity")) remote.store.revealInteraction(false)
@@ -2293,7 +2295,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                       <UsagePage active={usageActive()} screen={usageScreen()} projectKey={usageProject()} />
                     </SuitePages>
                   </RoutePanel>
-                  <RoutePanel active={audioScreen() === undefined && !suitePageActive() && view() === "/remote/settings"}><SettingsPage office={office} phoneLayout={phoneLayout()} target={settingsTarget()} binding={settingsBinding()} connect={paletteHandlers.connectProvider} dots={paletteHandlers.dotsConnection} onOpenSession={openSession} /></RoutePanel>
+                  <RoutePanel active={audioScreen() === undefined && !suitePageActive() && view() === "/remote/settings"}><SettingsPage office={office} phoneLayout={phoneLayout()} target={settingsTarget()} binding={settingsBinding()} connect={paletteHandlers.connectProvider} dots={paletteHandlers.dotsConnection} onOpenSession={openSession} onShownPage={setSettingsPageID} /></RoutePanel>
                   <RoutePanel active={suitePageActive()}>
                     <Show when={suitePageSpec()}>{(spec) => (
                       <SuitePages

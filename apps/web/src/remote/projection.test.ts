@@ -2218,3 +2218,12 @@ test("a response from a model without a context limit keeps no window and marks 
   expect(known?.contextWindow).toMatchObject({ used: 1000, limit: 100_000 })
   expect(known?.contextHistory?.map((point) => point.unlimited)).toEqual([undefined])
 })
+
+test("a wait for disk space is shown once while it lasts and disappears when the Session moves on", () => {
+  const waiting = "Waiting: less than 256 MB free on this disk."
+  const status = (value: Record<string, unknown>) => ({ type: "session.status", created: 1, data: { sessionID: "ses_a", status: value } })
+  const retry = status({ type: "retry", attempt: 0, message: waiting, next: 1 })
+  const held = applySessionEvent(applySessionEvent(createSessionView("ses_a"), retry, 1), retry, 2)
+  expect(held.messages.flatMap((message) => message.kind === "assistant" ? message.parts.flatMap((part) => part.kind === "text" ? [part.text] : []) : [])).toEqual([waiting])
+  expect(applySessionEvent(held, status({ type: "busy" }), 3).messages).toEqual([])
+})

@@ -351,6 +351,7 @@ async fn run(
     events: async_channel::Receiver<()>,
     observe: Observe,
 ) {
+    let requests = crate::exec::Drained::new(requests);
     let armed_at = Mutex::new(None);
     let mut active: Option<Process> = None;
     let mut manual = false;
@@ -796,5 +797,35 @@ mod tests {
         .unwrap();
         service.close().await;
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[compio::test]
+    async fn an_update_queued_behind_close_is_answered() {
+        let (sender, requests) = async_channel::bounded(2);
+        let (closing, closed) = oneshot::channel();
+        let (late, answered) = oneshot::channel();
+        for request in [
+            Request::Close(closing),
+            Request::Update(Change::Hold("ses_late".into()), late),
+        ] {
+            sender.try_send(request).ok().unwrap();
+        }
+        run(
+            requests,
+            watch::channel(initial(false)).0,
+            Arc::new(sleep_command),
+            false,
+            lid::Controller::unsupported(),
+            None,
+            Duration::from_secs(30),
+            async_channel::bounded(1).1,
+            Arc::new(Mac::default),
+        )
+        .await;
+        closed.await.unwrap();
+        let answered = crate::exec::timeout(Duration::from_secs(5), answered)
+            .await
+            .expect("an update queued behind close waited forever");
+        assert!(answered.is_err());
     }
 }

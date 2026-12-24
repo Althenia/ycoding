@@ -233,7 +233,7 @@ impl Service {
         }
         let (family, instructions) = self
             .client
-            .submit_background(move |tx| {
+            .submit_reclaim(move |tx| {
                 let Some(family) = eligible_family(
                     tx,
                     Some(&write_index),
@@ -284,7 +284,7 @@ impl Service {
         for chunk in hashes.chunks(INSTRUCTION_CHUNK) {
             let chunk = chunk.to_vec();
             self.client
-                .submit_background(move |tx| {
+                .submit_reclaim(move |tx| {
                     let referenced = referenced_instructions(tx)?;
                     for hash in chunk.iter().filter(|hash| !referenced.contains(*hash)) {
                         tx.delete::<InstructionBlobTable>(&key(hash))?;

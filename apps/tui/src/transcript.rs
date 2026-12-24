@@ -90,6 +90,7 @@ pub(crate) struct Transcript {
     head_token: Option<String>,
     execution: ExecutionObservation,
     older: BTreeSet<String>,
+    sought: Option<String>,
     promoted: BTreeSet<String>,
     overlay: LiveOverlay,
     overlay_messages: BTreeSet<String>,
@@ -258,12 +259,16 @@ impl Transcript {
             .iter()
             .filter_map(|message| field(message, "id"))
             .collect();
+        let holds_turn = page
+            .messages
+            .iter()
+            .any(|message| matches!(field(message, "type"), Some("user" | "assistant")));
         let overlap = if recovered_older.is_none()
             && !self.older.is_empty()
             && same_source
             && same_session
             && page.before.is_some()
-            && !checkpoint
+            && !(checkpoint && holds_turn)
         {
             incoming_ids
                 .first()
@@ -281,6 +286,7 @@ impl Transcript {
                 .extend(resident[..index].iter().map(|id| (*id).to_owned()));
         } else {
             self.older.clear();
+            self.sought = None;
         }
         let incoming = page
             .messages
@@ -367,6 +373,23 @@ impl Transcript {
         Ok(())
     }
 
+    pub fn claim_earlier_turn(&mut self) -> Option<String> {
+        let cursor = self.before.clone()?;
+        let turn = self
+            .messages
+            .iter()
+            .any(|message| matches!(field(message, "type"), Some("user" | "assistant")));
+        let compacted = self
+            .messages
+            .iter()
+            .any(|message| message["type"] == "compaction" && message["status"] == "completed");
+        if turn || !compacted || self.sought.as_ref() == Some(&cursor) {
+            return None;
+        }
+        self.sought = Some(cursor.clone());
+        Some(cursor)
+    }
+
     pub fn older(
         &mut self,
         session: &str,
@@ -374,7 +397,7 @@ impl Transcript {
         cursor: &str,
         snapshot: Value,
     ) -> io::Result<bool> {
-        if self.checkpoint || self.before.as_deref() != Some(cursor) || self.epoch != epoch {
+        if self.before.as_deref() != Some(cursor) || self.epoch != epoch {
             return Ok(false);
         }
         let page = Page::parse(&snapshot, session, epoch)?;
@@ -437,9 +460,18 @@ impl Transcript {
             });
         if let Some(boundary) = boundary {
             self.head_token = None;
+            let prompt = |message: &Value| message["type"] == "user";
+            let kept_from = if self.messages[boundary + 1..].iter().any(prompt) {
+                boundary + 1
+            } else {
+                self.messages[..=boundary]
+                    .iter()
+                    .rposition(prompt)
+                    .unwrap_or(0)
+            };
             let mut position = 0;
             self.messages.retain(|message| {
-                let keep = position > boundary || message["type"] == "compaction";
+                let keep = position >= kept_from || message["type"] == "compaction";
                 position += 1;
                 if !keep && let Some(id) = field(message, "id") {
                     self.older.remove(id);
@@ -450,7 +482,12 @@ impl Transcript {
                 keep
             });
         }
-        if self.checkpoint {
+        if self.checkpoint
+            && self
+                .messages
+                .iter()
+                .any(|message| message["type"] == "user")
+        {
             self.before = None;
         }
         if let Some(index) = self.messages.iter().rposition(|message| {
@@ -653,13 +690,21 @@ impl Transcript {
                 }
                 return Event::Resnapshot;
             }
-            "session.status"
-                if field(data, "sessionID") == Some(session)
-                    && data["status"]["type"] == "idle"
-                    && matches!(self.execution, ExecutionObservation::Sample) =>
-            {
-                self.execution = ExecutionObservation::Idle;
-                self.running = false;
+            "session.status" if field(data, "sessionID") == Some(session) => {
+                self.messages
+                    .retain(|message| message["id"] != WAITING_FOR_SPACE);
+                if data["status"]["type"] == "retry" {
+                    self.messages.push(json!({
+                        "id": WAITING_FOR_SPACE, "sessionID": session, "type": "assistant",
+                        "content": [{"type": "text", "text": data["status"]["message"]}],
+                        "time": {"created": 0}
+                    }));
+                } else if data["status"]["type"] == "idle"
+                    && matches!(self.execution, ExecutionObservation::Sample)
+                {
+                    self.execution = ExecutionObservation::Idle;
+                    self.running = false;
+                }
             }
             "session.step.started" => {
                 if let Some(id) = field(data, "assistantMessageID") {
@@ -1036,6 +1081,8 @@ fn fragment_delta_part(part_kind: &str, ordinal: usize) -> DeltaPart {
 fn fragment_ordinal(data: &Value) -> Option<usize> {
     usize::try_from(data["ordinal"].as_u64()?).ok()
 }
+
+const WAITING_FOR_SPACE: &str = "waiting_for_space";
 
 fn fragment_part<'a>(content: &'a mut Value, kind: &str, ordinal: usize) -> Option<&'a mut Value> {
     content
@@ -1791,6 +1838,35 @@ mod tests {
     }
 
     #[test]
+    fn a_window_holding_only_compactions_asks_for_earlier_history_once() {
+        let mut view = Transcript {
+            messages: vec![json!({"id":"c1","type":"compaction","status":"completed"})],
+            ..Default::default()
+        };
+        assert_eq!(view.claim_earlier_turn(), None);
+
+        view.before = Some("cursor_1".into());
+        assert_eq!(view.claim_earlier_turn().as_deref(), Some("cursor_1"));
+        assert_eq!(
+            view.claim_earlier_turn(),
+            None,
+            "a failed read is not repeated"
+        );
+
+        view.before = Some("cursor_2".into());
+        assert_eq!(view.claim_earlier_turn().as_deref(), Some("cursor_2"));
+
+        view.messages
+            .push(json!({"id":"a1","type":"assistant","content":[]}));
+        view.before = Some("cursor_3".into());
+        assert_eq!(
+            view.claim_earlier_turn(),
+            None,
+            "a loaded turn ends the search"
+        );
+    }
+
+    #[test]
     fn older_page_preserves_anchor_and_survives_newest_refresh() {
         let mut view = Transcript::default();
         view.latest(
@@ -2088,12 +2164,79 @@ mod tests {
     #[test]
     fn completed_checkpoint_disables_history_paging() {
         let mut view = Transcript::default();
-        let mut page = snapshot("epoch_a", 20, Some("p1"), &["msg_1", "msg_2"]);
-        page["messages"][1] = json!({"id":"msg_2","type":"compaction","status":"completed","boundary":{"messageID":"msg_1"}});
+        let mut page = snapshot("epoch_a", 20, Some("p1"), &["msg_0", "msg_1", "msg_2"]);
+        page["messages"][2] = json!({"id":"msg_2","type":"compaction","status":"completed","boundary":{"messageID":"msg_1"}});
         view.latest("ses_a", "epoch_a", page).unwrap();
         assert!(view.checkpoint);
         assert!(view.before.is_none());
-        assert!(view.find("msg_1").is_none());
+        assert!(view.find("msg_0").is_none());
+        assert!(view.find("msg_1").is_some());
+    }
+
+    #[test]
+    fn the_last_real_turn_survives_a_second_compaction_and_a_newer_prompt_releases_it() {
+        let compaction = |id: &str, boundary: &str| json!({"id":id,"type":"compaction","status":"completed","boundary":{"messageID":boundary}});
+        let user = |id: &str| json!({"id":id,"type":"user","text":id});
+        let reply = |id: &str| json!({"id":id,"type":"assistant","content":[]});
+        let page = |seq: u64, messages: Vec<Value>| {
+            let mut page = snapshot("epoch_a", seq, None, &[]);
+            page["messages"] = Value::Array(messages);
+            page
+        };
+        let ids = |view: &Transcript| {
+            view.messages
+                .iter()
+                .filter_map(|message| field(message, "id"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let mut view = Transcript::default();
+        let turns = vec![
+            user("u1"),
+            reply("a1"),
+            compaction("c1", "a1"),
+            user("u2"),
+            reply("a2"),
+        ];
+        view.latest("ses_a", "epoch_a", page(10, turns.clone()))
+            .unwrap();
+        assert_eq!(ids(&view), ["c1", "u2", "a2"]);
+
+        let mut twice = turns.clone();
+        twice.push(compaction("c2", "a2"));
+        view.latest("ses_a", "epoch_a", page(11, twice.clone()))
+            .unwrap();
+        assert_eq!(ids(&view), ["c1", "u2", "a2", "c2"]);
+
+        twice.push(user("u3"));
+        view.latest("ses_a", "epoch_a", page(12, twice)).unwrap();
+        assert_eq!(ids(&view), ["c1", "c2", "u3"]);
+    }
+
+    #[test]
+    fn a_turn_outside_the_compacted_window_loads_through_older_history_and_stays() {
+        let window = |seq: u64| {
+            let mut page = snapshot("epoch_a", seq, Some("older"), &[]);
+            page["messages"] = json!([
+                {"id":"c1","type":"compaction","status":"completed","boundary":{"messageID":"a1"}},
+            ]);
+            page
+        };
+        let mut view = Transcript::default();
+        view.latest("ses_a", "epoch_a", window(10)).unwrap();
+
+        let mut earlier = snapshot("epoch_a", 10, Some("oldest"), &[]);
+        earlier["messages"] = json!([
+            {"id":"u1","type":"user","text":"Real prompt"},
+            {"id":"a1","type":"assistant","content":[]},
+        ]);
+        assert!(view.older("ses_a", "epoch_a", "older", earlier).unwrap());
+        assert!(view.find("u1").is_some() && view.find("a1").is_some());
+        assert!(view.before.is_none());
+
+        view.latest("ses_a", "epoch_a", window(11)).unwrap();
+        assert!(view.find("u1").is_some(), "a refresh keeps the loaded turn");
+        assert!(view.before.is_none());
     }
 
     #[test]
@@ -2117,6 +2260,31 @@ mod tests {
 
         view.sample_execution(false);
         assert!(!view.running);
+    }
+
+    #[test]
+    fn a_wait_for_disk_space_is_shown_once_while_it_lasts() {
+        let mut view = Transcript::default();
+        view.latest("ses_a", "epoch_a", stream_page(10, json!([]), false))
+            .unwrap();
+        let status = |status: Value| {
+            json!({"type":"session.status","sourceEpoch":"epoch_a","created":10,
+                "data":{"sessionID":"ses_a","status":status}})
+        };
+        let waiting = "Waiting: less than 256 MB free on this disk.";
+        for next in 1..3 {
+            view.event(
+                "ses_a",
+                "epoch_a",
+                &status(json!({"type":"retry","attempt":0,"message":waiting,"next":next})),
+            );
+        }
+        let shown = serde_json::to_string(&view.messages).unwrap();
+        assert_eq!(shown.matches(waiting).count(), 1, "{shown}");
+
+        view.event("ses_a", "epoch_a", &status(json!({"type":"busy"})));
+        let shown = serde_json::to_string(&view.messages).unwrap();
+        assert!(!shown.contains(waiting), "{shown}");
     }
 
     #[test]

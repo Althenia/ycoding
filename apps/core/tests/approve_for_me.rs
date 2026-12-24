@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 use ycoding_ai::route::Executor;
-use ycoding_core::exec::{JoinSet, TaskHandle};
+use ycoding_core::exec::{CorePool, JoinSet, TaskHandle};
 use ycoding_core::{
     process::guardrails::{
         CustomLayer, DEFAULT_RULES, Error as GuardrailError, Guardrails, Input as GuardrailInput,
@@ -326,6 +326,10 @@ impl Harness {
         override_auto_model: bool,
         codex_transport: Option<&str>,
     ) -> Self {
+        static SERVICE_POOL: std::sync::Once = std::sync::Once::new();
+        SERVICE_POOL.call_once(|| {
+            CorePool::install_global(CorePool::new(CorePool::default_cores()).unwrap());
+        });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let provider = Arc::new(Provider {
@@ -480,7 +484,7 @@ impl Harness {
                 vec![decision_agent, auto],
             )),
             models,
-            executor: Arc::new(Executor::new(Executor::http_client().unwrap())),
+            executor: Arc::new(Executor::default_http()),
             flights: Default::default(),
         });
 
@@ -2887,4 +2891,177 @@ async fn reviewer_exhausting_tool_rounds_fails_closed_and_escalates() {
     task.await
         .unwrap()
         .expect("human reply resolves escalated request after tool round exhaustion");
+}
+
+fn assistant_call(
+    harness: &Harness,
+    session: &SessionId,
+    message: &str,
+) -> Option<guardrail::Source> {
+    let row = ycoding_store::session::Message {
+        id: message.into(),
+        session_id: session.as_lossless().clone(),
+        type_: "assistant".into(),
+        seq: 1,
+        time_created: 1,
+        time_updated: 1,
+        data: parse_json(
+            r#"{"agent":"build","model":{"providerID":"openai","id":"gpt-runtime"},"content":[],"time":{"created":1}}"#,
+        )
+        .unwrap(),
+    };
+    harness
+        .store
+        .submit(move |tx| ycoding_store::session::MessageTable::insert(tx, &row))
+        .unwrap()
+        .wait()
+        .unwrap();
+    Some(guardrail::Source::Assistant(
+        ycoding_schema::tool_invocation::AssistantSource {
+            message_id: ycoding_schema::session_message_id::Id::new(message).unwrap(),
+            call_id: "call_incident".into(),
+        },
+    ))
+}
+
+fn destructive(session: &SessionId, source: Option<guardrail::Source>) -> GuardrailInput {
+    GuardrailInput {
+        session_id: session.clone(),
+        action: "shell".into(),
+        resources: vec!["git reset --hard HEAD".into()],
+        metadata: None,
+        skip_review: false,
+        holder: None,
+        source,
+    }
+}
+
+async fn escalated_and_rejected(harness: &Harness) -> (i64, i64) {
+    harness.store.submit(|_| Ok(())).unwrap().await.unwrap();
+    let report = ycoding_core::model_incident::Service::new(harness.store.client())
+        .report(ycoding_core::model_incident::ReportInput {
+            group: ycoding_schema::model_incident::Group("model".into()),
+            from: None,
+            to: None,
+            offset: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    report
+        .rows
+        .iter()
+        .fold((0, 0), |(escalated, rejected), row| {
+            (
+                escalated + row.escalated.get(),
+                rejected + row.rejected.get(),
+            )
+        })
+}
+
+fn guarded_modes(guardrails: DecisionMode) -> [DecisionMode; 3] {
+    [DecisionMode::Manual, guardrails, DecisionMode::Manual]
+}
+
+#[compio::test]
+async fn a_review_passed_on_to_the_user_counts_one_escalation_and_a_later_rejection_too() {
+    let harness = Harness::new(vec![grade_reply(0.91, 0.09), grade_reply(0.3, 0.7)], true).await;
+
+    let auto = harness.session(
+        "ses_inc_auto",
+        None,
+        guarded_modes(DecisionMode::Auto),
+        false,
+        None,
+    );
+    let source = assistant_call(&harness, &auto, "msg_inc_auto");
+    let admission = harness
+        .guardrails
+        .assert(destructive(&auto, source))
+        .unwrap();
+    assert!(admission.request.is_none());
+    admission.reservation.unwrap().release();
+    assert_eq!(escalated_and_rejected(&harness).await, (0, 0));
+
+    let reviewed = harness.session(
+        "ses_inc_reviewed",
+        None,
+        guarded_modes(DecisionMode::ApproveForMe),
+        false,
+        None,
+    );
+    let source = assistant_call(&harness, &reviewed, "msg_inc_reviewed");
+    let approved = harness
+        .guardrails
+        .assert(destructive(&reviewed, source.clone()))
+        .unwrap();
+    ycoding_core::exec::timeout(BOUND, approved.wait.unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the reviewer approves")
+        .release();
+    assert_eq!(escalated_and_rejected(&harness).await, (0, 0));
+
+    let passed_on = harness
+        .guardrails
+        .assert(destructive(&reviewed, source))
+        .unwrap();
+    until(|| {
+        !harness
+            .guardrails
+            .for_session(&reviewed)
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    assert_eq!(escalated_and_rejected(&harness).await, (1, 0));
+    let id = passed_on.request.as_ref().unwrap().id.clone();
+    harness.guardrails.retry_request(&reviewed, &id).unwrap();
+    assert_eq!(escalated_and_rejected(&harness).await, (1, 0));
+    harness
+        .guardrails
+        .reply(&reviewed, &id, guardrail::Reply::Reject)
+        .unwrap();
+    assert!(passed_on.wait.unwrap().await.unwrap().is_err());
+    assert_eq!(escalated_and_rejected(&harness).await, (1, 1));
+}
+
+#[compio::test]
+async fn a_manual_ask_counts_one_escalation_and_moving_it_to_review_adds_none() {
+    let harness = Harness::new(vec![], true).await;
+
+    let manual = harness.session(
+        "ses_inc_manual",
+        None,
+        guarded_modes(DecisionMode::Manual),
+        false,
+        None,
+    );
+    let source = assistant_call(&harness, &manual, "msg_inc_manual");
+    let asked = harness
+        .guardrails
+        .assert(destructive(&manual, source.clone()))
+        .unwrap();
+    assert_eq!(escalated_and_rejected(&harness).await, (1, 0));
+    harness.set_modes(&manual, guarded_modes(DecisionMode::Manual), true);
+    assert_eq!(harness.guardrails.defer_pending(&manual).await.unwrap(), 1);
+    assert!(matches!(
+        asked.wait.unwrap().await.unwrap(),
+        Err(GuardrailError::Deferred { .. })
+    ));
+    assert_eq!(escalated_and_rejected(&harness).await, (1, 0));
+
+    let straight = harness
+        .guardrails
+        .assert(destructive(&manual, source))
+        .unwrap();
+    assert!(matches!(
+        ycoding_core::exec::timeout(BOUND, straight.wait.unwrap())
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(GuardrailError::Deferred { .. })
+    ));
+    assert_eq!(escalated_and_rejected(&harness).await, (2, 0));
 }

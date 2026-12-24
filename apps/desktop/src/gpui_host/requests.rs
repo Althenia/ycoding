@@ -1002,7 +1002,16 @@ impl Desktop {
         panel
     }
 
-    pub(super) fn request_panel(&mut self, window: &mut Window, cx: &mut App) -> Div {
+    pub(super) fn request_panel(&mut self, window: &mut Window, cx: &mut App) -> gpui::AnyElement {
+        let item = self.request.as_ref().map(|editor| editor.item.clone());
+        let panel = self.request_content(window, cx);
+        match item {
+            Some(item) => request_group(panel, &item).into_any_element(),
+            None => panel.into_any_element(),
+        }
+    }
+
+    fn request_content(&mut self, window: &mut Window, cx: &mut App) -> Div {
         use RequestKind as K;
         use ReviewKind as R;
         let Some(editor) = &self.request else {
@@ -1449,6 +1458,56 @@ impl Desktop {
     }
 }
 
+fn request_text(item: &ui::PendingRequest) -> String {
+    use RequestKind as K;
+    use ReviewKind as R;
+    let mut lines = vec![view::safe_text(&item.title)];
+    match &item.kind {
+        K::Form(fields) | K::Review(R::Form(fields)) => {
+            for field in fields {
+                lines.push(view::safe_text(&field.title));
+                lines.extend(field.description.as_deref().map(view::safe_text));
+            }
+        }
+        K::Question(questions) | K::Review(R::Question(questions)) => {
+            lines.extend(
+                questions
+                    .iter()
+                    .map(|question| view::safe_text(&question.title)),
+            );
+        }
+        K::Permission { .. }
+        | K::Guardrail
+        | K::ChildQuestion { .. }
+        | K::Review(R::Permission { .. } | R::Guardrail | R::SubagentQuestion) => {
+            lines.insert(0, view::request_header(item, None, None));
+            lines.extend(
+                view::request_fact_rows(item)
+                    .into_iter()
+                    .map(|(label, value)| {
+                        if label.is_empty() {
+                            value
+                        } else {
+                            format!("{label}: {value}")
+                        }
+                    }),
+            );
+        }
+        K::Review(R::Recovery) => lines.clear(),
+    }
+    lines.retain(|line| !line.is_empty());
+    lines.dedup();
+    lines.join("\n")
+}
+
+fn request_group(panel: Div, item: &ui::PendingRequest) -> gpui::Stateful<Div> {
+    let text = request_text(item);
+    panel
+        .id("request-question")
+        .role(Role::Group)
+        .when(!text.is_empty(), |group| group.aria_label(text))
+}
+
 /// The serif question headline of a request editor.
 fn headline(text: &str, palette: presentation::ShellPalette) -> Div {
     div()
@@ -1796,6 +1855,50 @@ pub(super) fn decision_key(label: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_group_is_named_by_the_question_or_decision_it_shows() {
+        use gpui::{Element as _, IntoElement as _};
+        let request = |title: &str, kind| ui::PendingRequest {
+            id: "req_1".into(),
+            owner_session_id: "ses_owner".into(),
+            title: title.into(),
+            details: ui::DisplayValue::Fields(Default::default()),
+            kind,
+            created: None,
+        };
+        let named = |item: &ui::PendingRequest| {
+            let group = request_group(div(), item).into_element();
+            assert_eq!(group.a11y_role(), Some(Role::Group));
+            let mut node = gpui::accesskit::Node::new(Role::Group);
+            group.write_a11y_info(&mut node);
+            node.label().map(str::to_owned)
+        };
+        let form = request(
+            "Release checks",
+            RequestKind::Form(vec![ui::FormField {
+                key: "checks".into(),
+                title: "Which checks should run?".into(),
+                description: Some("Pick every check this release needs.".into()),
+                required: true,
+                when: Vec::new(),
+                kind: ui::FieldKind::Text,
+            }]),
+        );
+        assert_eq!(
+            named(&form).as_deref(),
+            Some("Release checks\nWhich checks should run?\nPick every check this release needs.")
+        );
+        for kind in [
+            RequestKind::Guardrail,
+            RequestKind::Permission {
+                allow_always: false,
+            },
+        ] {
+            let item = request("shell", kind);
+            assert!(named(&item).is_some_and(|label| label.contains("shell")));
+        }
+    }
 
     #[test]
     fn permission_and_guardrail_requests_share_one_decision_row() {

@@ -123,6 +123,30 @@ pub(super) fn side_chats(app: &App, cursor: &Cursor) -> Vec<Block> {
         let focused = cursor.writing.as_ref() == Some(id);
         blocks.push(Block::Gap);
         blocks.push(Block::Soft(format!("{title} · Side chat")));
+        let thread = crate::composer::side_thread(app, id);
+        if thread.earlier {
+            blocks.push(Block::Soft("… earlier messages".into()));
+        }
+        if thread.messages.is_empty() && thread.error.is_none() {
+            blocks.push(Block::Soft(
+                if thread.loaded {
+                    "No messages yet"
+                } else {
+                    "Loading messages…"
+                }
+                .into(),
+            ));
+        }
+        for message in thread.messages {
+            blocks.push(Block::Text(message));
+        }
+        if let Some(error) = thread.error {
+            blocks.push(Block::Text(format!(
+                "Unable to load messages: {}",
+                safe(&error)
+            )));
+        }
+        blocks.push(Block::Gap);
         blocks.push(Block::Head("Message".into()));
         blocks.push(Block::Field {
             text: reply.text,

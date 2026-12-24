@@ -78,9 +78,10 @@ function heldInventoryWithIndexNotices(hooks?: { holdGet?: (id: string) => boole
 }
 
 function activeInventory() {
-  const data = { title: "Before", job: "sh_before" }
+  const data = { title: "Before", job: "sh_before", tasks: [] as ReadonlyArray<Readonly<Record<string, unknown>>> }
   const held: Held[] = []
-  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+  const handlers: RemoteTransportHandlers[] = []
+  const f = storeTracksFixture({ onHandlers: (next) => { handlers.push(next) }, respond(request, dispatch, peer) {
     if (request.operation === "session.get" && request.sessionID?.startsWith("ses_busy_")) {
       held.push({ dispatch, peer })
       return true
@@ -112,7 +113,7 @@ function activeInventory() {
     }
     if (request.sessionID !== "ses_a") return false
     if (request.operation === "session.subagent.list") {
-      peer.result(dispatch, { data: { data: [], cursor: {}, summary: { total: 0, active: 0, running: 0, waiting: 0 } } })
+      peer.result(dispatch, { data: { data: data.tasks, cursor: {}, summary: { total: data.tasks.length, active: 0, running: 0, waiting: 0 } } })
       return true
     }
     if (request.operation !== "session.team.shell.list") return false
@@ -123,7 +124,7 @@ function activeInventory() {
   const queries = createRemoteQueries(f.store.link, f.store.queryClient)
   const projects = new QueryObserver(f.store.queryClient, queries.coordination(scope, true))
   const close = projects.subscribe(() => {})
-  return { ...f, data, scope, held, queries, projects, cleanup() { close(); f.cleanup() } }
+  return { ...f, data, handlers, scope, held, queries, projects, cleanup() { close(); f.cleanup() } }
 }
 
 test("sustained inventory notices update Sessions but coalesce Projects, Team, review, log and dashboard invalidation through the final change", async () => {
@@ -1074,6 +1075,30 @@ test("#134 a refused prompt becomes failed, is not re-sent on its own and retrie
   } finally { f.cleanup() }
 })
 
+test("a prompt refused for a full disk returns to the box with the reason and is not sent again", async () => {
+  const reason = "Not sent: less than 256 MB free on this disk. Free some space, then send again."
+  const submitted: string[] = []
+  const f = storeTracksFixture({ respond: (request, dispatch, peer) => {
+    if (request.operation !== "session.prompt") return false
+    submitted.push(String(request.input?.id))
+    peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "disk-full", message: reason })
+    return true
+  } })
+  try {
+    await f.flushMicrotasks()
+    const selecting = f.store.selectSession("ses_a")
+    await f.advance(0)
+    await selecting
+    expect(await f.store.sendPrompt({ text: "Keep me", delivery: "steer" })).toBe(true)
+    await f.advance(60_000)
+    expect(f.store.state().drafts.ses_a).toBe("Keep me")
+    expect(f.store.state().mutations).toEqual([])
+    expect(f.store.state().mutationToasts?.map((toast) => toast.detail)).toEqual([reason])
+    expect(f.store.state().view?.messages.filter((message) => message.kind === "user")).toEqual([])
+    expect(submitted).toHaveLength(1)
+  } finally { f.cleanup() }
+})
+
 test("a child's permission reaches the root view on an attention notice and is answered as the child", async () => {
   const lists: unknown[] = []
   const replies: string[] = []
@@ -1381,6 +1406,32 @@ test("dispose cleans up a deferred visibility listener and reconnect resets TOO_
     f.page.setHidden(false)
     await f.advance(5_000)
     expect(f.subscribes(secondSocket, "session/ses_a/live")).toHaveLength(2)
+  } finally {
+    f.cleanup()
+  }
+})
+
+test("a subagent change that the lead Session never logs reaches the team on its task notice", async () => {
+  const f = activeInventory()
+  const emit = (parentId: string, sessionId: string) => {
+    const notice = encodeStrict(IndexNoticeSchema, create(IndexNoticeSchema, { kind: IndexNoticeKind.INDEX_NOTICE_TASK, sessionId, parentId, eventType: "session.task.updated.1" }))
+    f.handlers.at(-1)?.onIndexNotices?.([readWireMessage(IndexNoticeSchema, decodeCompatible(IndexNoticeSchema, notice))])
+  }
+  const states = () => f.store.state().team?.tasks.map((task) => task.state)
+  try {
+    expect((await f.projects.refetch()).isSuccess).toBe(true)
+    await f.advance(0)
+    f.store.watchTeam(true)
+    await f.store.selectSession("ses_a")
+    await f.advance(0)
+    expect(states()).toEqual([])
+    f.data.tasks = [{ sessionID: "ses_child", parentID: "ses_a", description: "API worker", agent: "zeus", model: { id: "scripted", providerID: "fixture" }, background: true, state: "completed", revision: 2, time: { created: 1, updated: 2 } }]
+    emit("ses_other", "ses_other_child")
+    await f.advance(0)
+    expect(states()).toEqual([])
+    emit("ses_a", "ses_child")
+    await f.advance(0)
+    expect(states()).toEqual(["completed"])
   } finally {
     f.cleanup()
   }

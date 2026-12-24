@@ -1592,7 +1592,10 @@ fn scope(name: &str, descriptor: &v5::OperationDescriptor) -> Scope {
     {
         return Scope::Workspace;
     }
-    if has(v5::ScopeKind::Session) && has(v5::ScopeKind::Machine) {
+    if has(v5::ScopeKind::Session)
+        && has(v5::ScopeKind::Machine)
+        && !name.starts_with("incident_guidance")
+    {
         return Scope::OptionalSession;
     }
     if has(v5::ScopeKind::Form) {

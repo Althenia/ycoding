@@ -4536,7 +4536,7 @@ async fn a_run_that_meets_a_rebuilding_index_waits_and_calls_the_provider_once_p
     for n in 0..300 {
         store
             .submit(move |tx| {
-                use ycoding_store::{TableSpec, session::SessionTable};
+                use ycoding_store::session::SessionTable;
                 let key =
                     ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"ses_one".into())]);
                 let mut row = tx.get::<SessionTable>(&key)?.unwrap();
@@ -5610,6 +5610,386 @@ async fn registered_tool_settlement_is_reloaded_into_the_next_real_provider_requ
             .count(),
         2
     );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_result_waiting_to_be_saved_on_a_full_disk_shows_the_reason_until_space_returns() {
+    use ycoding_core::event_feed::{Data, Payload, Scope};
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let reading = free.clone();
+    store
+        .client()
+        .require_free_space(move || Some(reading.load(std::sync::atomic::Ordering::SeqCst)));
+    let registry = registry();
+    let filled = free.clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = calls.clone();
+    let _registration = registry
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Echo input",
+                    parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#).unwrap(),
+                    None,
+                    None,
+                    move |input, _context| {
+                        let filled = filled.clone();
+                        let called = called.clone();
+                        Box::pin(async move {
+                            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            filled.store(0, std::sync::atomic::Ordering::SeqCst);
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, _requests, server) = server(vec![TOOL, TEXT]).await;
+    let services = fixture_services(
+        &store,
+        catalog_at(&endpoint),
+        vec![agent::empty("build".into())],
+        registry,
+        Arc::new(WallClock),
+        Vec::new(),
+    );
+    let id = session::Id::new("ses_one").unwrap();
+    let events = services
+        .events
+        .subscribe(Scope::Session(id.clone()), None, || {})
+        .unwrap();
+    let statuses = || {
+        let mut statuses = Vec::new();
+        while let Some(item) = events.next().unwrap() {
+            if let Payload::Ephemeral(event) = &item.payload
+                && let Data::SessionStatus(data) = &event.data
+            {
+                statuses.push(match &data.status {
+                    ycoding_schema::session_status_event::Info::Retry(info) => {
+                        info.message.to_utf8().unwrap()
+                    }
+                    ycoding_schema::session_status_event::Info::Busy => "busy".into(),
+                    ycoding_schema::session_status_event::Info::Idle => "idle".into(),
+                });
+            }
+        }
+        statuses
+    };
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    let owner = coordinator.clone();
+    let running_id = id.clone();
+    let running = ycoding_core::exec::spawn(async move { owner.run(&running_id).await });
+
+    let mut seen = Vec::new();
+    for _ in 0..500 {
+        seen.extend(statuses());
+        if seen.iter().any(|status| status.contains("256 MB")) {
+            break;
+        }
+        ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        seen.iter()
+            .any(|status| status.contains("less than 256 MB free")),
+        "the reason must be on screen while the result waits to be saved: {seen:?}"
+    );
+
+    free.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+    running.await.unwrap().unwrap();
+    let after = statuses();
+    assert!(
+        after
+            .last()
+            .is_some_and(|status| !status.contains("256 MB")),
+        "the reason must disappear once space is back: {after:?}"
+    );
+    let history = service
+        .context(&id)
+        .unwrap()
+        .iter()
+        .map(|message| ycoding_schema::stringify_json(&message.encode()))
+        .collect::<String>();
+    assert!(history.contains("\"status\":\"completed\""), "{history}");
+    assert!(!history.contains("256 MB"), "{history}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_new_sessions_first_turn_on_a_full_disk_says_why_it_ended_once() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    store
+        .client()
+        .require_free_space(|| Some(ycoding_store::DISK_RESERVE_BYTES - 1));
+    let (endpoint, requests, _server) = server(vec![TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let id = session::Id::new("ses_one").unwrap();
+
+    let error = coordinator.run(&id).await.unwrap_err();
+
+    let history = service
+        .context(&id)
+        .unwrap()
+        .iter()
+        .map(|message| ycoding_schema::stringify_json(&message.encode()))
+        .collect::<String>();
+    assert_eq!(
+        history
+            .matches("Stopped: less than 256 MB free on this disk.")
+            .count(),
+        1,
+        "the conversation must say why the first turn ended: {error}: {history}"
+    );
+    assert!(requests.is_empty());
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_tool_that_finishes_on_a_full_disk_ends_the_turn_with_the_reason_and_the_next_message_runs()
+ {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let reading = free.clone();
+    store
+        .client()
+        .require_free_space(move || Some(reading.load(std::sync::atomic::Ordering::SeqCst)));
+    let registry = registry();
+    let filled = free.clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = calls.clone();
+    let _registration = registry
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Echo input",
+                    parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#).unwrap(),
+                    None,
+                    None,
+                    move |input, _context| {
+                        let filled = filled.clone();
+                        let called = called.clone();
+                        Box::pin(async move {
+                            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            filled.store(
+                                ycoding_store::DISK_RESERVE_BYTES - 1,
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) = server(vec![TOOL, TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry)));
+    let id = session::Id::new("ses_one").unwrap();
+    let stopped = "Stopped: less than 256 MB free on this disk.";
+    let reason = "Stopped: less than 256 MB free on this disk. Free some space, then send again.";
+
+    let error = coordinator.run(&id).await.unwrap_err();
+    assert!(error.to_string().contains(stopped), "{error}");
+    assert!(!store.client().is_fenced());
+    let ended = service
+        .context(&id)
+        .unwrap()
+        .iter()
+        .map(|message| ycoding_schema::stringify_json(&message.encode()))
+        .collect::<String>();
+    assert!(ended.contains("\"status\":\"completed\""), "{ended}");
+    assert!(!ended.contains("\"status\":\"error\""), "{ended}");
+    assert_eq!(
+        ended.matches(stopped).count(),
+        1,
+        "the conversation must say why the turn ended: {ended}"
+    );
+    assert!(ended.contains(reason), "{ended}");
+    requests.recv().await.unwrap();
+    assert!(requests.is_empty());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    free.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+    admit_input(&service, "again", "Answer after space is free", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    requests.recv().await.unwrap();
+    let answered = service
+        .context(&id)
+        .unwrap()
+        .iter()
+        .map(|message| ycoding_schema::stringify_json(&message.encode()))
+        .collect::<String>();
+    assert!(
+        answered.contains("Answer after space is free"),
+        "{answered}"
+    );
+    assert_eq!(answered.matches(stopped).count(), 1, "{answered}");
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_result_refused_by_a_completely_full_disk_is_recorded_once_space_returns() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let refusals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reading = free.clone();
+    let refused = refusals.clone();
+    store.client().require_free_space(move || {
+        let free = reading.load(std::sync::atomic::Ordering::SeqCst);
+        if free < ycoding_store::DISK_FLOOR_BYTES {
+            refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Some(free)
+    });
+    let registry = registry();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = calls.clone();
+    let filled = free.clone();
+    let client = store.client();
+    let _registration = registry
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Echo input",
+                    parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#).unwrap(),
+                    None,
+                    None,
+                    move |input, _context| {
+                        let called = called.clone();
+                        let filled = filled.clone();
+                        let client = client.clone();
+                        Box::pin(async move {
+                            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            admit_input(&Service::new(client), "waiting", "Waiting message", "steer")
+                                .await;
+                            filled.store(
+                                ycoding_store::DISK_FLOOR_BYTES - 1,
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) = server(vec![TOOL, TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry)));
+    let id = session::Id::new("ses_one").unwrap();
+    let history = || {
+        service
+            .context(&id)
+            .unwrap()
+            .iter()
+            .map(|message| ycoding_schema::stringify_json(&message.encode()))
+            .collect::<String>()
+    };
+
+    let release = async {
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
+            while refusals.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+                ycoding_core::exec::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the turn must keep trying to record its end while the disk is full");
+        let held = history();
+        assert!(held.contains("\"status\":\"running\""), "{held}");
+        coordinator.wake(&id).unwrap();
+        free.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+    };
+    let _ = futures_util::future::join(coordinator.run(&id), release).await;
+    requests.recv().await.unwrap();
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(20), requests.recv())
+        .await
+        .expect("the waiting message must run once the turn has ended")
+        .unwrap();
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+
+    let recorded = history();
+    assert!(recorded.contains("\"status\":\"completed\""), "{recorded}");
+    assert!(!recorded.contains("\"status\":\"error\""), "{recorded}");
+    assert!(!recorded.contains("\"status\":\"running\""), "{recorded}");
+    assert!(recorded.contains("Waiting message"), "{recorded}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[compio::test]
+async fn a_runtime_that_is_stopping_does_not_wait_for_disk_space() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let reading = free.clone();
+    store
+        .client()
+        .require_free_space(move || Some(reading.load(std::sync::atomic::Ordering::SeqCst)));
+    let registry = registry();
+    let filled = free.clone();
+    let _registration = registry
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Echo input",
+                    parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#).unwrap(),
+                    None,
+                    None,
+                    move |input, _context| {
+                        let filled = filled.clone();
+                        Box::pin(async move {
+                            filled.store(0, std::sync::atomic::Ordering::SeqCst);
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, _requests, server) = server(vec![TOOL]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry)));
+    let id = session::Id::new("ses_one").unwrap();
+    store.client().stop_waiting_for_space();
+
+    let outcome =
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(20), coordinator.run(&id))
+            .await
+            .expect("a stopping runtime must not wait for disk space");
+
+    assert!(outcome.is_err());
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }
@@ -9643,6 +10023,239 @@ async fn streaming_consumes_provider_events_while_the_store_writer_is_stalled() 
 }
 
 #[compio::test]
+async fn a_reply_still_streaming_under_the_disk_reserve_is_not_cut() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let reading = free.clone();
+    store
+        .client()
+        .require_free_space(move || Some(reading.load(std::sync::atomic::Ordering::SeqCst)));
+    let mut stepped = stepped_server().await;
+    let services = snapshot_services(&store, &stepped.endpoint, registry(), Arc::new(WallClock));
+    let subscriber = services
+        .events
+        .subscribe(
+            ycoding_core::event_feed::Scope::Session(session::Id::new("ses_one").unwrap()),
+            None,
+            || {},
+        )
+        .unwrap();
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    let running = coordinator.clone();
+    let run = ycoding_core::exec::spawn(async move {
+        running.run(&session::Id::new("ses_one").unwrap()).await
+    });
+    stepped.requested.take().unwrap().await.unwrap();
+    free.store(
+        ycoding_store::DISK_RESERVE_BYTES - 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    stepped.proceed.take().unwrap().send(()).unwrap();
+    text_delta_reaches_feed(&subscriber).await;
+    ycoding_core::exec::sleep(std::time::Duration::from_secs(3)).await;
+    stepped.finish.take().unwrap().send(()).unwrap();
+    let outcome = run.await.unwrap();
+
+    assert!(outcome.is_ok(), "the reply must finish: {outcome:?}");
+    let reply = last_assistant(&service);
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    assert!(format!("{:?}", reply.content).contains("Answer"));
+    stepped.task.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_reply_that_ends_on_a_completely_full_disk_keeps_its_text() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let refusals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reading = free.clone();
+    let refused = refusals.clone();
+    store.client().require_free_space(move || {
+        let free = reading.load(std::sync::atomic::Ordering::SeqCst);
+        if free < ycoding_store::DISK_FLOOR_BYTES {
+            refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Some(free)
+    });
+    let mut stepped = stepped_server().await;
+    let services = snapshot_services(&store, &stepped.endpoint, registry(), Arc::new(WallClock));
+    let subscriber = services
+        .events
+        .subscribe(
+            ycoding_core::event_feed::Scope::Session(session::Id::new("ses_one").unwrap()),
+            None,
+            || {},
+        )
+        .unwrap();
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    let running = coordinator.clone();
+    let run = ycoding_core::exec::spawn(async move {
+        running.run(&session::Id::new("ses_one").unwrap()).await
+    });
+    stepped.requested.take().unwrap().await.unwrap();
+    stepped.proceed.take().unwrap().send(()).unwrap();
+    text_delta_reaches_feed(&subscriber).await;
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
+        while !event_log(&store)
+            .iter()
+            .any(|(_, kind)| kind == "session.text.started.1")
+        {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    free.store(
+        ycoding_store::DISK_FLOOR_BYTES - 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    stepped.finish.take().unwrap().send(()).unwrap();
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
+        while refusals.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reply must keep trying to be saved while the disk is full");
+    free.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+    run.await.unwrap().unwrap();
+
+    let saved = format!("{:?}", last_assistant(&service).content);
+    assert!(saved.contains("Answer"), "{saved}");
+    assert!(
+        event_log(&store)
+            .iter()
+            .any(|(_, kind)| kind == "session.text.ended.1")
+    );
+    stepped.task.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_reply_that_ends_under_the_disk_reserve_is_not_recorded_as_failed() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let reading = free.clone();
+    store
+        .client()
+        .require_free_space(move || Some(reading.load(std::sync::atomic::Ordering::SeqCst)));
+    let mut stepped = stepped_server().await;
+    let services = snapshot_services(&store, &stepped.endpoint, registry(), Arc::new(WallClock));
+    let subscriber = services
+        .events
+        .subscribe(
+            ycoding_core::event_feed::Scope::Session(session::Id::new("ses_one").unwrap()),
+            None,
+            || {},
+        )
+        .unwrap();
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    let running = coordinator.clone();
+    let run = ycoding_core::exec::spawn(async move {
+        running.run(&session::Id::new("ses_one").unwrap()).await
+    });
+    stepped.requested.take().unwrap().await.unwrap();
+    stepped.proceed.take().unwrap().send(()).unwrap();
+    text_delta_reaches_feed(&subscriber).await;
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
+        while !event_log(&store)
+            .iter()
+            .any(|(_, kind)| kind == "session.text.started.1")
+        {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    free.store(
+        ycoding_store::DISK_RESERVE_BYTES - 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    stepped.finish.take().unwrap().send(()).unwrap();
+    run.await.unwrap().unwrap();
+
+    let reply = last_assistant(&service);
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    let saved = format!("{:?}", reply.content);
+    assert!(saved.contains("Answer"), "{saved}");
+    let log = event_log(&store);
+    assert!(log.iter().any(|(_, kind)| kind == "session.step.ended.1"));
+    assert!(!log.iter().any(|(_, kind)| kind == "session.step.failed.1"));
+    stepped.task.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_result_too_large_to_save_on_a_low_disk_is_recorded_with_unknown_effects() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let reading = free.clone();
+    store
+        .client()
+        .require_free_space(move || Some(reading.load(std::sync::atomic::Ordering::SeqCst)));
+    let registry = registry();
+    let filled = free.clone();
+    let _registration = registry
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Echo input",
+                    parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#).unwrap(),
+                    None,
+                    None,
+                    move |_input, _context| {
+                        let filled = filled.clone();
+                        Box::pin(async move {
+                            filled.store(
+                                ycoding_store::DISK_RESERVE_BYTES - 1,
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: ycoding_schema::JsonValue::String(
+                                    "z".repeat(5 * 1024 * 1024).as_str().into(),
+                                ),
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) = server(vec![TOOL]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry)));
+    let id = session::Id::new("ses_one").unwrap();
+
+    coordinator.run(&id).await.unwrap_err();
+    let recorded = service
+        .context(&id)
+        .unwrap()
+        .iter()
+        .map(|message| ycoding_schema::stringify_json(&message.encode()))
+        .collect::<String>();
+    assert!(
+        recorded.contains("Its effects are unknown"),
+        "too large a result must say so"
+    );
+    assert!(!recorded.contains("\"status\":\"completed\""));
+    assert!(!recorded.contains(&"z".repeat(64)));
+    requests.recv().await.unwrap();
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn interrupting_a_stalled_stream_commits_every_queued_event_before_the_terminal_failure() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -10874,6 +11487,63 @@ async fn switching_to_a_model_without_a_limit_is_allowed_and_the_next_request_is
     coordinator.run(&id).await.unwrap();
     let body = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
     assert!(!body.contains("max_output_tokens"), "{body}");
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_message_held_by_a_full_disk_goes_with_the_next_one_in_order_and_once() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let reading = free.clone();
+    store
+        .client()
+        .require_free_space(move || Some(reading.load(std::sync::atomic::Ordering::SeqCst)));
+    admit_input(&service, "held", "Held while the disk was full", "steer").await;
+    free.store(
+        ycoding_store::DISK_RESERVE_BYTES - 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let id = session::Id::new("ses_one").unwrap();
+    let history = || {
+        service
+            .context(&id)
+            .unwrap()
+            .iter()
+            .map(|message| ycoding_schema::stringify_json(&message.encode()))
+            .collect::<String>()
+    };
+
+    coordinator.run(&id).await.unwrap_err();
+    assert!(requests.is_empty());
+    assert!(!history().contains("Held while the disk was full"));
+
+    free.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+    admit_input(&service, "next", "Sent after space was freed", "steer").await;
+    coordinator.run(&id).await.unwrap();
+
+    let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    let delivered = history();
+    for seen in [&request, &delivered] {
+        assert_eq!(
+            seen.matches("Held while the disk was full").count(),
+            1,
+            "{seen}"
+        );
+        assert_eq!(
+            seen.matches("Sent after space was freed").count(),
+            1,
+            "{seen}"
+        );
+        assert!(
+            seen.find("Held while the disk was full") < seen.find("Sent after space was freed"),
+            "{seen}"
+        );
+    }
+    assert!(requests.is_empty());
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }

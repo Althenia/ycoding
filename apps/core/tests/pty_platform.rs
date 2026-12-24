@@ -385,3 +385,73 @@ async fn removal_publishes_deleted_without_a_native_exit_notice() {
     .unwrap();
     pty.shutdown().await.unwrap();
 }
+
+#[compio::test]
+async fn requests_queued_as_the_terminal_exits_are_all_answered() {
+    use futures_util::FutureExt;
+    use std::{pin::pin, sync::Arc};
+    use ycoding_core::platform::process::{GroupSystem, KillSignal, Members, NativeGroupSystem};
+    #[derive(Debug)]
+    struct Held {
+        entered: async_channel::Sender<()>,
+        open: async_channel::Receiver<()>,
+    }
+    impl GroupSystem for Held {
+        fn read(&self, pid: u32, grouped: bool) -> Members<'_> {
+            Box::pin(async move {
+                if grouped {
+                    let _ = self.entered.try_send(());
+                    let _ = self.open.recv().await;
+                }
+                NativeGroupSystem.read(pid, grouped).await
+            })
+        }
+        fn signal(&self, target: i32, signal: KillSignal) -> std::io::Result<()> {
+            NativeGroupSystem.signal(target, signal)
+        }
+    }
+    let (entered, cleaning) = async_channel::bounded(1);
+    let (release, open) = async_channel::bounded(1);
+    let pty = Pty::new(PathBuf::from("/tmp")).with_process_system(Arc::new(Held { entered, open }));
+    let owner = session("ses_pty_test");
+    let info = pty
+        .create(create("read x; exit 7", 4096), None)
+        .await
+        .unwrap();
+    pty.write(&info.id, &owner, 1, 1, Actor::Agent, "go\n")
+        .await
+        .unwrap();
+    ycoding_core::exec::timeout(Duration::from_secs(5), cleaning.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut removal = pin!(pty.remove(&info.id, &owner));
+    assert!(removal.as_mut().now_or_never().is_none());
+    let mut late = pin!(pty.write(&info.id, &owner, 1, 1, Actor::Agent, "late\n"));
+    assert!(late.as_mut().now_or_never().is_none());
+    let resize = pty::UpdateInput {
+        session_id: owner.clone(),
+        generation: PositiveInt::new(1).unwrap(),
+        expected_fence: PositiveInt::new(1).unwrap(),
+        actor: Actor::Agent,
+        title: None,
+        size: Some(Size {
+            rows: PositiveInt::new(31).unwrap(),
+            cols: PositiveInt::new(97).unwrap(),
+        }),
+    };
+    let _ = pty
+        .update(&info.id, resize)
+        .now_or_never()
+        .expect("a resize returns at once");
+    drop(release);
+    let late = ycoding_core::exec::timeout(Duration::from_secs(5), late)
+        .await
+        .expect("a write queued as the terminal exited waited forever");
+    assert_eq!(late.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    ycoding_core::exec::timeout(Duration::from_secs(5), removal)
+        .await
+        .expect("a removal queued as the terminal exited waited forever")
+        .unwrap();
+    pty.shutdown().await.unwrap();
+}

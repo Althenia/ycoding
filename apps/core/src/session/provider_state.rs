@@ -39,23 +39,23 @@ impl Service {
                 "Step settlement requires session.step.ended.1",
             ));
         }
-        self.client
-            .submit(move |tx| {
-                super::projector::append(tx, &event)?;
-                capture_in(
-                    tx,
-                    &event.aggregate_id,
-                    &provider,
-                    &model_id,
-                    &captures,
-                    event.created,
-                )?;
-                if let Some(state) = continuation {
-                    super::continuation::remember_in(tx, state, event.created)?;
-                }
-                Ok(())
-            })?
-            .await
+        let captures = std::sync::Arc::new(captures);
+        super::projector::closing_write(&self.client, move |tx| {
+            super::projector::append(tx, &event)?;
+            capture_in(
+                tx,
+                &event.aggregate_id,
+                &provider,
+                &model_id,
+                &captures,
+                event.created,
+            )?;
+            if let Some(state) = continuation.clone() {
+                super::continuation::remember_in(tx, state, event.created)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub async fn capture_provider_state(

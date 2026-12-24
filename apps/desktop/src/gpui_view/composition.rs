@@ -110,6 +110,13 @@ fn probe(id: String) -> Stateful<Div> {
         .debug_selector(move || id)
 }
 
+fn notice(id: String, role: Role, text: &str, ink: u32) -> Stateful<Div> {
+    probe(id)
+        .role(role)
+        .aria_label(safe_text(text))
+        .child(mono(text, ink))
+}
+
 fn sanitize_issue_path(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -780,10 +787,12 @@ impl Studio {
             }
         }
         if let Some(issue) = parsed.issue {
-            stack = stack.child(probe("model-ui-issue".into()).child(mono(
+            stack = stack.child(notice(
+                "model-ui-issue".into(),
+                Role::Status,
                 &format!("{issue} · original text retained"),
                 reply.palette.warning_ink,
-            )));
+            ));
         }
         Some(
             stack
@@ -851,16 +860,16 @@ impl Studio {
                             }))
                             .when_some(issue_detail, |stack, detail| {
                                 stack.child(
-                                    probe(format!("patch-issue-{key}"))
-                                        .role(Role::Status)
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(px(6.))
-                                        .bg(rgb(reply.palette.warning_tonal))
-                                        .child(mono(
-                                            &format!("{detail} · last valid view retained"),
-                                            reply.palette.warning_ink,
-                                        )),
+                                    notice(
+                                        format!("patch-issue-{key}"),
+                                        Role::Status,
+                                        &format!("{detail} · last valid view retained"),
+                                        reply.palette.warning_ink,
+                                    )
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(rgb(reply.palette.warning_tonal)),
                                 )
                             })
                             .children(comparison)
@@ -886,48 +895,49 @@ impl Studio {
                     let retry_key = format!("{id}-issue-{position}");
                     let retry_store = blocks.clone();
                     stack.child(
-                        probe(probe_id)
-                            .role(Role::Alert)
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(reply.palette.warning_graphic))
-                            .bg(rgb(reply.palette.warning_tonal))
-                            .child(mono(
-                                &format!("{detail} · original text retained"),
-                                reply.palette.warning_ink,
-                            ))
-                            .child(shell::text_action(
-                                action_button_with_context(
-                                    format!("retry-issue-{retry_key}"),
-                                    "Retry".to_owned(),
-                                    "Reload Session answer after failed UI update".to_owned(),
-                                    None,
-                                    Rc::new(move |cx| {
-                                        retry_store.retry_update(&retry_key);
-                                        cx.refresh_windows();
-                                    }),
-                                ),
-                                reply.palette,
-                            )),
+                        notice(
+                            probe_id,
+                            Role::Alert,
+                            &format!("{detail} · original text retained"),
+                            reply.palette.warning_ink,
+                        )
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(reply.palette.warning_graphic))
+                        .bg(rgb(reply.palette.warning_tonal))
+                        .child(shell::text_action(
+                            action_button_with_context(
+                                format!("retry-issue-{retry_key}"),
+                                "Retry".to_owned(),
+                                "Reload Session answer after failed UI update".to_owned(),
+                                None,
+                                Rc::new(move |cx| {
+                                    retry_store.retry_update(&retry_key);
+                                    cx.refresh_windows();
+                                }),
+                            ),
+                            reply.palette,
+                        )),
                     )
                 }
                 Segment::Pending => stack.child(
-                    probe(probe_id)
-                        .min_h(px(120.))
-                        .rounded(px(8.))
-                        .bg(rgb(reply.palette.recess))
-                        .p_3()
-                        .child(mono(
-                            "Composing an interactive view…",
-                            reply.palette.secondary_ink,
-                        )),
+                    notice(
+                        probe_id,
+                        Role::Status,
+                        "Composing an interactive view…",
+                        reply.palette.secondary_ink,
+                    )
+                    .min_h(px(120.))
+                    .rounded(px(8.))
+                    .bg(rgb(reply.palette.recess))
+                    .p_3(),
                 ),
             };
         }
@@ -951,6 +961,17 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_composition_notice_is_named_for_accessibility_by_its_full_text() {
+        use gpui::{Element as _, IntoElement as _};
+        let text = "Partial UI composition (fence) · original text retained";
+        let line = notice("issue".into(), Role::Alert, text, 0).into_element();
+        assert_eq!(line.a11y_role(), Some(Role::Alert));
+        let mut node = gpui::accesskit::Node::new(Role::Alert);
+        line.write_a11y_info(&mut node);
+        assert_eq!(node.label(), Some(text));
+    }
 
     #[test]
     fn issue_detail_keeps_safe_paths_and_drops_raw_json_fragments() {

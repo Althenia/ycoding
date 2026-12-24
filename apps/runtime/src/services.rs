@@ -21,10 +21,9 @@ use ycoding_core::ycoding_schema::{location, session};
 use ycoding_core::ycoding_store::Client;
 use ycoding_protocol::connection::Budgets;
 
-pub(crate) async fn off_core<I, T>(
-    resolver: &Arc<dyn Fn(&I) -> Result<T, String> + Send + Sync>,
-    input: &I,
-) -> Result<T, String>
+type Resolver<I, T> = Arc<dyn Fn(&I) -> Result<T, String> + Send + Sync>;
+
+pub(crate) async fn off_core<I, T>(resolver: &Resolver<I, T>, input: &I) -> Result<T, String>
 where
     I: Clone + Send + Sync + 'static,
     T: Send + 'static,

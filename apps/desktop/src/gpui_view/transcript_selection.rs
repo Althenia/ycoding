@@ -890,6 +890,31 @@ fn check_openable(path: &std::path::Path) -> Result<std::path::PathBuf, String> 
     Ok(canonical)
 }
 
+fn first_line_bounds(
+    layout: &TextLayout,
+    text: &str,
+    range: Range<usize>,
+) -> Option<Bounds<Pixels>> {
+    let second = range.start + text.get(range.start..)?.chars().next()?.len_utf8();
+    let start = layout.position_for_index(range.start)?;
+    let inside = layout.position_for_index(second)?;
+    let end = layout.position_for_index(range.end)?;
+    let left = if start.y == inside.y {
+        start.x
+    } else {
+        layout.bounds().left()
+    };
+    let right = if end.y == inside.y {
+        end.x
+    } else {
+        layout.bounds().right()
+    };
+    Some(Bounds::new(
+        gpui::point(left, inside.y),
+        gpui::size(right - left, layout.line_height()),
+    ))
+}
+
 pub(crate) fn open_link(ui: &TranscriptUi, target: &LinkTarget, cx: &mut App) {
     let (revision, session_id, directory, submit) = {
         let model = ui.model.borrow();
@@ -1082,29 +1107,64 @@ impl RenderOnce for TranscriptText {
                     .map(|(range, _)| (range.clone(), SharedString::from("JetBrains Mono"))),
             );
         let layout = text.layout().clone();
-        let keyboard_links = link_targets
-            .into_iter()
-            .map(|(id, focus, label, link)| {
-                let target = link.target.clone();
-                let ui = ui.clone();
-                div()
-                    .id(id)
-                    .absolute()
-                    .size(px(1.))
-                    .track_focus(&focus)
-                    .role(Role::Link)
-                    .aria_label(label)
-                    .on_key_down(move |event, _, cx| {
-                        if event.keystroke.key == "enter"
-                            && !event.is_held
-                            && event.keystroke.modifiers == gpui::Modifiers::default()
-                        {
-                            open_link(&ui, &target, cx);
-                            cx.stop_propagation();
-                        }
-                    })
-            })
-            .collect::<Vec<_>>();
+        let keyboard_links = {
+            let ui = ui.clone();
+            let layout = layout.clone();
+            let content = self.text.clone();
+            let targets = link_targets
+                .into_iter()
+                .map(|(id, focus, label, link)| {
+                    (id, focus, label, link.range.clone(), link.target.clone())
+                })
+                .collect::<Vec<_>>();
+            gpui::canvas(
+                move |_, window, cx| {
+                    targets
+                        .into_iter()
+                        .filter_map(|(id, focus, label, range, target)| {
+                            let bounds = first_line_bounds(&layout, &content, range)?;
+                            let ui = ui.clone();
+                            let (pressed_ui, pressed_target) = (ui.clone(), target.clone());
+                            let mut node = div()
+                                .id(id)
+                                .debug_selector(|| "transcript-link".into())
+                                .w(bounds.size.width)
+                                .h(bounds.size.height)
+                                .track_focus(&focus)
+                                .role(Role::Link)
+                                .aria_label(label)
+                                .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+                                    open_link(&pressed_ui, &pressed_target, cx);
+                                })
+                                .on_key_down(move |event, _, cx| {
+                                    if event.keystroke.key == "enter"
+                                        && !event.is_held
+                                        && event.keystroke.modifiers == gpui::Modifiers::default()
+                                    {
+                                        open_link(&ui, &target, cx);
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .into_any_element();
+                            node.prepaint_as_root(
+                                bounds.origin,
+                                bounds.size.map(gpui::AvailableSpace::Definite),
+                                window,
+                                cx,
+                            );
+                            Some(node)
+                        })
+                        .collect::<Vec<_>>()
+                },
+                |_, nodes, window, cx| {
+                    for mut node in nodes {
+                        node.paint(window, cx);
+                    }
+                },
+            )
+            .absolute()
+            .size_0()
+        };
         let links = self.links;
         let segment_text = self.text.clone();
         let registration = {
@@ -1163,7 +1223,7 @@ impl RenderOnce for TranscriptText {
             .child(text)
             .child(registration)
             .when(!scoped, |element| element.child(tracker(&ui)))
-            .children(keyboard_links)
+            .child(keyboard_links)
             .on_click({
                 let ui = ui.clone();
                 let link_at = link_at.clone();

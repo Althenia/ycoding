@@ -1140,7 +1140,7 @@ impl Desktop {
                 links = links.child(self.nav_row(
                     format!("access-nav-{id}"),
                     glyph,
-                    *label,
+                    label,
                     *id == current,
                     false,
                     Action::OpenScreen(*id),

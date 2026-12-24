@@ -96,6 +96,22 @@ impl Pty {
         );
     }
 
+    async fn until_drawn(&mut self) {
+        let mut bytes = [0; 8192];
+        while self.screen.screen().contents().trim().is_empty() {
+            match (&*self.master).read(&mut bytes) {
+                Ok(count) => {
+                    assert!(count > 0, "the terminal closed before drawing");
+                    self.screen.process(&bytes[..count]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.master.read_ready().await.unwrap();
+                }
+                Err(error) => panic!("could not read terminal: {error}"),
+            }
+        }
+    }
+
     async fn until(&mut self, text: &str) {
         self.until_matching(&format!("{text:?}"), |screen| {
             screen.contents().contains(text)
@@ -361,6 +377,7 @@ pub(super) async fn live_session_form(
             format!("--session={ROOT}"),
         ],
     );
+    pty.until_drawn().await;
     pty.until("Loading session…").await;
     snapshot_ready.wake();
     pty.until("Recover this saved").await;

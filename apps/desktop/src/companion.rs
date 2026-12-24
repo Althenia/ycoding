@@ -774,10 +774,7 @@ pub struct GuardrailDecision {
     pub created: Option<u64>,
     pub outcome: &'static str,
     pub decided_by: Option<GuardrailDecisionMaker>,
-    pub action: Option<String>,
     pub rules: Vec<String>,
-    pub scope: Option<String>,
-    pub resources: Vec<String>,
     pub session: Option<String>,
     pub request: Option<String>,
     pub authority: Option<String>,
@@ -788,6 +785,20 @@ pub struct GuardrailDecision {
 }
 
 impl GuardrailDecision {
+    pub fn heading(&self) -> String {
+        if self.rules.is_empty() {
+            "Rule unrecorded".into()
+        } else {
+            self.rules.join(", ")
+        }
+    }
+
+    pub fn scope_line(&self) -> Option<String> {
+        self.session
+            .as_ref()
+            .map(|session| format!("scope {session}"))
+    }
+
     pub fn decided_by_label(&self) -> &'static str {
         self.decided_by
             .map_or("Decision maker unrecorded", GuardrailDecisionMaker::label)
@@ -840,10 +851,7 @@ impl GuardrailHistory {
                             },
                             decided_by,
                             created: row["created"].as_u64(),
-                            action: recorded(&row["action"]),
                             rules: recorded_list(&row["ruleIDs"]),
-                            scope: recorded(&row["scope"]),
-                            resources: recorded_list(&row["resources"]),
                             session: recorded(&row["sessionID"]),
                             request: recorded(&row["requestID"]),
                             authority: recorded(&row["authority"]),
@@ -2144,9 +2152,6 @@ mod tests {
         assert_eq!(decisions[0].request.as_deref(), Some("grq_history"));
         assert_eq!(decisions[0].source_message.as_deref(), Some("msg_response"));
         assert_eq!(decisions[0].tool_call.as_deref(), Some("call_read"));
-        assert_eq!(decisions[0].action, None);
-        assert_eq!(decisions[0].scope, None);
-        assert!(decisions[0].resources.is_empty());
         assert_eq!(decisions[0].confidence, None);
         assert_eq!(decisions[1].outcome, "Rejected");
         assert_eq!(decisions[1].confidence, Some(0.9));
@@ -2165,6 +2170,37 @@ mod tests {
         assert_eq!(rows[0].outcome, "Expired · did not run");
         assert_eq!(rows[1].outcome, "Cancelled · did not run");
         assert_eq!(rows[2].outcome, "Decision unrecorded");
+    }
+
+    #[test]
+    fn a_decision_card_is_headed_by_its_recorded_rules_and_scoped_by_its_session() {
+        let history = GuardrailHistory::reported(&serde_json::json!({
+            "rootSessionID": "ses_root",
+            "profile": "standard",
+            "customRules": 0,
+            "approvals": 0,
+            "blocked": 0,
+            "counters": [],
+            "invalidFiles": [],
+            "decisions": [
+                {"sessionID": "ses_child", "created": 7, "requestID": "grq_model", "reply": "always",
+                 "decidedBy": "decision-model", "choice": "approve_all", "confidence": 0.9,
+                 "ruleIDs": ["standard.review.fixture", "custom.second"]},
+                {"created": 6, "requestID": "grq_plain", "reply": "once", "decidedBy": "manual"}
+            ]
+        }));
+        let rows = history.decisions.unwrap();
+        assert_eq!(
+            (rows[0].heading(), rows[0].scope_line()),
+            (
+                "standard.review.fixture, custom.second".to_owned(),
+                Some("scope ses_child".to_owned())
+            )
+        );
+        assert_eq!(
+            (rows[1].heading(), rows[1].scope_line()),
+            ("Rule unrecorded".to_owned(), None)
+        );
     }
 
     #[test]

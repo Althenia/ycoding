@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdtemp, mkdir, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { licenseSource, outputs, render, sources } from "../../../packages/cli/script/generate-extension-fonts"
+import { licenseSource, outputs, render, sources } from "../../../script/extension-fonts"
 
 const repository = path.resolve(import.meta.dir, "../../..")
 

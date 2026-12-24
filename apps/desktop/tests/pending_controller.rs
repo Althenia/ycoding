@@ -324,7 +324,7 @@ fn refusing_form(refusals: usize, lost: bool) -> (Arc<Script>, PendingAnswer) {
                 ),
                 "session.form.reply" | "session.form.cancel" => {
                     let refuse = left
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                             left.checked_sub(1)
                         })
                         .is_ok();

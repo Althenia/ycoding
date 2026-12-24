@@ -66,16 +66,22 @@ impl Stall {
         self.autonomy
             .record_stall(&self.owner, cause)
             .await
-            .map_err(|cause| error("goal.state", &cause.to_string()))?;
+            .map_err(|cause| match cause {
+                crate::session::autonomy::Error::Store(cause @ ycoding_store::Error::DiskFull) => {
+                    Error::from(cause)
+                }
+                cause => error("goal.state", &cause.to_string()),
+            })?;
         Ok(())
     }
 
     pub async fn resolve(&self, tool: Option<&str>) -> Result<(), Error> {
         if self.owner == self.session {
-            self.autonomy
-                .resolve_failure(&self.owner, tool)
-                .await
-                .map_err(|cause| error("goal.state", &cause.to_string()))?;
+            match self.autonomy.resolve_failure(&self.owner, tool).await {
+                Ok(_)
+                | Err(crate::session::autonomy::Error::Store(ycoding_store::Error::DiskFull)) => {}
+                Err(cause) => return Err(error("goal.state", &cause.to_string())),
+            }
         }
         Ok(())
     }

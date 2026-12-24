@@ -31,6 +31,7 @@ pub const BATCH_SIZE: usize = 128;
 pub const REBUILD_SLICE_PAGES: usize = 64;
 pub const REPORT_DEADLINE: Duration = Duration::from_secs(5);
 pub const MAINTENANCE_DEADLINE: Duration = Duration::from_secs(60);
+const PURGE_DEADLINE: Duration = Duration::from_secs(600);
 pub(super) const MAINTENANCE_SLICE_BUDGET: Duration = Duration::from_millis(2_500);
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 const WORKER_SHUTDOWN: Duration = Duration::from_secs(2);
@@ -836,7 +837,6 @@ struct Shared {
 enum Operation {
     Wake,
     Rebuild,
-    Purge,
     Report(Delivery, Vec<Query>),
     SnapshotReport(Delivery, Box<Snapshot>, &'static [&'static str], Vec<Query>),
     Fence(Delivery),
@@ -1488,8 +1488,17 @@ impl Handle {
                 (key, queued, producer, publication)
             };
             let current = publication.current(&self.0.store);
+            let mut interrupted = false;
             let result = if current {
+                let epoch = self.0.store.commit_epoch();
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| producer())) {
+                    Ok(Err(crate::Error::Domain {
+                        kind: "Usage.PreparedUnavailable",
+                        ..
+                    })) if self.0.store.commit_epoch() != epoch || !epoch.is_multiple_of(2) => {
+                        interrupted = true;
+                        None
+                    }
                     Ok(Ok(value)) => {
                         Some(value).filter(|value| value.revision == publication.revision)
                     }
@@ -1527,7 +1536,7 @@ impl Handle {
             else {
                 continue;
             };
-            if replaced {
+            if replaced || interrupted {
                 job.producer = Some(producer);
                 continue;
             }
@@ -1786,11 +1795,13 @@ impl Handle {
         .map(|_| ())
     }
     pub fn purge(&self) -> Result<(), Error> {
-        self.call(
-            |reply| Request::Operation(Operation::Purge, Some(reply)),
-            Cancellation::default(),
-        )
-        .map(|_| ())
+        let deadline = Instant::now() + PURGE_DEADLINE;
+        while self.maintain()? == Maintenance::Pending {
+            if Instant::now() >= deadline {
+                return Err(Error::Deadline);
+            }
+        }
+        Ok(())
     }
     pub fn maintain(&self) -> Result<Maintenance, Error> {
         self.call_with_deadline(
@@ -2098,6 +2109,62 @@ mod presentation_tests {
             presentations.class_count(PresentationClass::Custom, ""),
             CUSTOM_PRESENTATION_LIMIT
         );
+    }
+
+    #[test]
+    fn a_presentation_interrupted_by_a_commit_is_produced_again_instead_of_failing() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([74; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let handle = sample_handle(client.clone(), std::env::temp_dir());
+        let writer = client.clone();
+        let calls = AtomicUsize::new(0);
+        {
+            let mut state = handle.0.presentations.lock().unwrap();
+            state.replace(Some(sample_publication(&client, "rev-1", "one")));
+            state.pending.insert(
+                "local".into(),
+                PresentationJob {
+                    class: PresentationClass::Custom,
+                    queued: 1,
+                    producer: Some(Arc::new(move || {
+                        if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                            return Ok(sample_presentation("rev-1"));
+                        }
+                        writer
+                            .submit(|tx| {
+                                tx.put::<crate::resources::ShellTable>(&crate::resources::Shell {
+                                    id: "shl_between".into(),
+                                    session_id: None,
+                                    pid: 1,
+                                    process_started: None,
+                                    owner_pid: 1,
+                                    owner_started: "now".into(),
+                                    notice_pending: 0,
+                                    time_created: 1,
+                                    time_lost: None,
+                                    start_seq: -1,
+                                })
+                            })?
+                            .wait()?;
+                        Err(crate::Error::Domain {
+                            kind: "Usage.PreparedUnavailable",
+                            message: "Prepared Usage is unavailable",
+                        })
+                    })),
+                },
+            );
+        }
+        handle.drain_presentations(&AtomicUsize::new(0)).unwrap();
+        let state = handle.0.presentations.lock().unwrap();
+        assert!(state.ready["local"].value.is_some());
+        assert!(state.pending.is_empty());
+        drop(state);
+        store.shutdown().unwrap();
     }
 
     fn sample_handle(store: crate::Client, root: std::path::PathBuf) -> Handle {

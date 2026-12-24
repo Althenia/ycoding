@@ -217,6 +217,18 @@ struct Cached {
     released: Arc<Mutex<Instant>>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ReloadCause {
+    pub(crate) name: &'static str,
+    pub(crate) file: Option<PathBuf>,
+}
+
+impl ReloadCause {
+    pub(crate) fn new(name: &'static str) -> Self {
+        Self { name, file: None }
+    }
+}
+
 #[derive(Clone)]
 pub struct Locations(Arc<Inner>);
 
@@ -404,6 +416,15 @@ impl Pending {
 }
 
 impl ServiceSet {
+    fn retire(&self) {
+        if let Some(composed) = &self.production {
+            composed.stop_watch();
+        }
+        if let Some(prediction) = &self.prediction {
+            prediction.shutdown();
+        }
+    }
+
     pub(crate) fn pending(&self) -> Pending {
         Pending {
             permissions: self.permissions.clone(),
@@ -514,6 +535,9 @@ impl Locations {
             .extract_if(.., |(path, _), _| path == &directory)
             .map(|(_, cached)| cached.services)
             .collect::<Vec<_>>();
+        for services in &removed {
+            services.retire();
+        }
         let mut retired = self
             .0
             .retired
@@ -840,20 +864,44 @@ impl Locations {
     }
 
     pub fn reload(&self, info: &location::Info) -> Result<(), Failure> {
-        self.replace(info, Target::Acquired, true).map(drop)
+        self.reload_for(info, ReloadCause::new("requested"))
     }
 
-    // Replaces the generation only while `generation` is still current, so a retired
-    // generation's watcher cannot rebuild a Location it no longer owns.
+    pub(crate) fn reload_for(
+        &self,
+        info: &location::Info,
+        cause: ReloadCause,
+    ) -> Result<(), Failure> {
+        self.replace(info, Target::Acquired, true, cause).map(drop)
+    }
+
+    #[cfg(test)]
     pub(crate) fn reload_generation(
         &self,
         info: &location::Info,
         generation: u64,
     ) -> Result<bool, Failure> {
-        self.replace(info, Target::Generation(generation), false)
+        self.reload_changed_generation(info, generation, ReloadCause::new("requested"))
     }
 
-    fn replace(&self, info: &location::Info, target: Target, force: bool) -> Result<bool, Failure> {
+    // Replaces the generation only while `generation` is still current, so a retired
+    // generation's watcher cannot rebuild a Location it no longer owns.
+    pub(crate) fn reload_changed_generation(
+        &self,
+        info: &location::Info,
+        generation: u64,
+        cause: ReloadCause,
+    ) -> Result<bool, Failure> {
+        self.replace(info, Target::Generation(generation), false, cause)
+    }
+
+    fn replace(
+        &self,
+        info: &location::Info,
+        target: Target,
+        force: bool,
+        cause: ReloadCause,
+    ) -> Result<bool, Failure> {
         if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Failure::Unavailable("Location map is closed".into()));
         }
@@ -948,9 +996,7 @@ impl Locations {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), started);
-        if let Some(composed) = &old.production {
-            composed.stop_watch();
-        }
+        old.retire();
         self.0
             .retired
             .lock()
@@ -958,6 +1004,12 @@ impl Locations {
             .push(old);
         drop(cache);
         drop(initializing);
+        let file = cause
+            .file
+            .as_deref()
+            .map(|file| file.display().to_string())
+            .unwrap_or_else(|| "none".into());
+        tracing::info!(cause = cause.name, file = %file, "location reloaded");
         let reference = location::Ref {
             directory: info.directory.clone(),
             workspace_id: info.workspace_id.clone(),
@@ -2184,7 +2236,12 @@ impl Locations {
             .collect::<Vec<_>>();
         let mut failure = None;
         for info in current {
-            if let Err(error) = self.replace(&info, Target::Cached, false) {
+            if let Err(error) = self.replace(
+                &info,
+                Target::Cached,
+                false,
+                ReloadCause::new("credentials_changed"),
+            ) {
                 failure.get_or_insert(error);
             }
         }
@@ -2212,7 +2269,8 @@ impl Locations {
             for set in locations.current_sets() {
                 if set.production.is_some()
                     && !directory_removed(&set.info)
-                    && let Err(error) = locations.reload(&set.info)
+                    && let Err(error) =
+                        locations.reload_for(&set.info, ReloadCause::new("plugin_switch"))
                 {
                     failure.get_or_insert(error);
                 }
@@ -2725,6 +2783,7 @@ impl Locations {
         if let Some(removed) = removed {
             let mut sets = self.policy_sets(&removed.services.info);
             sets.push(removed.services.clone());
+            removed.services.retire();
             self.0
                 .retired
                 .lock()
@@ -2902,6 +2961,45 @@ fn unavailable(_: Error) -> Failure {
 
 fn unrepresentable() -> Failure {
     Failure::Unavailable("stored Location is not representable".into())
+}
+
+#[cfg(test)]
+impl Locations {
+    pub(crate) fn hold_boot(
+        &self,
+        info: &session::Info,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let locations = self.clone();
+        let directory = info.location.directory.as_lossless().clone();
+        let workspace = info
+            .location
+            .workspace_id
+            .as_ref()
+            .map(|id| id.as_lossless().clone());
+        let project = info.project_id.clone();
+        let held = std::thread::spawn(move || {
+            let mut in_time = false;
+            let booted = locations
+                .acquire(&directory, workspace.as_ref(), |directory| {
+                    started.send(()).unwrap();
+                    in_time = released
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .is_ok();
+                    Ok(Project {
+                        id: project,
+                        directory: directory.clone(),
+                    })
+                })
+                .is_ok();
+            booted && in_time
+        });
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        (release, held)
+    }
 }
 
 #[cfg(test)]

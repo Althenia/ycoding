@@ -4,12 +4,14 @@ use ycoding_schema::{
     ObjectDecoder, ObjectEncoder, event, session_event, session_message, session_pending,
 };
 use ycoding_store::{
-    Error, Write,
+    Client, Error, Write,
     session::{
         self as tables, ContextState, ContextStateTable, Document, Event, Message, MessageTable,
         NewEvent, Pending, PendingTable, Revision, RevisionTable, Session, SessionTable,
     },
 };
+
+const SPACE_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 #[error("{boundary}: no durable definition for {kind} (schema version {version})")]
@@ -80,10 +82,22 @@ fn decode_record(
 
 impl Service {
     pub async fn publish(&self, event: NewEvent) -> Result<Event, Error> {
+        if records_running_work(&event) {
+            return self.publish_closing(event).await;
+        }
         self.client.submit(move |tx| append(tx, &event))?.await
     }
 
+    pub(crate) async fn publish_closing(&self, event: NewEvent) -> Result<Event, Error> {
+        closing_write(&self.client, move |tx| append(tx, &event)).await
+    }
+
     pub(crate) fn enqueue(&self, event: NewEvent) -> Result<ycoding_store::Receipt<Event>, Error> {
+        if records_running_work(&event) {
+            return self
+                .client
+                .submit_closing_owned(move |tx| append(tx, &event));
+        }
         self.client
             .submit_owned(move |tx| append(tx, &event), |_| {})
     }
@@ -128,6 +142,48 @@ impl Service {
             .await?;
         super::info::from_row(&row)
     }
+}
+
+pub(crate) async fn closing_write<R, F>(client: &Client, operation: F) -> Result<R, Error>
+where
+    R: Send + 'static,
+    F: Fn(&mut Write<'_>) -> Result<R, Error> + Clone + Send + 'static,
+{
+    let mut waiting = None;
+    loop {
+        match client.submit_closing(operation.clone())?.await {
+            Err(Error::DiskFull) if !client.space_waits_stopped() => {
+                waiting.get_or_insert_with(|| client.space_wait());
+                crate::exec::sleep(SPACE_RETRY).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn records_running_work(event: &NewEvent) -> bool {
+    event
+        .type_
+        .as_str()
+        .and_then(|kind| kind.rsplit_once('.'))
+        .is_some_and(|(kind, _)| {
+            matches!(
+                kind,
+                "session.text.started"
+                    | "session.text.ended"
+                    | "session.reasoning.started"
+                    | "session.reasoning.ended"
+                    | "session.tool.input.started"
+                    | "session.tool.input.ended"
+                    | "session.tool.called"
+                    | "session.tool.success"
+                    | "session.tool.failed"
+                    | "session.step.failed"
+                    | "session.provider.request.recorded"
+                    | "session.execution.failed"
+                    | "session.execution.interrupted"
+            )
+        })
 }
 
 pub(crate) fn append(tx: &mut Write<'_>, event: &NewEvent) -> Result<Event, Error> {

@@ -204,6 +204,13 @@ impl History {
     }
 
     async fn redo(&self, snapshots: &GitSnapshots) {
+        self.try_redo(snapshots).await.unwrap();
+    }
+
+    async fn try_redo(
+        &self,
+        snapshots: &GitSnapshots,
+    ) -> Result<Option<session_revert::Revert>, Error> {
         let id = session::Id::new("ses_one").unwrap();
         revert::clear(
             &self.service,
@@ -212,7 +219,6 @@ impl History {
             60,
         )
         .await
-        .unwrap();
     }
 
     fn staged(&self) -> bool {
@@ -406,6 +412,581 @@ async fn without_a_repository_or_with_snapshots_off_undo_is_refused_with_the_rea
         assert!(!history.staged());
         assert_eq!(project.read("app.txt").as_deref(), Some("new\n"));
     }
+}
+
+const UNHELD: &str = "what is there now is not saved in a snapshot, so it was kept";
+
+fn unheld(names: &[&str]) -> String {
+    let entries = names
+        .iter()
+        .map(|name| format!(r#"{{"file":"{name}","reason":"{UNHELD}"}}"#))
+        .collect::<Vec<_>>();
+    format!("[{}]", entries.join(","))
+}
+
+fn large() -> String {
+    "\0u".repeat(3 * 512 * 1024)
+}
+
+#[compio::test]
+async fn a_created_file_the_user_added_to_and_then_ignored_is_kept_by_undo() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("app.txt", "old\n");
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        project.write(".env", "TOKEN=1\n");
+        project.write("app.txt", "new\n");
+    });
+    project.write(".env", "TOKEN=1\nUSER_SECRET=mine\n");
+    project.write(".gitignore", ".env\n");
+
+    let undone = history.undo(&snapshots).await;
+
+    assert_eq!(
+        project.read(".env").as_deref(),
+        Some("TOKEN=1\nUSER_SECRET=mine\n")
+    );
+    let revert = undone.unwrap();
+    assert_eq!(project.read("app.txt").as_deref(), Some("old\n"));
+    assert_eq!(restored(&revert), ["app.txt"]);
+    assert_eq!(not_restored(&revert), unheld(&[".env"]));
+}
+
+#[compio::test]
+async fn a_large_file_written_where_the_turn_deleted_one_is_kept_by_undo() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("app.txt", "old\n");
+    project.write("old.txt", "small\n");
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        fs::remove_file(project.path("old.txt")).unwrap();
+        project.write("app.txt", "new\n");
+    });
+    project.write("old.txt", &large());
+
+    let undone = history.undo(&snapshots).await;
+
+    assert!(project.read("old.txt") == Some(large()), "old.txt was lost");
+    let revert = undone.unwrap();
+    assert_eq!(project.read("app.txt").as_deref(), Some("old\n"));
+    assert_eq!(restored(&revert), ["app.txt"]);
+    assert_eq!(not_restored(&revert), unheld(&["old.txt"]));
+}
+
+#[compio::test]
+async fn a_large_file_written_after_undo_removed_one_is_kept_by_redo() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("app.txt", "old\n");
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        project.write("created.txt", "new\n");
+        project.write("app.txt", "new\n");
+    });
+    history.undo(&snapshots).await.unwrap();
+    project.write("created.txt", &large());
+
+    let redone = history.try_redo(&snapshots).await;
+
+    assert!(
+        project.read("created.txt") == Some(large()),
+        "created.txt was lost"
+    );
+    assert_eq!(
+        redone.unwrap_err().to_string(),
+        "Redo would overwrite later edits, so nothing was restored. Changed since Undo: created.txt"
+    );
+    assert_eq!(project.read("app.txt").as_deref(), Some("old\n"));
+    assert!(history.staged());
+    fs::remove_file(project.path("created.txt")).unwrap();
+    history.redo(&snapshots).await;
+    assert_eq!(project.read("created.txt").as_deref(), Some("new\n"));
+    assert_eq!(project.read("app.txt").as_deref(), Some("new\n"));
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn a_folder_or_link_standing_where_the_turn_had_a_file_is_left_as_it_is() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("app.txt", "old\n");
+    project.write("dir/gone.txt", "old\n");
+    project.write("old.txt", "old\n");
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        fs::remove_file(project.path("dir/gone.txt")).unwrap();
+        fs::remove_file(project.path("old.txt")).unwrap();
+        project.write("made.txt", "new\n");
+        project.write("app.txt", "new\n");
+    });
+    project.write("old.txt/mine.bin", &large());
+    fs::remove_file(project.path("made.txt")).unwrap();
+    project.write("made.txt/mine.txt", "mine\n");
+    project.write(".gitignore", "made.txt/\n");
+    let elsewhere = project.root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let _ = fs::remove_dir(project.path("dir"));
+    std::os::unix::fs::symlink(&elsewhere, project.path("dir")).unwrap();
+
+    let undone = history.undo(&snapshots).await;
+
+    assert!(
+        project.read("old.txt/mine.bin") == Some(large()),
+        "old.txt/mine.bin was lost"
+    );
+    assert_eq!(project.read("made.txt/mine.txt").as_deref(), Some("mine\n"));
+    assert_eq!(
+        fs::read_link(project.path("dir")).ok(),
+        Some(elsewhere.clone())
+    );
+    assert!(!elsewhere.join("gone.txt").exists());
+    let revert = undone.unwrap();
+    assert_eq!(project.read("app.txt").as_deref(), Some("old\n"));
+    assert_eq!(restored(&revert), ["app.txt"]);
+    assert_eq!(
+        not_restored(&revert),
+        unheld(&["dir/gone.txt", "made.txt", "old.txt"])
+    );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn saved_large_files_links_and_file_folder_swaps_are_still_undone_and_redone() {
+    let project = Project::new(Some("sha1"), true);
+    project.write(".gitattributes", "*.crlf text eol=crlf\n");
+    project.write("dos.crlf", "old\r\n");
+    project.write("large.bin", &large());
+    project.write("to_folder", "old\n");
+    project.write("to_file/a.txt", "old\n");
+    project.write("name[1].txt", "old\n");
+    project.write("name1.txt", "old\n");
+    std::os::unix::fs::symlink("name1.txt", project.path("link")).unwrap();
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        project.write("dos.crlf", "new\r\n");
+        project.write("large.bin", "new\n");
+        fs::remove_file(project.path("to_folder")).unwrap();
+        project.write("to_folder/b.txt", "new\n");
+        fs::remove_dir_all(project.path("to_file")).unwrap();
+        project.write("to_file", "new\n");
+        project.write("name[1].txt", "new\n");
+        fs::remove_file(project.path("link")).unwrap();
+        std::os::unix::fs::symlink("dos.crlf", project.path("link")).unwrap();
+    });
+    project.write("name1.txt", "mine\n");
+
+    let revert = history.undo(&snapshots).await.unwrap();
+
+    assert_eq!(not_restored(&revert), "[]");
+    assert_eq!(project.read("name1.txt").as_deref(), Some("mine\n"));
+    assert_eq!(project.read("name[1].txt").as_deref(), Some("old\n"));
+    assert_eq!(project.read("dos.crlf").as_deref(), Some("old\r\n"));
+    assert!(project.read("large.bin") == Some(large()));
+    assert_eq!(project.read("to_folder").as_deref(), Some("old\n"));
+    assert_eq!(project.read("to_file/a.txt").as_deref(), Some("old\n"));
+    assert_eq!(
+        fs::read_link(project.path("link")).ok(),
+        Some(PathBuf::from("name1.txt"))
+    );
+
+    history.redo(&snapshots).await;
+
+    assert_eq!(project.read("name1.txt").as_deref(), Some("mine\n"));
+    assert_eq!(project.read("name[1].txt").as_deref(), Some("new\n"));
+    assert_eq!(project.read("dos.crlf").as_deref(), Some("new\r\n"));
+    assert_eq!(project.read("large.bin").as_deref(), Some("new\n"));
+    assert_eq!(project.read("to_folder/b.txt").as_deref(), Some("new\n"));
+    assert_eq!(project.read("to_file").as_deref(), Some("new\n"));
+    assert_eq!(
+        fs::read_link(project.path("link")).ok(),
+        Some(PathBuf::from("dos.crlf"))
+    );
+}
+
+#[cfg(unix)]
+fn linked_folder(project: &Project) -> PathBuf {
+    let target = project.root.join("elsewhere");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("inside.txt"), "mine\n").unwrap();
+    fs::remove_dir_all(project.path("dir")).unwrap();
+    std::os::unix::fs::symlink(&target, project.path("dir")).unwrap();
+    target
+}
+
+#[cfg(unix)]
+fn assert_link_untouched(project: &Project, target: &std::path::Path) {
+    assert_eq!(
+        fs::read_link(project.path("dir")).ok().as_deref(),
+        Some(target)
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("inside.txt"))
+            .ok()
+            .as_deref(),
+        Some("mine\n")
+    );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn an_edited_file_whose_folder_became_a_link_is_left_alone_while_the_rest_is_undone_and_redone()
+ {
+    let project = Project::new(Some("sha1"), true);
+    project.write("app.txt", "old\n");
+    project.write("dir/inside.txt", "old\n");
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        project.write("dir/inside.txt", "new\n");
+        project.write("app.txt", "new\n");
+    });
+    let target = linked_folder(&project);
+
+    let revert = history.undo(&snapshots).await.unwrap();
+
+    assert_link_untouched(&project, &target);
+    assert_eq!(project.read("app.txt").as_deref(), Some("old\n"));
+    assert_eq!(restored(&revert), ["app.txt"]);
+    assert_eq!(
+        not_restored(&revert),
+        r#"[{"file":"dir/inside.txt","reason":"it was changed after the turn, so it was kept"}]"#
+    );
+
+    history.redo(&snapshots).await;
+
+    assert_link_untouched(&project, &target);
+    assert_eq!(project.read("app.txt").as_deref(), Some("new\n"));
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn redo_names_a_file_whose_folder_became_a_link_after_undo_and_writes_nothing() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("app.txt", "old\n");
+    project.write("dir/inside.txt", "old\n");
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        project.write("dir/inside.txt", "new\n");
+        project.write("app.txt", "new\n");
+    });
+    history.undo(&snapshots).await.unwrap();
+    let target = linked_folder(&project);
+
+    let redone = history.try_redo(&snapshots).await;
+
+    assert_link_untouched(&project, &target);
+    assert_eq!(project.read("app.txt").as_deref(), Some("old\n"));
+    assert_eq!(
+        redone.unwrap_err().to_string(),
+        "Redo would overwrite later edits, so nothing was restored. Changed since Undo: dir/inside.txt"
+    );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn undoing_a_link_the_turn_turned_into_a_folder_deletes_nothing_through_the_link() {
+    let project = Project::new(Some("sha1"), true);
+    let target = project.root.join("elsewhere");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("new.txt"), "mine\n").unwrap();
+    std::os::unix::fs::symlink(&target, project.path("shared")).unwrap();
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        fs::remove_file(project.path("shared")).unwrap();
+        project.write("shared/new.txt", "new\n");
+    });
+
+    let undone = history.undo(&snapshots).await;
+
+    assert_eq!(
+        fs::read_to_string(target.join("new.txt")).ok().as_deref(),
+        Some("mine\n")
+    );
+    assert_eq!(not_restored(&undone.unwrap()), "[]");
+    assert_eq!(
+        fs::read_link(project.path("shared")).ok(),
+        Some(target.clone())
+    );
+
+    history.redo(&snapshots).await;
+
+    assert_eq!(project.read("shared/new.txt").as_deref(), Some("new\n"));
+    assert!(!project.path("shared").is_symlink());
+    assert_eq!(
+        fs::read_to_string(target.join("new.txt")).ok().as_deref(),
+        Some("mine\n")
+    );
+}
+
+#[cfg(unix)]
+fn replace_folder_with_link(project: &Project) -> PathBuf {
+    let target = project.root.join("outside");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("small.txt"), "mine small\n").unwrap();
+    fs::write(target.join("big.bin"), "mine big\n").unwrap();
+    fs::remove_dir_all(project.path("dir")).unwrap();
+    std::os::unix::fs::symlink(&target, project.path("dir")).unwrap();
+    target
+}
+
+#[cfg(unix)]
+fn assert_outside_untouched(target: &std::path::Path) {
+    let mut names = fs::read_dir(target)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["big.bin", "small.txt"]);
+    assert_eq!(
+        fs::read_to_string(target.join("small.txt")).ok().as_deref(),
+        Some("mine small\n")
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("big.bin")).ok().as_deref(),
+        Some("mine big\n")
+    );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn undo_brings_back_a_folder_the_turn_replaced_with_a_link_and_redo_puts_the_link_back() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("dir/small.txt", "old\n");
+    project.write("dir/big.bin", &large());
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    let mut target = PathBuf::new();
+    history.turn(&snapshots, "shell", &[], || {
+        target = replace_folder_with_link(&project);
+    });
+
+    let revert = history.undo(&snapshots).await.unwrap();
+
+    assert_outside_untouched(&target);
+    assert!(!project.path("dir").is_symlink());
+    assert_eq!(project.read("dir/small.txt").as_deref(), Some("old\n"));
+    assert!(project.read("dir/big.bin") == Some(large()), "dir/big.bin");
+    assert_eq!(not_restored(&revert), "[]");
+
+    history.redo(&snapshots).await;
+
+    assert_outside_untouched(&target);
+    assert_eq!(fs::read_link(project.path("dir")).ok(), Some(target));
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn undo_names_the_large_file_it_never_saved_when_the_turn_replaced_its_folder_with_a_link() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("app.txt", "old\n");
+    project.commit();
+    let snapshots = project.snapshots();
+    snapshots.capture().unwrap();
+    project.write("dir/small.txt", "old\n");
+    project.write("dir/big.bin", &large());
+    project.commit();
+    let mut history = History::new();
+    let mut target = PathBuf::new();
+    history.turn(&snapshots, "shell", &[], || {
+        target = replace_folder_with_link(&project);
+    });
+
+    let revert = history.undo(&snapshots).await.unwrap();
+
+    assert_outside_untouched(&target);
+    assert!(!project.path("dir").is_symlink());
+    assert_eq!(project.read("dir/small.txt").as_deref(), Some("old\n"));
+    assert_eq!(project.read("dir/big.bin"), None);
+    assert_eq!(
+        not_restored(&revert),
+        r#"[{"file":"dir/big.bin","reason":"it was too large to save (over 2 MiB) and is no longer there, so it cannot be brought back"}]"#
+    );
+
+    history.redo(&snapshots).await;
+
+    assert_outside_untouched(&target);
+    assert_eq!(fs::read_link(project.path("dir")).ok(), Some(target));
+}
+
+#[compio::test]
+async fn undo_names_a_large_file_the_turn_deleted_that_was_never_saved() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("app.txt", "old\n");
+    project.commit();
+    project.write("big.bin", &"o".repeat(3 * 1024 * 1024));
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        fs::remove_file(project.path("big.bin")).unwrap();
+    });
+
+    let revert = history.undo(&snapshots).await.unwrap();
+
+    assert_eq!(project.read("big.bin"), None);
+    assert_eq!(
+        not_restored(&revert),
+        r#"[{"file":"big.bin","reason":"it was too large to save (over 2 MiB) and is no longer there, so it cannot be brought back"}]"#
+    );
+}
+
+#[compio::test]
+async fn undo_does_not_name_a_large_file_the_user_deleted_before_the_turn() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("app.txt", "old\n");
+    project.commit();
+    project.write("big.bin", &"o".repeat(3 * 1024 * 1024));
+    let snapshots = project.snapshots();
+    snapshots.capture().unwrap();
+    fs::remove_file(project.path("big.bin")).unwrap();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        project.write("app.txt", "new\n");
+    });
+
+    let revert = history.undo(&snapshots).await.unwrap();
+
+    assert_eq!(project.read("app.txt").as_deref(), Some("old\n"));
+    assert_eq!(not_restored(&revert), "[]");
+}
+
+#[compio::test]
+async fn undo_does_not_name_a_large_file_the_turn_itself_made_and_removed() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("app.txt", "old\n");
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        project.write("made.bin", &"o".repeat(3 * 1024 * 1024));
+        project.write("app.txt", "new\n");
+    });
+    history.turn(&snapshots, "shell", &[], || {
+        fs::remove_file(project.path("made.bin")).unwrap();
+    });
+
+    let revert = history.undo(&snapshots).await.unwrap();
+
+    assert_eq!(project.read("app.txt").as_deref(), Some("old\n"));
+    assert_eq!(not_restored(&revert), "[]");
+}
+
+#[compio::test]
+async fn a_snapshot_with_a_file_left_out_is_the_same_twice_and_listed_where_released_builds_look() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("app.txt", "old\n");
+    project.commit();
+    project.write("big.bin", &"o".repeat(3 * 1024 * 1024));
+    let snapshots = project.snapshots();
+
+    let first = snapshots.capture().unwrap();
+    let second = snapshots.capture().unwrap();
+
+    assert_eq!(first, second);
+    let list = snapshot_directory(
+        &project.root.join("data"),
+        "prj_one",
+        &fs::canonicalize(project.root.join("project")).unwrap(),
+    )
+    .join("ycoding-unsaved")
+    .join(first.as_lossless().to_utf8().unwrap());
+    assert_eq!(fs::read_to_string(list).ok().as_deref(), Some("big.bin"));
+}
+
+#[cfg(unix)]
+fn snapshot_git(project: &Project, args: &[&str]) -> (bool, String) {
+    let worktree = fs::canonicalize(project.root.join("project")).unwrap();
+    let directory = snapshot_directory(&project.root.join("data"), "prj_one", &worktree);
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(directory)
+        .arg("--work-tree")
+        .arg(&worktree)
+        .args(args)
+        .current_dir(worktree)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+#[cfg(unix)]
+fn staged_snapshot(revert: &session_revert::Revert) -> String {
+    revert
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .as_lossless()
+        .to_utf8()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn a_folder_the_turn_replaced_with_a_link_is_recorded_so_that_older_builds_refuse_it() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("dir/small.txt", "old\n");
+    project.write("dir/big.bin", "old\n");
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    let mut target = PathBuf::new();
+    history.turn(&snapshots, "shell", &[], || {
+        target = replace_folder_with_link(&project);
+    });
+
+    assert_eq!(snapshots.capture(), snapshots.capture());
+    assert_eq!(
+        snapshot_git(&project, &["ls-files"]).1,
+        "dir/big.bin\ndir/small.txt\n"
+    );
+    assert!(!snapshot_git(&project, &["add", "--all", "--", "dir/small.txt"]).0);
+
+    let revert = history.undo(&snapshots).await.unwrap();
+
+    assert_outside_untouched(&target);
+    let tree = format!("{}^{{tree}}", staged_snapshot(&revert));
+    assert!(!snapshot_git(&project, &["cat-file", "-e", &tree]).0);
+
+    history.redo(&snapshots).await;
+
+    assert_outside_untouched(&target);
+    assert_eq!(fs::read_link(project.path("dir")).ok(), Some(target));
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn an_ordinary_undo_keeps_a_snapshot_that_older_builds_can_read() {
+    let project = Project::new(Some("sha1"), true);
+    project.write("dir/small.txt", "old\n");
+    project.commit();
+    let snapshots = project.snapshots();
+    let mut history = History::new();
+    history.turn(&snapshots, "shell", &[], || {
+        project.write("dir/small.txt", "new\n");
+        project.write("dir/more.txt", "new\n");
+    });
+
+    let revert = history.undo(&snapshots).await.unwrap();
+
+    let tree = format!("{}^{{tree}}", staged_snapshot(&revert));
+    assert!(snapshot_git(&project, &["cat-file", "-e", &tree]).0);
+    assert_eq!(snapshot_git(&project, &["ls-files"]).1, "dir/small.txt\n");
 }
 
 const FORMAT_CHILD: &str = "YCODING_UNDO_DEFAULT_FORMAT";

@@ -17,6 +17,8 @@ const DENIALS: [&str; 4] = [
     "rejected permission",
 ];
 const UNSTARTED: &str = "was not started again";
+const HIDDEN: &str = "<hidden>";
+const SCRUBBED_CHARS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -94,10 +96,120 @@ pub(super) fn secretless(text: &str) -> bool {
     excerpt(text) == text
 }
 
+fn words(command: &str) -> Vec<(usize, &str)> {
+    let mut words = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut depth = 0_usize;
+    let mut characters = command.char_indices();
+    while let Some((at, character)) = characters.next() {
+        if character == '\\' && quote != Some('\'') {
+            if characters.next().is_some_and(|(_, next)| next != '\n') {
+                start.get_or_insert(at);
+            }
+            continue;
+        }
+        if quote.is_some() {
+            quote = quote.filter(|open| *open != character);
+            continue;
+        }
+        let separates = depth == 0
+            && (matches!(character, ';' | '&' | '|' | '\n' | ')')
+                || character == '(' && start.is_none());
+        if separates || depth == 0 && character.is_whitespace() {
+            if let Some(from) = start.take() {
+                words.push((from, &command[from..at]));
+            }
+            if separates {
+                words.push((at, &command[at..=at]));
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => quote = Some(character),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        start.get_or_insert(at);
+    }
+    words.extend(start.map(|from| (from, &command[from..])));
+    words
+}
+
+fn separator(word: &str) -> bool {
+    matches!(word, ";" | "&" | "|" | "\n" | "(" | ")")
+}
+
+fn assignment(word: &str) -> Option<&str> {
+    let (name, value) = word.split_once('=')?;
+    let name = name.strip_suffix('+').unwrap_or(name);
+    (name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+        && name
+            .chars()
+            .all(|part| part.is_ascii_alphanumeric() || part == '_'))
+    .then_some(value)
+}
+
+fn takes_argument(option: &str) -> bool {
+    matches!(option, "-u" | "-C" | "--unset" | "--chdir")
+}
+
+fn environment(command: &str) -> Vec<(usize, &str)> {
+    let mut values = Vec::new();
+    let mut leading = true;
+    let mut skip = false;
+    for (at, word) in words(command) {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        match assignment(word).filter(|_| leading) {
+            Some("") => {}
+            Some(value) => values.push((at + word.len() - value.len(), value)),
+            None => {
+                skip = leading && takes_argument(word);
+                leading = separator(word)
+                    || leading
+                        && (word.starts_with('-')
+                            || matches!(
+                                word,
+                                "env"
+                                    | "export"
+                                    | "sudo"
+                                    | "time"
+                                    | "then"
+                                    | "do"
+                                    | "else"
+                                    | "{"
+                                    | "!"
+                            ));
+            }
+        }
+    }
+    values
+}
+
+fn without_values(command: &str) -> String {
+    let mut shown = String::new();
+    let mut copied = 0;
+    for (at, value) in environment(command) {
+        shown.push_str(&command[copied..at]);
+        shown.push_str(HIDDEN);
+        copied = at + value.len();
+    }
+    shown.push_str(&command[copied..]);
+    shown
+}
+
 fn input_text(input: &JsonObject) -> String {
-    excerpt(&stringify_json(&redact_value(&JsonValue::Object(
-        input.clone(),
-    ))))
+    let mut input = input.clone();
+    if let Some(command) = field(&input, "command") {
+        input.insert(
+            "command".into(),
+            JsonValue::String(without_values(&command).into()),
+        );
+    }
+    excerpt(&stringify_json(&redact_value(&JsonValue::Object(input))))
 }
 
 fn field(input: &JsonObject, key: &str) -> Option<String> {
@@ -160,13 +272,30 @@ fn denied(text: &str) -> bool {
     DENIALS.iter().any(|denial| text.contains(denial))
 }
 
-fn program(command: &str) -> &str {
-    let command = command
-        .trim_start()
-        .strip_prefix("cd ")
-        .and_then(|rest| rest.split_once("&&"))
-        .map_or(command, |(_, rest)| rest);
-    command.split_whitespace().next().unwrap_or_default()
+fn program(command: &str) -> Option<&str> {
+    let mut words = words(command).into_iter().map(|(_, word)| word).peekable();
+    let mut prefixed = false;
+    while let Some(word) = words.next() {
+        match word {
+            "env" | "export"
+                if words
+                    .peek()
+                    .is_some_and(|next| next.starts_with('-') || assignment(next).is_some()) =>
+            {
+                prefixed = true;
+            }
+            "cd" if words.clone().any(|next| next == "&") => {
+                words.by_ref().find(|next| *next == "&");
+            }
+            _ if prefixed && takes_argument(word) => {
+                words.next();
+            }
+            _ if prefixed && word.starts_with('-') => {}
+            _ if separator(word) || assignment(word).is_some() => {}
+            _ => return Some(word),
+        }
+    }
+    None
 }
 
 fn related(failed: &Call, later: &Call) -> bool {
@@ -180,16 +309,26 @@ fn related(failed: &Call, later: &Call) -> bool {
         field(&failed.input, "command"),
         field(&later.input, "command"),
     ) {
-        (Some(failed), Some(later)) => program(&failed) == program(&later),
+        (Some(failed), Some(later)) => {
+            program(&failed).is_some_and(|name| program(&later) == Some(name))
+        }
         _ => true,
     }
 }
 
 fn failed_call(kind: Kind, call: &Call) -> Trigger {
+    let command = field(&call.input, "command").unwrap_or_default();
     let (text, error) = call
         .failure
         .as_ref()
-        .map(|(text, error)| (excerpt(text), Some(error.clone())))
+        .map(|(text, error)| {
+            let shown = environment(&command)
+                .into_iter()
+                .map(|(_, value)| value.trim_matches(['\'', '"']))
+                .filter(|value| value.chars().count() >= SCRUBBED_CHARS)
+                .fold(text.clone(), |text, value| text.replace(value, HIDDEN));
+            (excerpt(&shown), Some(error.clone()))
+        })
         .unwrap_or_default();
     Trigger {
         tool: Some(call.tool.clone()),

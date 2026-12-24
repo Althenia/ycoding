@@ -1,5 +1,5 @@
 use super::{Error, schema, v6, wire};
-use crate::exec::{TaskHandle, timeout, timeout_at};
+use crate::exec::{Drained, TaskHandle, timeout, timeout_at};
 use crate::{
     platform::process,
     tools::{
@@ -474,6 +474,25 @@ impl Default for Options {
     }
 }
 type RequestItem = (Request, Option<maitake_sync::semaphore::OwnedPermit>);
+impl From<mpsc::Receiver<RequestItem>> for Drained<RequestItem> {
+    fn from(queue: mpsc::Receiver<RequestItem>) -> Self {
+        Drained::settling(queue, reject_queued)
+    }
+}
+fn reject_queued((request, _permit): RequestItem) {
+    match request {
+        Request::Execute { reply, .. } => {
+            let _ = reply.send(Err(Error::Stopped.into()));
+        }
+        Request::Transform { reply, .. } => {
+            let _ = reply.send(Err(Error::Stopped));
+        }
+        Request::Provider { reply, .. } => {
+            let _ = reply.send(Err(Error::Stopped));
+        }
+        _ => (),
+    }
+}
 const REQUEST_CAPACITY: usize = 32;
 #[derive(Default)]
 struct RegisteredTools {
@@ -1197,6 +1216,7 @@ impl Extension {
         launch: &Launch,
         deadline: Instant,
     ) -> Result<Self, Error> {
+        let receiver = Drained::from(receiver);
         let registered = {
             let tools = owner.tools(&receiver, deadline).fuse();
             let cancelled = launch.cancellation.cancelled().fuse();
@@ -2660,7 +2680,8 @@ impl Owner {
         self.send(v6::host_frame::Body::Cancel(v6::Cancel { call }))
             .await
     }
-    async fn run(&mut self, receiver: mpsc::Receiver<RequestItem>) {
+    async fn run(&mut self, receiver: impl Into<Drained<RequestItem>>) {
+        let receiver = receiver.into();
         let mut stopping = None;
         let terminal = loop {
             if stopping.is_some() && self.active.is_empty() && self.transforms.is_empty() {
@@ -3163,20 +3184,6 @@ impl Owner {
             }
         };
         self.finish(terminal).await;
-        while let Ok((request, _permit)) = receiver.try_recv() {
-            match request {
-                Request::Execute { reply, .. } => {
-                    let _ = reply.send(Err(Error::Stopped.into()));
-                }
-                Request::Transform { reply, .. } => {
-                    let _ = reply.send(Err(Error::Stopped));
-                }
-                Request::Provider { reply, .. } => {
-                    let _ = reply.send(Err(Error::Stopped));
-                }
-                _ => (),
-            }
-        }
     }
     async fn receive(&mut self, frame: v6::ChildFrame) -> Result<(), Error> {
         match frame.body.ok_or(Error::Protocol)? {
@@ -3561,6 +3568,168 @@ mod tests {
         session::{EventTable, NewEvent},
     };
 
+    fn shared(
+        store: &Store,
+        sender: mpsc::Sender<RequestItem>,
+        families: Vec<FamilyGrant>,
+        host: Host,
+    ) -> Shared {
+        let publisher: Publisher = Arc::new(|_| Ok(()));
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new(|id| id.cloned().map(|id| (id, Vec::new()))),
+        };
+        let permissions = Permissions::new(
+            authority.clone(),
+            ycoding_schema::project_id::ProjectId::new("prj_ext").unwrap(),
+            publisher.clone(),
+        );
+        let policy = Arc::new(LeafPolicy {
+            permissions,
+            guardrails: Guardrails::new(
+                authority,
+                Settings {
+                    workdir: "/extension".into(),
+                    custom: Arc::new(Vec::new),
+                    enabled: false,
+                    limits: Limits::default(),
+                },
+                publisher,
+            ),
+        });
+        Shared {
+            sender,
+            sender_budget: Arc::new(maitake_sync::Semaphore::new(REQUEST_CAPACITY)),
+            accepting: AtomicBool::new(false),
+            next: AtomicU64::new(1),
+            diagnostics: Mutex::new(VecDeque::new()),
+            control: None,
+            pid: std::process::id(),
+            closed: watch::channel(false).0,
+            task: maitake_sync::Mutex::new(None),
+            families,
+            host,
+            policy,
+            subscriptions: Mutex::new(BTreeMap::new()),
+            pending_events: Mutex::new(BTreeSet::new()),
+            trusted: true,
+            parent: false,
+            parent_handle: None,
+            parent_services: Default::default(),
+            extra_declarations: Default::default(),
+            extra_domains: Default::default(),
+            registered_tools: Default::default(),
+            setup: watch::channel(None).0,
+            setup_started: AtomicBool::new(false),
+            integration_transforms: Default::default(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[compio::test]
+    async fn requests_queued_as_the_supervisor_gives_up_are_answered() {
+        let store = Store::disposable(
+            StoreOptions::core(),
+            native::catalog(DatabaseKind::Core),
+            Metadata::new([42; 16], 1),
+        )
+        .unwrap();
+        let mut silent = process::spawn(process::Command::new("/bin/sleep", ["30"]))
+            .await
+            .unwrap();
+        let (sender, receiver) = mpsc::unbounded();
+        let mut owner = Owner {
+            process: None,
+            parent: None,
+            output: silent.take_output(),
+            decoder: wire::Decoder::default(),
+            frames: VecDeque::new(),
+            shared: Arc::new(shared(&store, sender.clone(), Vec::new(), Host::default())),
+            generation: "ext_queued".into(),
+            options: Options::default(),
+            setup_deadline: None,
+            registration: None,
+            active: BTreeMap::new(),
+            seen: BTreeSet::new(),
+            transforms: BTreeMap::new(),
+            hooks: Vec::new(),
+            event_credits: BTreeMap::new(),
+            host_calls: BTreeMap::new(),
+            host_requests: BTreeSet::new(),
+            auth: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            auth_registration: None,
+            plugin_calls: BTreeMap::new(),
+            last_plugin_request: 0,
+            last_host_request: 0,
+            seen_order: VecDeque::new(),
+            resolves: BTreeMap::new(),
+            languages: BTreeMap::new(),
+            registry: None,
+            configuration: Configuration {
+                identity: "queued".into(),
+                executable: "/bin/sleep".into(),
+                args: Vec::new(),
+                directory: "/tmp".into(),
+                grants: Vec::new(),
+                families: Vec::new(),
+                registration_order: 0,
+            },
+            extra_tools: BTreeMap::new(),
+            extra_auth: Vec::new(),
+        };
+        let (running, dispatched) = oneshot::channel();
+        owner.transforms.insert(
+            1,
+            ActiveTransform {
+                call: v6::Call::default(),
+                stage: 0,
+                revision: 0,
+                context: None,
+                reply: running,
+                deadline: Instant::now() + Duration::from_secs(60),
+                cancellation: None,
+            },
+        );
+        let (execute, executed) = oneshot::channel();
+        let (transform, transformed) = oneshot::channel();
+        let (provider, provided) = oneshot::channel();
+        for request in [
+            Request::Stop,
+            Request::Execute {
+                execute: Box::default(),
+                context: Context::new("ses_queued", "test", "msg_queued", "call_queued").unwrap(),
+                reply: execute,
+            },
+            Request::Transform {
+                transform: Box::default(),
+                context: None,
+                reply: transform,
+            },
+            Request::Provider {
+                id: 2,
+                attempt: v6::ProviderAttempt::default(),
+                reply: provider,
+            },
+        ] {
+            sender.try_send((request, None)).ok().unwrap();
+        }
+        owner.run(receiver).await;
+        let executed = timeout(Duration::from_secs(5), executed)
+            .await
+            .expect("a tool call queued as the supervisor gave up waited forever");
+        assert!(matches!(executed, Ok(Err(failed)) if failed.error == Error::Stopped));
+        let transformed = timeout(Duration::from_secs(5), transformed)
+            .await
+            .expect("a transform queued as the supervisor gave up waited forever");
+        assert!(matches!(transformed, Ok(Err(Error::Stopped))));
+        let provided = timeout(Duration::from_secs(5), provided)
+            .await
+            .expect("a provider call queued as the supervisor gave up waited forever");
+        assert!(matches!(provided, Ok(Err(Error::Stopped))));
+        assert!(matches!(dispatched.await, Ok(Err(Error::UnknownOutcome))));
+    }
+
     #[compio::test]
     async fn extension_session_create_emits_bound_scope() {
         let store = Store::disposable(
@@ -3612,47 +3781,17 @@ mod tests {
             })
             .await
             .unwrap();
-        let publisher: Publisher = Arc::new(|_| Ok(()));
-        let authority = Authority {
-            store: store.client(),
-            agents: Arc::new(|id| id.cloned().map(|id| (id, Vec::new()))),
-        };
-        let permissions = Permissions::new(
-            authority.clone(),
-            ycoding_schema::project_id::ProjectId::new("prj_ext").unwrap(),
-            publisher.clone(),
-        );
-        let policy = Arc::new(LeafPolicy {
-            permissions: permissions.clone(),
-            guardrails: Guardrails::new(
-                authority,
-                Settings {
-                    workdir: "/extension".into(),
-                    custom: Arc::new(Vec::new),
-                    enabled: false,
-                    limits: Limits::default(),
-                },
-                publisher,
-            ),
-        });
         let (sender, _receiver) = mpsc::unbounded();
-        let shared = Shared {
+        let shared = shared(
+            &store,
             sender,
-            sender_budget: Arc::new(maitake_sync::Semaphore::new(REQUEST_CAPACITY)),
-            accepting: AtomicBool::new(false),
-            next: AtomicU64::new(1),
-            diagnostics: Mutex::new(VecDeque::new()),
-            control: None,
-            pid: std::process::id(),
-            closed: watch::channel(false).0,
-            task: maitake_sync::Mutex::new(None),
-            families: vec![FamilyGrant {
+            vec![FamilyGrant {
                 family: v6::CapabilityFamily::Session,
                 scopes: vec!["create".into()],
                 action: "extension.session".into(),
                 resources: vec!["create".into()],
             }],
-            host: Host {
+            Host {
                 sessions: Some(SessionHost {
                     store: sessions,
                     location,
@@ -3660,20 +3799,7 @@ mod tests {
                 }),
                 ..Host::default()
             },
-            policy,
-            subscriptions: Mutex::new(BTreeMap::new()),
-            pending_events: Mutex::new(BTreeSet::new()),
-            trusted: true,
-            parent: false,
-            parent_handle: None,
-            parent_services: Default::default(),
-            extra_declarations: Default::default(),
-            extra_domains: Default::default(),
-            registered_tools: Default::default(),
-            setup: watch::channel(None).0,
-            setup_started: AtomicBool::new(false),
-            integration_transforms: Default::default(),
-        };
+        );
         super::super::session::create(
             &shared,
             None,

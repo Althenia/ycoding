@@ -1955,6 +1955,30 @@ pub(crate) struct Explore {
 enum PartHit {
     Part(usize),
     Ask,
+    Drawing,
+}
+
+impl Explore {
+    pub(crate) fn camera_at_drawing(&self, row: usize) -> Option<(i16, i16)> {
+        self.hits
+            .borrow()
+            .iter()
+            .any(|(at, hit)| *at == row && matches!(hit, PartHit::Drawing))
+            .then_some((self.yaw_deg, self.pitch_deg))
+    }
+
+    pub(crate) fn orbit(&mut self, (yaw, pitch): (i16, i16), columns: i16, rows: i16) {
+        let yaw = yaw
+            .saturating_add(columns.saturating_mul(3))
+            .rem_euclid(360);
+        let pitch = pitch.saturating_add(rows.saturating_mul(5)).clamp(-80, 80);
+        if (yaw, pitch) == (self.yaw_deg, self.pitch_deg) {
+            return;
+        }
+        self.yaw_deg = yaw;
+        self.pitch_deg = pitch;
+        self.notice = Some(format!("Camera yaw {yaw}° · pitch {pitch}°"));
+    }
 }
 
 pub(crate) enum Outcome {
@@ -2148,6 +2172,8 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
                         .unwrap_or_default();
                     ask_prompt = Some(format!("About {}{part_note}: ", block.spec.title));
                     Outcome::Close
+                } else if matches!(clicked, Some((PartHit::Drawing, _))) {
+                    Outcome::Stay
                 } else {
                     let out = explore.key(&block, key, &commands, session.clone());
                     if commands.contains(&"dialog.answer.save")
@@ -3105,7 +3131,11 @@ impl Explore {
             let scene_height = if self.expanded { 14 } else { 8 };
             for (row, overlay) in scene_plot_rows(scene, &camera, braille, 52, scene_height, kitty)
             {
-                rows.push(Row::text(&format!("  {row}"), TEXT, false).overlay(overlay));
+                rows.push(
+                    Row::text(&format!("  {row}"), TEXT, false)
+                        .overlay(overlay)
+                        .hit(PartHit::Drawing),
+                );
             }
             heading(&mut rows, "PARTS");
             if let Some(isolated) = &self.isolated {
@@ -4274,6 +4304,51 @@ mod tests {
         assert!(joined.contains("Scoped MCP output"), "{joined}");
         assert!(joined.contains("42"), "{joined}");
         assert!(!joined.contains('\x1b'), "{joined:?}");
+    }
+
+    #[test]
+    fn dragging_the_drawing_turns_the_assembly_and_a_plain_click_changes_nothing() {
+        let size = (120, 90);
+        let mut app = test_app("ses_drone", "m_drone", SECOND_ASSEMBLY, false);
+        assert!(open(&mut app));
+        let row = render_explore(&app)
+            .lines()
+            .position(|line| line.contains("Yaw 30° · Pitch 20°"))
+            .unwrap()
+            + 4;
+        let untouched = render_explore(&app);
+        app.press(Key::MouseDown { row, col: 20 }, size);
+        app.press(Key::Click { row, col: 20 }, size);
+        assert_eq!(render_explore(&app), untouched);
+        app.press(Key::MouseDown { row, col: 20 }, size);
+        app.press(Key::MouseDrag { row, col: 20 }, size);
+        app.press(Key::Click { row, col: 20 }, size);
+        assert_eq!(render_explore(&app), untouched);
+        app.press(Key::MouseDown { row, col: 20 }, size);
+        app.press(Key::MouseDrag { row, col: 40 }, size);
+        app.press(Key::Click { row, col: 40 }, size);
+        assert!(render_explore(&app).contains("Yaw 90° · Pitch 20°"));
+        app.press(Key::MouseDown { row, col: 40 }, size);
+        app.press(
+            Key::MouseDrag {
+                row: row + 2,
+                col: 40,
+            },
+            size,
+        );
+        app.press(
+            Key::Click {
+                row: row + 2,
+                col: 40,
+            },
+            size,
+        );
+        let turned = render_explore(&app);
+        assert!(turned.contains("Yaw 90° · Pitch 30°"));
+        assert!(turned.contains("Camera yaw 90° · pitch 30°"));
+        app.press(Key::MouseDown { row, col: 20 }, size);
+        app.press(Key::Click { row, col: 20 }, size);
+        assert_eq!(render_explore(&app), turned);
     }
 
     #[test]

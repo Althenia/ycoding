@@ -143,28 +143,27 @@ async fn execute(
         outcome = work.fuse() => outcome,
         error = heartbeat.fuse() => Outcome::Store(error),
     };
-    match outcome {
+    let settled = match outcome {
         Outcome::Ended => Ok(()),
         Outcome::Store(error) => Err(error),
-        Outcome::Failed(code) => {
-            let current = store.compaction_job(&id)?;
-            if current
-                .as_ref()
-                .is_some_and(|job| matches!(job.status.as_str(), Some("ended" | "failed")))
-            {
-                return Ok(());
-            }
-            store
-                .compaction_fail(FailInput {
-                    id,
-                    owner: Some(owner.to_string()),
-                    code,
-                    now: clock.now(),
-                })
-                .await?;
-            Ok(())
-        }
-    }
+        Outcome::Failed(code) => store
+            .compaction_fail(FailInput {
+                id: id.clone(),
+                owner: Some(owner.to_string()),
+                code,
+                now: clock.now(),
+            })
+            .await
+            .map(drop),
+    };
+    let Err(error) = settled else {
+        return Ok(());
+    };
+    let held = store.compaction_job(&id)?.is_some_and(|job| {
+        job.status.as_str() == Some("running")
+            && job.lease_owner.as_ref().and_then(|value| value.as_str()) == Some(owner)
+    });
+    if held { Err(error) } else { Ok(()) }
 }
 
 async fn activate(

@@ -31,7 +31,7 @@ const LOCK_PID_MAX_BYTES: u64 = 64;
 const MAX_ENTRIES: usize = 4096;
 const MAX_PATH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
-const PASS_TIME: Duration = Duration::from_secs(3);
+pub(super) const PASS_TIME: Duration = Duration::from_secs(3);
 const SETTLEMENT_TIME: Duration = Duration::from_secs(10);
 
 pub(super) struct Pass {
@@ -43,9 +43,9 @@ pub(super) struct Pass {
 }
 
 impl Pass {
-    pub(super) fn new(cancel: CancellationToken) -> Self {
+    pub(super) fn new(cancel: CancellationToken, time: Duration) -> Self {
         Self {
-            deadline: Instant::now() + PASS_TIME,
+            deadline: Instant::now() + time,
             cancel,
             entries_left: Cell::new(MAX_ENTRIES),
             bytes_left: Cell::new(MAX_PATH_BYTES),
@@ -1598,7 +1598,7 @@ pub(super) fn prune_worktrees(
         let (rows, leases): (Vec<_>, Vec<_>) = stale_copy_rows.into_iter().unzip();
         let guard = client.clone();
         let (settled, _leases) = client
-            .submit_background(move |tx| {
+            .submit_reclaim(move |tx| {
                 if !guard.versions_current(&versions) {
                     return Ok((Vec::new(), leases));
                 }

@@ -18,6 +18,7 @@ pub struct ShortcutEditor {
     file: PathBuf,
     overrides: Overrides,
     action: &'static str,
+    chosen: bool,
     error: Option<String>,
     notice: Option<&'static str>,
     recording: bool,
@@ -30,6 +31,7 @@ impl ShortcutEditor {
             file,
             overrides,
             action: keyboard::keyboard_actions()[0].id,
+            chosen: false,
             error: None,
             notice: None,
             recording: false,
@@ -88,7 +90,7 @@ impl ShortcutEditor {
                 id: item.id,
                 label: item.label,
                 chords: chords(&self.overrides, item.id, mac),
-                selected: item.id == self.action,
+                selected: self.chosen && item.id == self.action,
             })
             .collect()
     }
@@ -101,6 +103,7 @@ impl ShortcutEditor {
             return false;
         };
         self.action = item.id;
+        self.chosen = true;
         self.error = None;
         true
     }
@@ -259,7 +262,7 @@ mod tests {
         );
         assert_eq!(
             (rows[0].id, rows[0].label, rows[0].selected),
-            ("palette", "Commands", true)
+            ("palette", "Commands", false)
         );
         let new = rows.iter().find(|row| row.id == "new").unwrap();
         assert_eq!(

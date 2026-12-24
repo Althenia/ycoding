@@ -229,6 +229,7 @@ type Pending = {
   readonly supervised: boolean
   readonly deadline?: number
   readonly timeoutOutcome: () => RemoteRequestOutcome
+  readonly unreadableOutcome: RemoteRequestOutcome
   readonly expire: (repump?: boolean) => void
   readonly bulk?: { readonly path: string; readonly controller: AbortController } & (
     { readonly kind: "http"; readonly fetch: BulkFetch } | { readonly kind: "moq" }
@@ -923,6 +924,10 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             status: "unknown",
             error: { code: "outcome_unknown", message: "The request did not settle" },
           })
+          continue
+        }
+        if (decision.status === "unreadable") {
+          entry.resolve(entry.unreadableOutcome)
           continue
         }
         if (!decision.payload) throw new Error("Missing typed result")
@@ -2193,6 +2198,9 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         operation,
         deadline,
         timeoutOutcome,
+        unreadableOutcome: mutation
+          ? { status: "unknown", error: { code: "outcome_unknown", message: "The device's reply could not be read. Check the current state before repeating it." } }
+          : { status: "failed", error: { code: "invalid_message", message: "The device's reply could not be read. Try again." } },
         expire,
         admission,
         supervised,
@@ -2511,6 +2519,7 @@ function presentationView(item: Presentation): NoticePresentationView {
 function failureCode(type: string, kind?: string): RemoteError["code"] {
   // Operations without ServiceUnavailableError encode backend failures as InvalidRequestError.
   if (type === "ycoding.v5.InvalidRequestError" && kind === "unavailable") return "service_unavailable"
+  if (type === "ycoding.v5.InvalidRequestError" && kind === "disk-full") return "disk_full"
   if (
     [
       "ycoding.v5.SessionNotFoundError",

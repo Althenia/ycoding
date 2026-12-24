@@ -195,6 +195,7 @@ impl NativeClient {
         actor
             .get_or_insert_with(|| {
                 let (sender, receiver) = async_channel::unbounded();
+                let receiver = crate::exec::Drained::new(receiver);
                 let task = crate::exec::spawn_local(async move {
                     let mut service = Service::default();
                     while let Ok(command) = receiver.recv().await {

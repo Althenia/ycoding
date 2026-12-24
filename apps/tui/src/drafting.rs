@@ -559,9 +559,14 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 dialog::Outcome::Close => app.drafting.dialog = None,
                 dialog::Outcome::Submit(index) => {
                     let id = field(&list[index], "id").unwrap_or_default().to_owned();
+                    let sigil = if list[index]["slash"] == true {
+                        '/'
+                    } else {
+                        '$'
+                    };
                     app.drafting.dialog = None;
                     app.draft.clear();
-                    app.draft.insert(&format!("/{id} "));
+                    app.draft.insert(&format!("{sigil}{id} "));
                 }
                 dialog::Outcome::None => {}
             }
@@ -3139,6 +3144,20 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_skill_is_written_the_way_the_prompt_invokes_it() {
+        for (slash, written) in [(true, "/review "), (false, "$review ")] {
+            let mut app = app();
+            typed(&mut app, "/skills", SIZE);
+            enter(&mut app, SIZE);
+            let mut list = skills();
+            list[0]["slash"] = json!(slash);
+            apply(&mut app, Outcome::Skills(Ok(list)));
+            app.drafting_key(Key::Enter, SIZE);
+            assert_eq!(app.draft.text(), written);
+        }
+    }
+
+    #[test]
     fn skills_dialog_retains_its_behavior_when_centered() {
         let mut failures = Vec::new();
         for size in [SIZE, (80, 24)] {
@@ -3160,7 +3179,7 @@ mod tests {
         apply(&mut app, Outcome::Skills(Ok(skills())));
         app.drafting_key(Key::Down, SIZE);
         app.drafting_key(Key::Enter, SIZE);
-        assert_eq!(app.draft.text(), "/release ");
+        assert_eq!(app.draft.text(), "$release ");
         failures.extend(check("skills-selected", &app, SIZE));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }

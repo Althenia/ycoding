@@ -3208,3 +3208,78 @@ fn an_open_artifact_is_drawn_once() {
     assert!(scene.has("inline-artifact-viewer"));
     assert!(!scene.has("artifact-drawer-close"));
 }
+
+fn screen_probes(scene: &str) -> BTreeMap<String, [f32; 4]> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let output = std::env::temp_dir().join(format!(
+        "ycoding-gpui-screen-{}-{scene}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&output);
+    let result = Command::new(fixture())
+        .arg("--offscreen")
+        .arg(scene)
+        .arg(&output)
+        .arg("1363x1600")
+        .output()
+        .expect("run the visual_scene fixture");
+    assert!(
+        result.status.success(),
+        "{scene} failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let manifest = fs::read_dir(&output)
+        .expect("fixture output directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .expect("scene manifest");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(manifest).expect("read manifest")).expect("manifest");
+    let _ = fs::remove_dir_all(&output);
+    serde_json::from_value(manifest["geometry"].take()).expect("drawn probes")
+}
+
+#[test]
+fn provider_page_has_one_search_one_list_and_the_listed_provider_form() {
+    let connected = screen_probes("screen-102-connected");
+    let search = connected["provider-search"];
+    let filter = connected["management-provider-filter-Connected"];
+    assert!(
+        search[1] + search[3] <= filter[1],
+        "a second search box is drawn below the filter"
+    );
+    assert!(connected.contains_key("refresh-providers"));
+    assert!(connected.contains_key("management-provider-openai"));
+    for unconnected in [
+        "provider-registry",
+        "provider-openrouter",
+        "management-provider-openrouter",
+    ] {
+        assert!(
+            !connected.contains_key(unconnected),
+            "{unconnected} ignores the filter"
+        );
+    }
+
+    let picked = screen_probes("screen-102-picked");
+    assert!(
+        picked.contains_key("provider-key"),
+        "the listed provider's form"
+    );
+    assert!(!picked.contains_key("provider-registry"));
+
+    let none = screen_probes("screen-102-none");
+    assert!(
+        !none.contains_key("provider-registry"),
+        "a second empty list"
+    );
+    assert!(!none.contains_key("management-provider-openai"));
+    assert!(none.contains_key("refresh-providers"));
+    assert!(none.contains_key("custom-provider"));
+}

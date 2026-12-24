@@ -391,7 +391,7 @@ struct Desktop {
     account: account::State,
     system_opener: Option<FocusHandle>,
     system_close_focus: FocusHandle,
-    settings_service_focus: [FocusHandle; 2],
+    settings_service_focus: FocusHandle,
     remote_poll: std::time::Instant,
     request: Option<requests::RequestEditor>,
     collapsed_decision: Option<RequestKey>,
@@ -656,7 +656,9 @@ struct QueuedAnswerDrafts {
     pending: Vec<PendingAnswerDraft>,
     handled_stale: std::collections::HashSet<String>,
     deferred: HashMap<String, std::collections::VecDeque<(PendingAnswerDraft, String)>>,
-    session_notices: HashMap<String, String>,
+    session_notices: HashMap<Option<String>, String>,
+    new_chats: std::collections::HashSet<String>,
+    returned: HashMap<Option<String>, String>,
 }
 
 impl QueuedAnswerDrafts {
@@ -664,6 +666,9 @@ impl QueuedAnswerDrafts {
         self.pending
             .retain(|item| item.message_id != draft.message_id);
         self.pending.push(draft);
+        if self.pending.len() > 256 {
+            self.pending.remove(0);
+        }
     }
 
     #[cfg(test)]
@@ -688,7 +693,7 @@ impl QueuedAnswerDrafts {
         self.handled_stale.len()
     }
 
-    fn take_session_notice(&mut self, session_id: &str) -> Option<String> {
+    fn take_session_notice(&mut self, session_id: &Option<String>) -> Option<String> {
         self.session_notices.remove(session_id)
     }
 
@@ -741,14 +746,60 @@ impl QueuedAnswerDrafts {
             if !self.handled_stale.insert(stale.ids.message_id.clone()) {
                 continue;
             }
+            let refused = stale.reason != view::STALE_ANSWER;
             let Some(position) = self.pending.iter().position(|item| {
-                item.session_id == stale.ids.session_id
-                    && item.message_id == stale.ids.message_id
-                    && (stale.targets.is_empty() || item.targets == stale.targets)
+                item.message_id == stale.ids.message_id
+                    && (refused
+                        || (item.session_id == stale.ids.session_id
+                            && (stale.targets.is_empty() || item.targets == stale.targets)))
             }) else {
                 continue;
             };
             let saved = self.pending.remove(position);
+            if refused {
+                let owner =
+                    (!stale.ids.session_id.is_empty()).then(|| stale.ids.session_id.clone());
+                let new_chat = self.new_chats.remove(&stale.ids.message_id);
+                let shown = drafts.owner == owner;
+                let typed_before_the_session = (new_chat && owner.is_some())
+                    .then(|| drafts.parked.remove(&None))
+                    .flatten();
+                let target = if shown {
+                    &mut *active
+                } else {
+                    &mut drafts.parked.entry(owner.clone()).or_default().0
+                };
+                if let Some((typed, _)) = typed_before_the_session {
+                    *target = typed.followed_by(std::mem::take(target));
+                }
+                let after = self
+                    .returned
+                    .get(&owner)
+                    .filter(|earlier| target.text().starts_with(earlier.as_str()))
+                    .map_or(0, String::len);
+                let end = target.restore_refused(saved.draft, after);
+                self.returned
+                    .insert(owner.clone(), target.text()[..end].to_owned());
+                let caret = (target.text().encode_utf16().count(), 0);
+                gpui_view::intelligent::restore_stale_asks(
+                    transcript_ui,
+                    &saved.session_id,
+                    saved.asks,
+                    saved.bindings,
+                    None,
+                );
+                if shown {
+                    *marks = caret;
+                    outcome.restored_active = true;
+                    outcome.notice = Some(stale.reason.clone());
+                } else {
+                    if let Some((_, parked_marks)) = drafts.parked.get_mut(&owner) {
+                        *parked_marks = caret;
+                    }
+                    self.session_notices.insert(owner, stale.reason.clone());
+                }
+                continue;
+            }
             if drafts.owner.as_deref() == Some(saved.session_id.as_str()) {
                 active_stale_notice = Some(stale.reason.clone());
             }
@@ -774,6 +825,7 @@ impl QueuedAnswerDrafts {
                     &saved.session_id,
                     saved.asks,
                     saved.bindings,
+                    Some(view::STALE_ANSWER),
                 );
                 outcome.restored_active = true;
                 outcome.notice = Some(reason);
@@ -811,11 +863,15 @@ impl QueuedAnswerDrafts {
                     &saved.session_id,
                     saved.asks,
                     saved.bindings,
+                    Some(view::STALE_ANSWER),
                 );
-                self.session_notices.insert(saved.session_id, reason);
+                self.session_notices.insert(Some(saved.session_id), reason);
             }
         }
         self.deferred.retain(|_, queue| !queue.is_empty());
+        let pending = &self.pending;
+        self.new_chats
+            .retain(|id| pending.iter().any(|item| &item.message_id == id));
         outcome
     }
 }
@@ -1150,7 +1206,7 @@ impl Desktop {
             account: account::State::default(),
             system_opener: None,
             system_close_focus: cx.focus_handle(),
-            settings_service_focus: [cx.focus_handle(), cx.focus_handle()],
+            settings_service_focus: cx.focus_handle(),
             remote_poll: std::time::Instant::now(),
             request: None,
             collapsed_decision: None,
@@ -1713,8 +1769,9 @@ impl Desktop {
         let mut marks = (self.caret, self.selection);
         let changed_owner = self.drafts.sync(&mut self.draft, &self.state, &mut marks);
         if changed_owner
-            && let Some(session_id) = self.state.chat.selected_session.as_deref()
-            && let Some(notice) = self.queued_answer_drafts.take_session_notice(session_id)
+            && let Some(notice) = self
+                .queued_answer_drafts
+                .take_session_notice(&self.state.chat.selected_session)
         {
             self.notice = Some(notice);
         }
@@ -2503,7 +2560,7 @@ impl Desktop {
                 }
                 Err(error) => {
                     return div()
-                        .id("input-attachment-error")
+                        .id(format!("input-attachment-error-{id}"))
                         .role(Role::Alert)
                         .child(error)
                         .into_any_element();
@@ -3561,10 +3618,7 @@ impl Desktop {
                 if opening {
                     self.system_opener = match (self.state.page, tab) {
                         (Page::Settings, management::Tab::Providers) => {
-                            Some(self.settings_service_focus[0].clone())
-                        }
-                        (Page::Settings, management::Tab::Mcp) => {
-                            Some(self.settings_service_focus[1].clone())
+                            Some(self.settings_service_focus.clone())
                         }
                         _ => window.focused(cx),
                     };
@@ -4055,19 +4109,25 @@ impl Desktop {
             if !self.write(intent) {
                 return;
             }
+            if let Some((session_id, message_id, targets)) = &sent {
+                let answers = had_asks && !targets.is_empty();
+                if new_chat {
+                    self.queued_answer_drafts
+                        .new_chats
+                        .insert(message_id.clone());
+                }
+                self.queued_answer_drafts.record(PendingAnswerDraft {
+                    session_id: session_id.clone(),
+                    message_id: message_id.clone(),
+                    draft: original_draft,
+                    asks: if answers { saved_asks } else { Vec::new() },
+                    bindings: if answers { saved_bindings } else { Vec::new() },
+                    targets: targets.clone(),
+                });
+            }
             if had_asks {
                 match &sent {
-                    Some((session_id, message_id, targets)) => {
-                        if !targets.is_empty() {
-                            self.queued_answer_drafts.record(PendingAnswerDraft {
-                                session_id: session_id.clone(),
-                                message_id: message_id.clone(),
-                                draft: original_draft,
-                                asks: saved_asks,
-                                bindings: saved_bindings,
-                                targets: targets.clone(),
-                            });
-                        }
+                    Some((_, message_id, _)) => {
                         gpui_view::intelligent::record_submission(&self.transcript_ui, message_id)
                     }
                     None => gpui_view::intelligent::store(&self.transcript_ui).clear_asks(),
@@ -6487,6 +6547,124 @@ fn field_hint(id: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    const REFUSED: &str =
+        "Not sent: less than 256 MB free on this disk. Free some space, then send again.";
+
+    fn refused_fixture(shown: &str) -> (State, DraftSlots, gpui_view::TranscriptUi) {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 3,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some(shown.into());
+        let drafts = DraftSlots {
+            owner: Some(shown.into()),
+            ..DraftSlots::default()
+        };
+        (state, drafts, gpui_view::TranscriptUi::default())
+    }
+
+    fn record_sent(queued: &mut QueuedAnswerDrafts, message_id: &str, draft: DraftEditor) {
+        queued.record(PendingAnswerDraft {
+            session_id: "ses_one".into(),
+            message_id: message_id.into(),
+            draft,
+            asks: Vec::new(),
+            bindings: Vec::new(),
+            targets: Vec::new(),
+        });
+    }
+
+    fn refuse(state: &mut State, message_id: &str) {
+        state.stale_sends.push(ui::StaleSend {
+            ids: ui::DraftIds {
+                session_id: "ses_one".into(),
+                message_id: message_id.into(),
+            },
+            targets: Vec::new(),
+            reason: REFUSED.into(),
+        });
+    }
+
+    fn typed(text: &str) -> DraftEditor {
+        let mut draft = DraftEditor::default();
+        draft.edit(text.into());
+        draft
+    }
+
+    #[test]
+    fn a_refused_prompt_returns_ahead_of_newer_text_and_keeps_both_attachments() {
+        let (mut state, mut drafts, transcript_ui) = refused_fixture("ses_one");
+        let mut queued = QueuedAnswerDrafts::default();
+        let mut sent = typed("look ");
+        sent.paste_image(std::sync::Arc::from([1u8].as_slice()), 5, 0)
+            .unwrap();
+        record_sent(&mut queued, "msg_1", sent);
+        let mut draft = typed("and ");
+        draft
+            .paste_image(std::sync::Arc::from([2u8].as_slice()), 4, 0)
+            .unwrap();
+        let mut marks = (0, 0);
+        refuse(&mut state, "msg_1");
+
+        let outcome = queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+
+        assert_eq!(draft.text(), "look [Image 1] \n\nand [Image 2] ");
+        assert_eq!(
+            draft
+                .images()
+                .iter()
+                .map(|image| (image.marker.as_str(), image.png[0]))
+                .collect::<Vec<_>>(),
+            [("[Image 1]", 1), ("[Image 2]", 2)]
+        );
+        assert_eq!(outcome.notice.as_deref(), Some(REFUSED));
+        assert!(outcome.restored_active);
+
+        queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert_eq!(draft.text(), "look [Image 1] \n\nand [Image 2] ");
+    }
+
+    #[test]
+    fn prompts_refused_one_after_another_keep_their_send_order_above_newer_text() {
+        let (mut state, mut drafts, transcript_ui) = refused_fixture("ses_one");
+        let mut queued = QueuedAnswerDrafts::default();
+        record_sent(&mut queued, "msg_1", typed("first"));
+        record_sent(&mut queued, "msg_2", typed("second"));
+        let mut draft = typed("newer");
+        let mut marks = (0, 0);
+
+        refuse(&mut state, "msg_1");
+        queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert_eq!(draft.text(), "first\n\nnewer");
+        refuse(&mut state, "msg_2");
+        queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert_eq!(draft.text(), "first\n\nsecond\n\nnewer");
+    }
+
+    #[test]
+    fn a_prompt_refused_for_another_session_joins_that_sessions_draft() {
+        let (mut state, mut drafts, transcript_ui) = refused_fixture("ses_other");
+        let mut queued = QueuedAnswerDrafts::default();
+        record_sent(&mut queued, "msg_1", typed("refused"));
+        drafts
+            .parked
+            .insert(Some("ses_one".into()), (typed("newer"), (0, 0)));
+        let mut draft = typed("unrelated");
+        let mut marks = (0, 0);
+        refuse(&mut state, "msg_1");
+
+        let outcome = queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+
+        assert_eq!(draft.text(), "unrelated");
+        assert!(outcome.notice.is_none());
+        assert_eq!(
+            drafts.parked[&Some("ses_one".to_owned())].0.text(),
+            "refused\n\nnewer"
+        );
+    }
+
     #[test]
     fn an_empty_management_search_field_names_what_it_searches() {
         assert_eq!(field_hint("management-plugin-search"), "Search plugins");
@@ -7183,7 +7361,9 @@ mod tests {
         assert_eq!(draft.text(), "Original queued prompt");
         assert_eq!(store.asks().len(), 1);
         assert_eq!(
-            queued.take_session_notice("ses_one").as_deref(),
+            queued
+                .take_session_notice(&Some("ses_one".into()))
+                .as_deref(),
             Some(view::STALE_ANSWER)
         );
     }

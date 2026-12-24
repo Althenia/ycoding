@@ -3297,8 +3297,8 @@ service server_incident {
       roles: LOCAL_CLIENT
       roles: REMOTE_CLIENT
       roles: RELAY
-      role_scopes: { role: REMOTE_CLIENT scopes: SESSION }
-      role_scopes: { role: RELAY scopes: SESSION }
+      role_scopes: { role: REMOTE_CLIENT scopes: SESSION scopes: MACHINE }
+      role_scopes: { role: RELAY scopes: SESSION scopes: MACHINE }
       scope: LOCATION
       mutation: MUTATION
       settlement: COMPLETED
@@ -3316,8 +3316,8 @@ service server_incident {
       roles: LOCAL_CLIENT
       roles: REMOTE_CLIENT
       roles: RELAY
-      role_scopes: { role: REMOTE_CLIENT scopes: SESSION }
-      role_scopes: { role: RELAY scopes: SESSION }
+      role_scopes: { role: REMOTE_CLIENT scopes: SESSION scopes: MACHINE }
+      role_scopes: { role: RELAY scopes: SESSION scopes: MACHINE }
       scope: LOCATION
       mutation: READ
       settlement: COMPLETED

@@ -360,6 +360,70 @@ mod tests {
     }
 
     #[compio::test]
+    async fn isolation_incident_report_waits_out_a_commit_that_is_still_running() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([67; 16], 1),
+        )
+        .unwrap();
+        let service = Service::new(store.client());
+        service.reports.ready().await.unwrap();
+        let hold = || {
+            let (entered, started) = std::sync::mpsc::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let receipt = store
+                .submit(move |_| {
+                    let _ = entered.send(());
+                    let _ = held.recv_timeout(Duration::from_secs(10));
+                    Ok(())
+                })
+                .unwrap();
+            (started, release, receipt)
+        };
+        let (idle, resume, first) = hold();
+        idle.recv().unwrap();
+        let written = store
+            .submit(|tx| {
+                tx.put::<ycoding_store::resources::ShellTable>(&ycoding_store::resources::Shell {
+                    id: "shl_held".into(),
+                    session_id: None,
+                    pid: 1,
+                    process_started: None,
+                    owner_pid: 1,
+                    owner_started: "now".into(),
+                    notice_pending: 0,
+                    time_created: 1,
+                    time_lost: None,
+                    start_seq: -1,
+                })
+            })
+            .unwrap();
+        let (committing, release, last) = hold();
+        resume.send(()).unwrap();
+        committing.recv().unwrap();
+        let mut report = std::pin::pin!(service.report(ReportInput {
+            group: ycoding_schema::model_incident::Group("agent".into()),
+            from: Some(1),
+            to: Some(4),
+            offset: None,
+            limit: None,
+        }));
+        let early =
+            crate::exec::timeout_at(Instant::now() + Duration::from_millis(300), report.as_mut())
+                .await;
+        release.send(()).unwrap();
+        first.await.unwrap();
+        written.await.unwrap();
+        last.await.unwrap();
+        assert!(
+            early.is_err(),
+            "the report failed while a commit was running: {early:?}"
+        );
+        assert_eq!(report.await.unwrap().groups.get(), 0);
+    }
+
+    #[compio::test]
     async fn isolation_incident_deep_all_time_page_does_not_copy_the_ranking() {
         let store = Store::disposable(
             Options::core(),

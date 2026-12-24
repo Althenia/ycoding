@@ -890,7 +890,11 @@ export function TimelineView(props: {
   })
   const visible = createDocumentVisibility()
   const live = () => timelineLive({ visible: visible(), running: graph.running, waiting: props.pending !== undefined })
-  createEffect(on(() => props.inspection && props.selectedKey, id => {
+  const revealed = createMemo(() => {
+    const id = props.inspection && props.selectedKey
+    return id && graph.nodes.some(node => node.key === id) ? id : undefined
+  })
+  createEffect(on(revealed, id => {
     if (!id) return
     setFollowing(false)
     const reveal = () => {

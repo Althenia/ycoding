@@ -468,3 +468,11 @@ export function deviceLine(device: RemoteDeviceInfo, activeDeviceID: string | un
   const presence = device.online ? "Online" : device.lastSeenAt === undefined ? "Offline · never seen" : `Offline · last seen ${new Date(device.lastSeenAt).toLocaleString()}`
   return device.id === activeDeviceID ? `Selected machine · ${presence}` : presence
 }
+
+export function interactionWatched(view: {
+  readonly conversationShown: boolean
+  readonly settingsPageID: number | undefined
+  readonly sessionSelected: boolean
+}) {
+  return view.sessionSelected && (view.conversationShown || view.settingsPageID === 108)
+}

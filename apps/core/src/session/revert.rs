@@ -1,5 +1,5 @@
 use super::{key, projector, store::Service};
-use std::{fmt, ops::Bound};
+use std::{collections::BTreeSet, fmt, ops::Bound};
 use ycoding_schema::{
     DomainDecode, JsonValue, LosslessString, ObjectEncoder, file_diff, schema::RelativePath,
     session, session_message, session_revert, snapshot,
@@ -18,12 +18,15 @@ pub type Plan = Vec<(RelativePath, snapshot::Id)>;
 
 const TOO_LARGE_BEFORE: &str =
     "it existed before the turn but was too large to save (over 2 MiB), so it was kept";
+const GONE_UNSAVED: &str =
+    "it was too large to save (over 2 MiB) and is no longer there, so it cannot be brought back";
 const IGNORE_CHANGED: &str =
     "the turn changed .gitignore, so it cannot be shown that the turn created it";
 const CHANGED_AFTER: &str = "it was changed after the turn, so it was kept";
 const CHANGED_AFTER_UNDO: &str = "it was changed after Undo, so it was kept";
 const STILL_DIFFERS: &str = "it still differs after restoring";
 const NOT_SAVED: &str = "no snapshot was saved when this turn ran";
+const UNHELD: &str = "what is there now is not saved in a snapshot, so it was kept";
 
 struct Step {
     start: Option<snapshot::Id>,
@@ -169,8 +172,24 @@ pub trait Snapshots {
         Vec::new()
     }
 
+    fn seal(&self, snapshot: snapshot::Id) -> snapshot::Id {
+        snapshot
+    }
+
+    fn left_out(&self, _snapshot: &snapshot::Id) -> Vec<RelativePath> {
+        Vec::new()
+    }
+
+    fn absent(&self, _file: &RelativePath) -> bool {
+        false
+    }
+
     fn holds(&self, _tree: &snapshot::Id, _file: &RelativePath) -> bool {
         true
+    }
+
+    fn unheld(&self, _capture: &snapshot::Id, _files: &[RelativePath]) -> Vec<RelativePath> {
+        Vec::new()
     }
 
     fn locate(&self, path: &str) -> String {
@@ -470,6 +489,43 @@ fn changed_after(
     })
 }
 
+fn gone_unsaved(snapshots: &dyn Snapshots, steps: &[Step]) -> Vec<RelativePath> {
+    let mut gone = Vec::new();
+    let mut created = Vec::new();
+    for step in steps {
+        let (Some(start), Some(end)) = (&step.start, &step.end) else {
+            continue;
+        };
+        let before = snapshots.left_out(start);
+        let kept = snapshots.left_out(end);
+        created.extend(
+            kept.iter()
+                .filter(|file| !before.contains(file) && !snapshots.holds(start, file))
+                .cloned(),
+        );
+        let remains = |file: &RelativePath| kept.contains(file) || step.files.contains(file);
+        gone.retain(|file| !remains(file));
+        gone.extend(
+            before
+                .into_iter()
+                .filter(|file| !remains(file) && !created.contains(file)),
+        );
+    }
+    gone.retain(|file| snapshots.absent(file));
+    gone
+}
+
+fn nested(restored: &Plan) -> bool {
+    let paths = restored
+        .iter()
+        .map(|(file, _)| path_text(file))
+        .collect::<BTreeSet<_>>();
+    paths.iter().any(|path| {
+        path.match_indices('/')
+            .any(|(end, _)| paths.contains(&path[..end]))
+    })
+}
+
 fn restore_each(
     snapshots: &dyn Snapshots,
     restore: Plan,
@@ -558,7 +614,7 @@ pub async fn stage(
             set(&mut restore, file.clone(), original.clone());
         }
     }
-    let mut chosen = 0usize;
+    let mut chosen = Vec::new();
     if files {
         let ignore_changed = next
             .iter()
@@ -588,9 +644,22 @@ pub async fn stage(
                     continue;
                 }
             }
-            chosen += 1;
+            chosen.push(file);
             set(&mut restore, file.clone(), tree.clone());
         }
+    }
+    if let Some(before) = &before {
+        let paths = restore
+            .iter()
+            .map(|(file, _)| file.clone())
+            .collect::<Vec<_>>();
+        for file in snapshots.unheld(before, &paths) {
+            skip(&mut skipped, &path_text(&file), UNHELD);
+            restore.retain(|(existing, _)| existing != &file);
+            chosen.retain(|existing| *existing != &file);
+        }
+    }
+    if files {
         let planned_files = next
             .iter()
             .map(|(file, _)| path_text(file))
@@ -613,7 +682,11 @@ pub async fn stage(
                 }
             }
         }
-        if chosen == 0 && !skipped.is_empty() {
+        let nothing_to_restore = chosen.is_empty() && !skipped.is_empty();
+        for file in gone_unsaved(snapshots, &steps) {
+            skip(&mut skipped, &path_text(&file), GONE_UNSAVED);
+        }
+        if nothing_to_restore {
             return Err(Error::Unrestorable { files: skipped });
         }
         let unrecorded = steps
@@ -644,6 +717,11 @@ pub async fn stage(
             .map(|(path, _)| (path.clone(), before.clone()))
             .collect::<Plan>();
         (restored, rollback)
+    };
+    let original = if nested(&restored) {
+        original.map(|snapshot| snapshots.seal(snapshot))
+    } else {
+        original
     };
     let result = async {
         let mut after = None;
@@ -824,7 +902,7 @@ fn changed_since_undo(
         operation: "capture",
         message: "Could not check the working files before Redo".into(),
     })?;
-    let changed = match undone_tree(service, session_id)? {
+    let mut changed = match undone_tree(service, session_id)? {
         Some(after) => snapshots
             .files(&after, &current)?
             .into_iter()
@@ -837,6 +915,11 @@ fn changed_since_undo(
             .map(|diff| relative(&diff.file))
             .collect::<Result<Vec<_>, StoreError>>()?,
     };
+    for path in snapshots.unheld(&current, &paths) {
+        if !changed.contains(&path) {
+            changed.push(path);
+        }
+    }
     Ok(changed
         .iter()
         .map(|path| String::from_utf16_lossy(&path.as_lossless().code_units().collect::<Vec<_>>()))

@@ -689,6 +689,7 @@ export type RemoteErrorCode =
   | "rate_limited"
   | "timeout"
   | "service_unavailable"
+  | "disk_full"
   | "agent_unavailable"
   | "outcome_unknown"
   | "forbidden"
@@ -710,6 +711,7 @@ const remoteErrorCodes: readonly RemoteErrorCode[] = [
   "rate_limited",
   "timeout",
   "service_unavailable",
+  "disk_full",
   "agent_unavailable",
   "outcome_unknown",
   "forbidden",

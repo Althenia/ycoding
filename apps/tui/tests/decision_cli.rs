@@ -190,6 +190,7 @@ struct Fixture {
     fail_saved_session: bool,
     saved_session_directory: Option<&'static str>,
     in_place_switch: bool,
+    api: bool,
 }
 
 impl Fixture {
@@ -1004,6 +1005,12 @@ async fn run(
                         if peer.open.remove(id) {
                             peer.end(id.into());
                         }
+                    } else if fixture.api {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(v5::scope::Target::Session(ROOT.into()))
+                        );
+                        peer.reply(&request, operation, Ok(api_result(name)));
                     } else if fixture.live_session_form
                         && name == "session.form.list"
                         && value["params"]["sessionID"] == ROOT
@@ -1086,8 +1093,8 @@ async fn run(
         let env = IsolatedEnv::new("cli");
         let mut command = env.command();
         command
+            .arg(if fixture.api { "api" } else { "decision" })
             .arg(format!("--server=http://{address}"))
-            .arg("decision")
             .args(args)
             .stdout(Stdio::piped())
             .unwrap()
@@ -1191,6 +1198,69 @@ fn output(result: &std::process::Output, exit: i32) -> Value {
         String::from_utf8_lossy(&result.stderr)
     );
     serde_json::from_slice(&result.stdout).unwrap()
+}
+
+fn api_result(operation: &str) -> Value {
+    match operation {
+        "session.capturedChanges.list" => json!({"data":[]}),
+        "session.team.shell.list" => json!({"data":[],"truncated":false}),
+        _ => panic!("unexpected operation {operation}"),
+    }
+}
+
+#[compio::test]
+async fn api_selects_the_session_for_operations_whose_parameters_do_not_name_one() {
+    for (operation, request) in [
+        ("session.capturedChanges.list", json!({"payload":{}})),
+        ("session.team.shell.list", json!({})),
+    ] {
+        let (result, calls) = run(
+            &[operation, "--param", "sessionID=ses_root"],
+            Fixture {
+                api: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        assert_eq!(output(&result, 0), api_result(operation));
+        assert_eq!(calls, [(operation.to_owned(), request)]);
+    }
+}
+
+#[test]
+fn api_requires_the_session_selector_and_refuses_other_parameters() {
+    const CHANGES: &str = "session.capturedChanges.list";
+    for (args, expected) in [
+        (&[CHANGES][..], "Missing Session selector"),
+        (
+            &[CHANGES, "--param", "sessionID="],
+            "Missing Session selector",
+        ),
+        (
+            &[CHANGES, "--param", "sessionID=ses_root", "--param", "x=1"],
+            "Unknown query parameter: x",
+        ),
+        (
+            &[CHANGES, "--param", "parentID=ses_root"],
+            "Unknown query parameter: parentID",
+        ),
+        (
+            &["coordination.list", "--param", "sessionID=ses_root"],
+            "Unknown query parameter: sessionID",
+        ),
+    ] {
+        let env = IsolatedEnv::new("api-refusal");
+        let output = Command::new(&env.bin)
+            .args(["api", "--server=http://127.0.0.1:9"])
+            .args(args)
+            .env("HOME", &env.home)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(expected), "{args:?}: {error}");
+    }
 }
 
 #[compio::test]

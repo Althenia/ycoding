@@ -724,7 +724,7 @@ mod tests {
 
     #[test]
     fn a_held_store_write_is_named_with_its_age_and_the_writes_waiting_behind_it() {
-        use ycoding_core::ycoding_store::{Catalog, Options, Store};
+        use ycoding_core::ycoding_store::{Catalog, Metadata, Options, Store};
 
         let _exclusive = exclusive();
         let logs = Logs::default();
@@ -734,12 +734,8 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let _subscriber = tracing::subscriber::set_default(subscriber);
-        let path = std::env::temp_dir().join(format!(
-            "ycoding-liveness-write-{}.redb",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let store = Store::open(&path, Options::core(), Catalog::EMPTY).unwrap();
+        let store =
+            Store::disposable(Options::core(), Catalog::EMPTY, Metadata::new([7; 16], 1)).unwrap();
         let (started, running) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let held = store
@@ -782,7 +778,6 @@ mod tests {
         queued.wait().unwrap();
         drop(supervisor);
         store.shutdown().unwrap();
-        let _ = std::fs::remove_file(&path);
         let report = report.expect("the held write was never reported");
         for expected in [
             "store_write=\"ycoding_runtime::liveness::tests::a_held_store_write_is_named",

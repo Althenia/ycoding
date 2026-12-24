@@ -368,6 +368,14 @@ pub(super) fn actor_id(device_id: &str, session_id: &str) -> String {
     serde_json::json!([device_id, session_id]).to_string()
 }
 
+fn desk_name(actor: &OfficeActor) -> &str {
+    if actor.name.trim().is_empty() {
+        &actor.role
+    } else {
+        &actor.name
+    }
+}
+
 fn assign_identities(actors: &mut [OfficeActor]) {
     let mut order: Vec<usize> = (0..actors.len()).collect();
     order.sort_by(|a, b| actors[*a].id.cmp(&actors[*b].id));
@@ -1560,11 +1568,7 @@ pub(super) fn render(
                     .children(visible_actors.iter().enumerate().map(|(index, actor)| {
                         let selected = active_actor_id == Some(actor.id.as_str());
                         let label = if store.preferences.labels {
-                            if store.map_open {
-                                actor.name.clone()
-                            } else {
-                                actor.role.clone()
-                            }
+                            desk_name(actor).to_owned()
                         } else {
                             String::new()
                         };
@@ -1618,7 +1622,7 @@ pub(super) fn render(
                         action_button_with_body(
                             format!("office-desk-{}", actor.session_id),
                             body,
-                            format!("{} in {}", actor.role, actor.room.label()),
+                            format!("{} in {}", desk_name(actor), actor.room.label()),
                             Some(selected),
                             link(OfficeAction::SelectActor(actor.id.clone())),
                         )
@@ -1679,11 +1683,7 @@ pub(super) fn render(
     let selected_actor =
         active_actor_id.and_then(|id| visible_actors.iter().copied().find(|actor| actor.id == id));
     let inspector = selected_actor.map(|actor| {
-        let name = if store.map_open {
-            &actor.name
-        } else {
-            &actor.role
-        };
+        let name = desk_name(actor);
         let label = format!(
             "Open matching task · {} · {} · {}",
             name,
@@ -1709,7 +1709,7 @@ pub(super) fn render(
                     .line_height(px(23.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.ink))
-                    .child(name.clone()),
+                    .child(name.to_owned()),
             )
             .child(detail(actor.title.clone()))
             .when(store.map_open, |info| {
@@ -2653,6 +2653,30 @@ mod tests {
                 .fold(7u32, |v, c| v.wrapping_mul(31).wrapping_add(c as u32))
         );
         assert_eq!(actor_id("dev_1", "ses_lead"), "[\"dev_1\",\"ses_lead\"]");
+    }
+
+    #[test]
+    fn a_desk_is_named_by_its_agent_and_by_role_only_without_a_name() {
+        let mut actor = OfficeActor {
+            id: actor_id("dev_1", "ses_a"),
+            session_id: "ses_a".into(),
+            parent_session_id: None,
+            project_id: None,
+            project_name: None,
+            kind: OfficeActorKind::Session,
+            name: "Release Lead".into(),
+            alias: String::new(),
+            role: "Agent".into(),
+            title: "Release Lead".into(),
+            status: OfficeStatus::Working,
+            status_text: "Working".into(),
+            bubble: None,
+            room: OfficeRoom::Block,
+            selected: false,
+        };
+        assert_eq!(desk_name(&actor), "Release Lead");
+        actor.name.clear();
+        assert_eq!(desk_name(&actor), "Agent");
     }
 
     #[test]

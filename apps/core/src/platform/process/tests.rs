@@ -321,3 +321,81 @@ async fn a_supervisor_reply_is_returned_unchanged() {
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[compio::test]
+async fn a_request_still_queued_when_the_child_exits_is_settled() {
+    #[derive(Clone, Copy, Debug)]
+    enum Late {
+        Write,
+        CloseInput,
+        Signal,
+        Terminate,
+        Kill,
+        Release,
+        Shutdown,
+        ShutdownGracefully,
+    }
+    for late in [
+        Late::Write,
+        Late::CloseInput,
+        Late::Signal,
+        Late::Terminate,
+        Late::Kill,
+        Late::Release,
+        Late::Shutdown,
+        Late::ShutdownGracefully,
+    ] {
+        let mut process = super::spawn(super::Command::new(
+            "/bin/sh",
+            ["-c", "exec >&- 2>&-; exec sleep 30"],
+        ))
+        .await
+        .unwrap();
+        let output = process.take_output().unwrap();
+        assert!(output.recv().await.is_err(), "both output pipes are closed");
+        let pid = process.pid();
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+        let mut observed: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    &raw mut observed,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        process.set_timeout(Duration::ZERO).await.unwrap();
+        let control = process.control();
+        crate::exec::timeout(Duration::from_secs(5), async move {
+            match late {
+                Late::Write => assert_eq!(
+                    control.write(b"late".to_vec()).await.unwrap_err().kind(),
+                    io::ErrorKind::BrokenPipe
+                ),
+                Late::CloseInput => control.close_input().await.unwrap(),
+                Late::Signal => control.signal(KillSignal::Term).await.unwrap(),
+                Late::Terminate => control.terminate(Termination::Cancelled).await.unwrap(),
+                Late::Kill => control.kill(KillOptions::default()).await.unwrap(),
+                Late::Release => process.release().await.unwrap(),
+                Late::Shutdown => assert_eq!(
+                    process.shutdown(Duration::ZERO).await.unwrap().signal,
+                    Some(libc::SIGKILL)
+                ),
+                Late::ShutdownGracefully => assert_eq!(
+                    process
+                        .shutdown_gracefully(Duration::from_secs(2))
+                        .await
+                        .unwrap()
+                        .and_then(|exit| exit.signal),
+                    Some(libc::SIGKILL)
+                ),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{late:?} waited forever for a process that had exited"));
+    }
+}

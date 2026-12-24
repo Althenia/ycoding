@@ -8,7 +8,7 @@ use ycoding_protocol::{
 };
 
 const SURFACE: &str = include_str!("../assets/cli-surface.json");
-pub(crate) const HELP: &str = "Usage: ycoding api [flags] <operation>\n\n  --server <url>     Connect to a server\n  --standalone       Run with a private server\n  --param key=value  Named operation parameter\n  -d, --data <json>  Request body\n  -H, --header <name:value>  Protocol or Location header\n";
+pub(crate) const HELP: &str = "Usage: ycoding api [flags] <operation>\n\n  --server <url>     Connect to a server\n  --standalone       Run with a private server\n  --param key=value  Named operation parameter; sessionID=<id> selects the Session\n  -d, --data <json>  Request body\n  -H, --header <name:value>  Protocol or Location header\n";
 
 struct Surface {
     method: String,
@@ -240,6 +240,21 @@ pub(crate) fn parse(args: Vec<OsString>) -> io::Result<Invocation> {
         }
         data.insert("params".into(), Value::Object(path_values.clone()));
     }
+    let session_scoped = [ScopeKind::Session, ScopeKind::Form]
+        .iter()
+        .any(|kind| *kind as i32 == descriptor.scope);
+    let names_session = match field(root, "params") {
+        Some(path) => {
+            let path = schema(path.target)?;
+            ["sessionID", "parentID"]
+                .iter()
+                .any(|name| field(path, name).is_some())
+        }
+        None => false,
+    };
+    let selector = (session_scoped && !names_session)
+        .then(|| params.remove("sessionID"))
+        .flatten();
     let query_schema = field(root, "query")
         .map(|field| schema(field.target))
         .transpose()?;
@@ -367,6 +382,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> io::Result<Invocation> {
             .get("sessionID")
             .or_else(|| path_values.get("parentID"))
             .and_then(Value::as_str)
+            .or(selector.as_deref())
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
             .ok_or_else(|| error("Missing Session selector"))

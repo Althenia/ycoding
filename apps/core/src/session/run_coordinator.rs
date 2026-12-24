@@ -65,6 +65,10 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+pub const DISK_FULL: &str = "store.disk-full";
+const STOPPED_ON_DISK_FULL: &str =
+    "Stopped: less than 256 MB free on this disk. Free some space, then send again.";
+
 impl From<ycoding_store::Error> for Error {
     fn from(error: ycoding_store::Error) -> Self {
         match error {
@@ -72,6 +76,10 @@ impl From<ycoding_store::Error> for Error {
                 kind: "aggregate_deleted",
                 ..
             } => Self::Interrupted(InterruptReason::User),
+            ycoding_store::Error::DiskFull => Self::Runner(session_error::Error {
+                r#type: DISK_FULL.into(),
+                message: STOPPED_ON_DISK_FULL.into(),
+            }),
             error => Self::Store(Arc::new(error)),
         }
     }

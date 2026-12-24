@@ -6,7 +6,7 @@ use std::{
 
 use gpui::{
     AnyElement, App, Bounds, Div, FontWeight, Global, IntoElement, Role, ScrollHandle, Stateful,
-    Window, WindowId, canvas, div, point, prelude::*, px, rgb, size,
+    Window, WindowId, canvas, div, point, prelude::*, px, relative, rgb, size,
 };
 use ycoding_client::atelier::{
     Block, BlockState,
@@ -643,9 +643,10 @@ impl BlockView {
                 .when(frame.wrap, |label| label.w_full()),
             )
             .child(
-                div()
+                probe(format!("block-title-{}", self.key))
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(160.))
+                    .when(frame.wrap, |title| title.flex_basis(relative(1.)))
                     .text_size(px(frame.title))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(safe_text(&spec.title)),
@@ -1175,6 +1176,7 @@ impl BlockView {
         let mut header = probe(format!("assembly-header-{}", self.key))
             .flex()
             .items_center()
+            .flex_wrap()
             .gap_2()
             .min_h(px(57.))
             .pl(px(if compact { 12. } else { 20. }))
@@ -1184,7 +1186,7 @@ impl BlockView {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(160.))
                     .text_size(px(if compact { 15. } else { 17. }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(safe_text(&spec.title)),
@@ -1210,7 +1212,7 @@ impl BlockView {
                     },
                 ));
         }
-        let mut tools = div().flex().items_center().gap_1().flex_none();
+        let mut tools = div().flex().items_center().gap_1().flex_none().ml_auto();
         if viewing.is_none() {
             let (store, key) = (self.store.clone(), self.key.clone());
             tools = tools.child(icon_button(

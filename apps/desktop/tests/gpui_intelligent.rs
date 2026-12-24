@@ -322,6 +322,27 @@ fn saved_scenario_stays_fixed_while_live_moves_and_restore_appends_a_revision(
 }
 
 #[gpui::test]
+fn a_saved_scenario_header_keeps_its_title_on_at_most_two_lines_at_every_width(
+    cx: &mut TestAppContext,
+) {
+    let (_, cx) = open(cx, COOLER, false);
+    click(cx, "save-msg_a-cooler");
+    click(cx, "view-saved-msg_a-cooler-1");
+    for width in (400..=1200).rev().step_by(6) {
+        cx.simulate_resize(gpui::size(gpui::px(width as f32), gpui::px(2400.)));
+        cx.run_until_parked();
+        let title = cx
+            .debug_bounds("block-title-msg_a-cooler")
+            .unwrap_or_else(|| panic!("the block title is rendered at {width}px"));
+        assert!(
+            title.size.width >= gpui::px(159.) && title.size.height <= gpui::px(60.),
+            "title is {:?} at a {width}px window",
+            title.size
+        );
+    }
+}
+
+#[gpui::test]
 fn comparing_forking_and_moving_a_control_follow_the_preview_rules(cx: &mut TestAppContext) {
     let (_, cx) = open(cx, COOLER, false);
     for _ in 0..20 {

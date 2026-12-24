@@ -1792,3 +1792,15 @@ test("a dropped connection is reported as the connection state, never as a reque
     expect(await f.transport.request("session.list", { timeoutMs: 0 })).toEqual({ status: "unavailable", reason: "not-connected" })
   } finally { f.transport.close() }
 })
+
+test("a connection with no open Session reads and clears a model's incident guidance", async () => {
+  const f = transportFixture({ mode: "legacy", handler(request, dispatch, peer) {
+    peer.result(dispatch, { data: { enabled: true } })
+  } })
+  try {
+    const input = { provider: "fixture", model: "scripted" }
+    expect(await f.transport.request("incident.guidance.get", { input })).toMatchObject({ status: "ok" })
+    expect((await f.transport.request("incident.guidance.clear", { input })).status).toBe("ok")
+    expect(f.sockets[0]!.requests().map((entry) => entry.operation)).toEqual(["incident.guidance.get", "incident.guidance.clear"])
+  } finally { f.transport.close() }
+})

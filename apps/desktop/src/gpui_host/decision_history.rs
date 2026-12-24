@@ -16,8 +16,10 @@ fn subtitle(maker: Option<GuardrailDecisionMaker>, scope: Option<&str>) -> Strin
         Some(GuardrailDecisionMaker::Coordinator) => "Coordinator",
         None => "Decision maker unrecorded",
     };
-    let scope = scope.map_or_else(|| "Scope unrecorded".to_owned(), view::safe_text);
-    format!("{maker} \u{b7} {scope}")
+    scope.map_or_else(
+        || maker.to_owned(),
+        |scope| format!("{maker} \u{b7} {}", view::safe_text(scope)),
+    )
 }
 
 fn details(row: &GuardrailDecision) -> Vec<(&'static str, String)> {
@@ -26,13 +28,6 @@ fn details(row: &GuardrailDecision) -> Vec<(&'static str, String)> {
             .as_deref()
             .map_or_else(|| "Unrecorded".to_owned(), view::safe_text)
     };
-    let list = |values: &[String]| {
-        if values.is_empty() {
-            "Unrecorded".to_owned()
-        } else {
-            view::safe_text(&values.join(", "))
-        }
-    };
     vec![
         ("Outcome", row.outcome.to_owned()),
         (
@@ -40,9 +35,6 @@ fn details(row: &GuardrailDecision) -> Vec<(&'static str, String)> {
             row.created
                 .map_or_else(|| "Unrecorded".to_owned(), crate::usage::utc_timestamp),
         ),
-        ("Scope", text(&row.scope)),
-        ("Rule", list(&row.rules)),
-        ("Resources", list(&row.resources)),
         ("Session", text(&row.session)),
         ("Request", text(&row.request)),
         ("Authority", text(&row.authority)),
@@ -144,11 +136,8 @@ impl Desktop {
         let shown = *expanded.read(cx);
         page.children(rows.iter().enumerate().map(|(index, row)| {
             let open = shown == Some(index);
-            let title = row
-                .action
-                .as_deref()
-                .map_or_else(|| "Action unrecorded".to_owned(), view::safe_text);
-            let line = subtitle(row.decided_by, row.scope.as_deref());
+            let title = view::safe_text(&row.heading());
+            let line = subtitle(row.decided_by, row.scope_line().as_deref());
             let toggle = expanded.clone();
             div()
                 .flex()
@@ -210,22 +199,16 @@ mod tests {
     #[test]
     fn a_history_row_says_who_decided_and_its_scope_without_inventing_either() {
         assert_eq!(
-            subtitle(
-                Some(GuardrailDecisionMaker::Manual),
-                Some("Meeting preferences")
-            ),
-            "Recorded \u{b7} Meeting preferences"
+            subtitle(Some(GuardrailDecisionMaker::Manual), Some("scope ses_a")),
+            "Recorded \u{b7} scope ses_a"
         );
         assert_eq!(
             subtitle(
                 Some(GuardrailDecisionMaker::DecisionModel),
-                Some("Project scope")
+                Some("scope ses_b")
             ),
-            "Automatic \u{b7} Project scope"
+            "Automatic \u{b7} scope ses_b"
         );
-        assert_eq!(
-            subtitle(None, None),
-            "Decision maker unrecorded \u{b7} Scope unrecorded"
-        );
+        assert_eq!(subtitle(None, None), "Decision maker unrecorded");
     }
 }

@@ -368,6 +368,7 @@ impl Client {
             }
         });
         let (writer_tx, writer_rx) = async_channel::unbounded::<WriteCommand>();
+        let writer_rx = crate::exec::Drained::new(writer_rx);
         let writer = crate::exec::spawn_local(async move {
             while let Ok(command) = writer_rx.recv().await {
                 match command {

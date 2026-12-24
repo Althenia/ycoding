@@ -125,6 +125,7 @@ impl Desktop {
                 self.services.choices.clear();
                 self.services.secure = None;
                 self.services.custom_providers = !management::is_builtin_provider(&id);
+                self.management_console.selected_provider = Some(id.clone());
                 self.services.provider = Some(id);
                 return;
             }
@@ -480,7 +481,6 @@ impl Desktop {
         window: &mut Window,
         cx: &mut App,
     ) -> Div {
-        let enabled = !self.state.system_busy && !self.state.service_review_required;
         let palette = self.window_palette(window);
         let search = column()
             .flex_1()
@@ -497,9 +497,64 @@ impl Desktop {
                     ),
                     palette,
                 )
-                .max_w_full(),
+                .max_w_full()
+                .scene_probe("provider-search"),
             );
-        let refresh = if self.state.system_busy {
+        let refresh = self.provider_refresh(palette);
+        let header = div()
+            .flex()
+            .items_end()
+            .gap_3()
+            .child(search)
+            .child(div().flex_none().child(refresh));
+        let result = column().child(header);
+        let Some(system) = system else { return result };
+        if let Some(panel) = self.provider_authorization(window, cx) {
+            return result.child(panel);
+        }
+
+        let query = self.field_text("service-provider-search").to_lowercase();
+        let (built_in, custom) = provider_registry(system);
+        let provider = self.services.provider.clone();
+        let registry = provider_registry_panel(
+            &built_in,
+            &custom,
+            &query,
+            provider.as_deref(),
+            self.services.custom_providers,
+            &self.sender,
+            palette,
+        );
+        let panel = self.provider_detail(system, provider.as_deref(), true, window, cx);
+        result.child(provider_layout(registry, panel, palette))
+    }
+
+    pub(super) fn provider_connect(
+        &mut self,
+        system: Option<&ui::SystemView>,
+        listed: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Div> {
+        if let Some(panel) = self.provider_authorization(window, cx) {
+            return Some(panel);
+        }
+        let system = system?;
+        let endpoint_chosen = self.services.custom_providers && self.services.provider.is_none();
+        let (built_in, custom) = provider_registry(system);
+        let listed = listed
+            .filter(|_| !endpoint_chosen)
+            .filter(|id| selected_provider(&built_in, &custom, Some(id)).is_some());
+        if listed.is_none() && !endpoint_chosen {
+            return None;
+        }
+        let palette = self.window_palette(window);
+        let panel = self.provider_detail(system, listed, false, window, cx);
+        Some(shell::paper(panel, palette).gap_2().p(px(28.)))
+    }
+
+    pub(super) fn provider_refresh(&self, palette: presentation::ShellPalette) -> AnyElement {
+        if self.state.system_busy {
             disabled("Refresh providers").into_any_element()
         } else {
             self.icon_button(
@@ -510,115 +565,120 @@ impl Desktop {
                 Action::RefreshSystem(management::Tab::Providers),
             )
             .into_any_element()
-        };
-        let header = div()
-            .flex()
-            .items_end()
-            .gap_3()
-            .child(search)
-            .child(div().flex_none().child(refresh));
-        let result = column().child(header);
-        let Some(system) = system else { return result };
-        let mut panel = column().min_w_0();
-        if let Some(attempt) = self.state.service_attempt.clone() {
-            let active = active_authorization(&attempt);
-            panel = shell::paper(panel, palette).p_6().child(panels::page_head(
+        }
+    }
+
+    fn provider_authorization(&mut self, window: &mut Window, cx: &mut App) -> Option<Div> {
+        let enabled = !self.state.system_busy && !self.state.service_review_required;
+        let palette = self.window_palette(window);
+        let attempt = self.state.service_attempt.clone()?;
+        let active = active_authorization(&attempt);
+        let mut panel = shell::paper(column().min_w_0(), palette)
+            .p_6()
+            .child(panels::page_head(
                 "Providers · Authorization",
                 "Provider authorization",
                 palette,
             ));
-            for key in ["status", "instructions", "message"] {
-                if let Some(value) = text(&attempt.details, key) {
-                    panel = panel.child(view::safe_text(value));
-                }
+        for key in ["status", "instructions", "message"] {
+            if let Some(value) = text(&attempt.details, key) {
+                panel = panel.child(view::safe_text(value));
             }
-            if let Some(time) = property(&attempt.details, "time")
-                && let Some(DisplayValue::Number(expires)) = property(time, "expires")
-            {
-                panel = panel.child(format!("Expires at Unix time {}", *expires as u64));
-            }
-            if active && text(&attempt.details, "url").is_some() {
-                panel = panel.child(self.service_button(
-                    "auth-open",
-                    "Open authorization link",
-                    Form::OpenAuthorization,
-                    enabled,
-                    palette,
-                ));
-            }
-            if active && attempt.oauth {
-                if matches!(
-                    property(&attempt.details, "manualCode"),
-                    Some(DisplayValue::Flag(true))
-                ) {
-                    panel = panel.child("Authorization code").child(self.secure_field(
-                        &format!("code-{}", attempt.id),
-                        "Authorization code",
-                        enabled,
-                        window,
-                        cx,
-                    ));
-                }
-                panel = panel.child(self.service_button(
-                    "auth-complete",
-                    "Complete authorization",
-                    Form::Attempt(attempt.id.clone(), AttemptAction::Complete),
-                    enabled,
-                    palette,
-                ));
-            }
-            if !active {
-                return result.child(panel.child(self.service_button(
-                    "auth-dismiss",
-                    "Dismiss authorization",
-                    Form::DismissAuthorization(attempt.id),
-                    enabled,
-                    palette,
-                )));
-            }
-            return result.child(
-                panel
-                    .child(self.service_button(
-                        "auth-refresh",
-                        "Refresh authorization",
-                        Form::Attempt(attempt.id.clone(), AttemptAction::Refresh),
-                        enabled,
-                        palette,
-                    ))
-                    .child(self.service_button(
-                        "auth-cancel",
-                        "Cancel authorization",
-                        Form::Attempt(attempt.id, AttemptAction::Cancel),
-                        enabled,
-                        palette,
-                    )),
-            );
         }
+        let expires =
+            property(&attempt.details, "time").and_then(|time| match property(time, "expires") {
+                Some(DisplayValue::Number(expires)) => Some(*expires),
+                _ => None,
+            });
+        if let Some(line) = authorization_expiry(expires, shell::now_ms(), local_hour_minute) {
+            panel = panel.child(line);
+        }
+        if active && text(&attempt.details, "url").is_some() {
+            panel = panel.child(self.service_button(
+                "auth-open",
+                "Open authorization link",
+                Form::OpenAuthorization,
+                enabled,
+                palette,
+            ));
+        }
+        if active && attempt.oauth {
+            if matches!(
+                property(&attempt.details, "manualCode"),
+                Some(DisplayValue::Flag(true))
+            ) {
+                panel = panel.child("Authorization code").child(self.secure_field(
+                    &format!("code-{}", attempt.id),
+                    "Authorization code",
+                    enabled,
+                    window,
+                    cx,
+                ));
+            }
+            panel = panel.child(self.service_button(
+                "auth-complete",
+                "Complete authorization",
+                Form::Attempt(attempt.id.clone(), AttemptAction::Complete),
+                enabled,
+                palette,
+            ));
+        }
+        if !active {
+            return Some(panel.child(self.service_button(
+                "auth-dismiss",
+                "Dismiss authorization",
+                Form::DismissAuthorization(attempt.id),
+                enabled,
+                palette,
+            )));
+        }
+        Some(
+            panel
+                .child(self.service_button(
+                    "auth-refresh",
+                    "Refresh authorization",
+                    Form::Attempt(attempt.id.clone(), AttemptAction::Refresh),
+                    enabled,
+                    palette,
+                ))
+                .child(self.service_button(
+                    "auth-cancel",
+                    "Cancel authorization",
+                    Form::Attempt(attempt.id, AttemptAction::Cancel),
+                    enabled,
+                    palette,
+                )),
+        )
+    }
 
+    fn provider_detail(
+        &mut self,
+        system: &ui::SystemView,
+        provider: Option<&str>,
+        own_registry: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
+        let enabled = !self.state.system_busy && !self.state.service_review_required;
+        let palette = self.window_palette(window);
         let query = self.field_text("service-provider-search").to_lowercase();
         let (built_in, custom) = provider_registry(system);
         let matches_custom_label = custom_label_matches(&query);
-        let provider = self.services.provider.as_deref();
-        let registry = provider_registry_panel(
-            &built_in,
-            &custom,
-            &query,
-            provider,
-            self.services.custom_providers,
-            &self.sender,
-            palette,
-        );
+        let endpoint = match provider {
+            Some(id) if !own_registry => !management::is_builtin_provider(id),
+            _ => self.services.custom_providers,
+        };
+        let mut panel = column().min_w_0();
         let selected = selected_provider(&built_in, &custom, provider);
         if selected.is_none() {
             self.services.secure = None;
         }
-        if self.services.custom_providers {
+        if endpoint {
             panel = panel.child(title(CUSTOM_PROVIDER_LABEL))
                 .child("Add an endpoint with the terminal’s /connect command or in YCoding configuration on the backend machine. Refresh providers to manage its profiles here.");
-            for row in custom
-                .iter()
-                .filter(|row| matches_custom_label || provider_matches(row.name, row.id, &query))
-            {
+            for row in custom.iter().filter(|row| {
+                own_registry && (matches_custom_label || provider_matches(row.name, row.id, &query))
+            }) {
                 panel = panel.child(provider_row(
                     row,
                     self.services.provider.as_deref(),
@@ -631,8 +691,8 @@ impl Desktop {
             let id = entry.id;
             let row = entry.value;
             let connected = !rows(property(row, "connections")).is_empty();
-            panel = panel
-                .child(
+            if own_registry {
+                panel = panel.child(
                     div()
                         .flex()
                         .items_start()
@@ -661,7 +721,9 @@ impl Desktop {
                                 ),
                         )
                         .child(connection_state(connected, palette)),
-                )
+                );
+            }
+            panel = panel
                 .child("New profile label (optional)")
                 .child(self.field("service-profile", "New profile label", "", None, window, cx));
             for (index, method) in rows(property(row, "methods")).iter().enumerate() {
@@ -810,10 +872,10 @@ impl Desktop {
                     }
                 }
             }
-        } else if !self.services.custom_providers {
+        } else if own_registry && !endpoint {
             panel = panel.child("Choose a provider to view connection methods.");
         }
-        if self.services.custom_providers {
+        if endpoint {
             panel = panel.child(
                 column()
                     .gap_2()
@@ -836,7 +898,7 @@ impl Desktop {
                     )),
             );
         }
-        result.child(provider_layout(registry, panel, palette))
+        panel
     }
 
     pub(super) fn window_palette(&self, window: &Window) -> presentation::ShellPalette {
@@ -1322,10 +1384,59 @@ fn credential_removal_message(system: &ui::SystemView, credential: &str) -> Stri
     )
 }
 
+fn authorization_expiry(
+    expires: Option<f64>,
+    now_ms: u64,
+    local: impl FnOnce(i64) -> (u32, u32),
+) -> Option<String> {
+    let expires = expires.filter(|expires| expires.is_finite() && *expires >= 1.)? as u64;
+    let (hour, minute) = local((expires / 1000) as i64);
+    let verb = if now_ms > expires {
+        "Expired"
+    } else {
+        "Expires"
+    };
+    Some(format!("{verb} at {hour:02}:{minute:02}"))
+}
+
+fn local_hour_minute(seconds: i64) -> (u32, u32) {
+    let time = seconds as libc::time_t;
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&time, &mut local) };
+    (local.tm_hour as u32, local.tm_min as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn sign_in_expiry_reads_as_local_24_hour_time_and_is_omitted_without_a_time() {
+        let utc_plus_7 = |seconds: i64| {
+            let day = (seconds + 7 * 3600).rem_euclid(86_400) as u32;
+            (day / 3600, day % 3600 / 60)
+        };
+        let expires = 1_800_050_700_000_u64;
+        let line = |time: Option<f64>, now: u64| authorization_expiry(time, now, utc_plus_7);
+        assert_eq!(
+            line(Some(expires as f64), expires - 1).as_deref(),
+            Some("Expires at 05:05")
+        );
+        assert_eq!(
+            line(Some(expires as f64), expires + 1).as_deref(),
+            Some("Expired at 05:05")
+        );
+        for missing in [
+            None,
+            Some(0.),
+            Some(-1.),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            assert_eq!(line(missing, expires), None);
+        }
+    }
 
     #[test]
     fn removing_a_stored_sign_in_names_it_and_cancel_does_not_confirm() {

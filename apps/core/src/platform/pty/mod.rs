@@ -1,4 +1,7 @@
-use crate::{exec::TaskHandle, resources::config::Configuration};
+use crate::{
+    exec::{Drained, TaskHandle},
+    resources::config::Configuration,
+};
 use futures_channel::oneshot;
 use futures_util::FutureExt;
 use maitake_sync::WaitQueue;
@@ -395,7 +398,7 @@ impl Pty {
             });
             let mut state = self.state.lock().map_err(poison)?;
             state.sessions.insert(info.id.clone(), session.clone());
-            (info, session, native, requests)
+            (info, session, native, Drained::new(requests))
         };
         self.event_source
             .emit(crate::event_feed::Data::PtyCreated(Box::new(
@@ -783,7 +786,9 @@ async fn write(
         })
         .await
         .map_err(io::Error::other)?;
-    receive.await.map_err(io::Error::other)?
+    receive
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "PTY exited"))?
 }
 fn valid_fence(info: &Info, generation: u64, fence: u64, actor: Actor) -> bool {
     info.generation.get() as u64 == generation
@@ -809,7 +814,7 @@ fn poison<T>(_: std::sync::PoisonError<T>) -> io::Error {
 async fn drive(
     session: &Arc<Active>,
     mut native: Native,
-    requests: async_channel::Receiver<Request>,
+    requests: Drained<Request>,
 ) -> io::Result<Info> {
     let terminal = native.terminal.clone();
     let mut writer = terminal.writer()?;

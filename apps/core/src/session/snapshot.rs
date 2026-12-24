@@ -1,10 +1,10 @@
 use super::revert::{SnapshotFailure, Snapshots};
-use crate::platform::git::{Repository, Service};
+use crate::platform::git::{Repository, Service, beyond_link};
 use ring::digest;
 use std::{
     collections::BTreeSet,
     fmt::Display,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -13,6 +13,8 @@ use ycoding_schema::{file_diff, schema::RelativePath, snapshot};
 const MAXIMUM_UNTRACKED_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const DIFF_CONTEXT: usize = 3;
 const UNSAVED: &str = "ycoding-unsaved";
+const LEFT_OUT: &str = "ycoding-left-out";
+const SEALED: &str = "linked!";
 const OFF: &str = "snapshots are turned off";
 const NOT_GIT: &str = "the folder is not a Git repository";
 
@@ -140,6 +142,40 @@ impl GitSnapshots {
         fs::rename(git_directory, aside).map_err(|cause| failure("capture", cause))
     }
 
+    fn record_left_out(
+        &self,
+        repository: &Repository,
+        tree: &str,
+        mut skipped: Vec<String>,
+    ) -> Result<String, SnapshotFailure> {
+        skipped.sort();
+        let names = skipped.join("\0");
+        let id = self
+            .git
+            .mark_tree(repository, tree, names.as_bytes())
+            .map_err(|cause| failure("capture", cause))?;
+        for folder in [UNSAVED, LEFT_OUT] {
+            let folder = repository.git_directory.join(folder);
+            fs::create_dir_all(&folder).map_err(|cause| failure("capture", cause))?;
+            fs::write(folder.join(&id), &names).map_err(|cause| failure("capture", cause))?;
+        }
+        Ok(id)
+    }
+
+    fn recorded(&self, folder: &str, snapshot: &snapshot::Id) -> Option<Vec<RelativePath>> {
+        let repositories = self.repositories("files").ok()?;
+        let snapshot = text(snapshot.as_lossless()).ok()?;
+        let path = repositories.snapshot.git_directory.join(folder);
+        Some(
+            fs::read_to_string(path.join(snapshot))
+                .ok()?
+                .split('\0')
+                .filter(|name| !name.is_empty())
+                .filter_map(|name| RelativePath::new(name).ok())
+                .collect(),
+        )
+    }
+
     fn take(&self) -> Result<snapshot::Id, SnapshotFailure> {
         let repositories = self.repositories("capture")?;
         let (tree, skipped) = self
@@ -151,8 +187,81 @@ impl GitSnapshots {
                 Some(MAXIMUM_UNTRACKED_FILE_BYTES),
             )
             .map_err(|cause| failure("capture", cause))?;
-        record_unsaved(&repositories.snapshot.git_directory, &tree, &skipped)?;
-        snapshot::Id::new(tree).map_err(|cause| failure("capture", format!("{cause:?}")))
+        let taken = if skipped.is_empty() {
+            tree
+        } else {
+            self.record_left_out(&repositories.snapshot, &tree, skipped)?
+        };
+        snapshot::Id::new(taken).map_err(|cause| failure("capture", format!("{cause:?}")))
+    }
+}
+
+struct Working<'a> {
+    git: &'a Service,
+    repository: &'a Repository,
+    capture: &'a str,
+    planned: BTreeSet<&'a str>,
+}
+
+impl Working<'_> {
+    fn replaceable(&self, file: &str) -> bool {
+        let root = &self.repository.worktree;
+        for (end, _) in file.match_indices('/') {
+            let parent = &file[..end];
+            match fs::symlink_metadata(root.join(parent)) {
+                Ok(info) if info.is_dir() => {}
+                Ok(_) => return self.planned.contains(parent) && self.saved(parent),
+                Err(cause) => return cause.kind() == io::ErrorKind::NotFound,
+            }
+        }
+        match fs::symlink_metadata(root.join(file)) {
+            Ok(info) if info.is_dir() => self.folder_saved(file),
+            Ok(_) => self.saved(file),
+            Err(cause) => cause.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
+    fn folder_saved(&self, folder: &str) -> bool {
+        let Ok(mut entries) = fs::read_dir(self.repository.worktree.join(folder)) else {
+            return false;
+        };
+        entries.all(|entry| {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Some(name) = entry
+                .file_name()
+                .to_str()
+                .map(|name| format!("{folder}/{name}"))
+            else {
+                return false;
+            };
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => self.folder_saved(&name),
+                Ok(_) => self.planned.contains(name.as_str()) && self.saved(&name),
+                Err(_) => false,
+            }
+        })
+    }
+
+    fn saved(&self, file: &str) -> bool {
+        let Ok(Some((mode, object))) = self.git.entry(self.repository, self.capture, file) else {
+            return false;
+        };
+        let link = fs::read_link(self.repository.worktree.join(file)).ok();
+        if link.is_some() != (mode == "120000") {
+            return false;
+        }
+        let target = match &link {
+            Some(link) => match link.to_str() {
+                Some(target) => Some(target.as_bytes()),
+                None => return false,
+            },
+            None => None,
+        };
+        self.git
+            .object_id(self.repository, file, target)
+            .is_ok_and(|current| current == object)
     }
 }
 
@@ -165,24 +274,6 @@ fn resolve(directory: &Path, path: &str) -> PathBuf {
         (Some(parent), Some(name)) => parent.join(name),
         _ => target,
     }
-}
-
-fn record_unsaved(directory: &Path, tree: &str, skipped: &[String]) -> Result<(), SnapshotFailure> {
-    if skipped.is_empty() {
-        return Ok(());
-    }
-    let folder = directory.join(UNSAVED);
-    fs::create_dir_all(&folder).map_err(|cause| failure("capture", cause))?;
-    let path = folder.join(tree);
-    let mut names = fs::read_to_string(&path)
-        .unwrap_or_default()
-        .split('\0')
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
-    names.extend(skipped.iter().cloned());
-    fs::write(path, names.into_iter().collect::<Vec<_>>().join("\0"))
-        .map_err(|cause| failure("capture", cause))
 }
 
 impl Snapshots for GitSnapshots {
@@ -224,31 +315,69 @@ impl Snapshots for GitSnapshots {
     }
 
     fn unsaved(&self, tree: &snapshot::Id) -> Vec<RelativePath> {
-        let Ok(repositories) = self.repositories("files") else {
-            return Vec::new();
+        self.recorded(UNSAVED, tree).unwrap_or_default()
+    }
+
+    fn left_out(&self, snapshot: &snapshot::Id) -> Vec<RelativePath> {
+        self.recorded(LEFT_OUT, snapshot).unwrap_or_default()
+    }
+
+    fn absent(&self, file: &RelativePath) -> bool {
+        let (Ok(repositories), Ok(file)) = (self.repositories("files"), text(file.as_lossless()))
+        else {
+            return false;
         };
-        let Ok(tree) = text(tree.as_lossless()) else {
-            return Vec::new();
-        };
-        fs::read_to_string(repositories.snapshot.git_directory.join(UNSAVED).join(tree))
-            .unwrap_or_default()
-            .split('\0')
-            .filter(|name| !name.is_empty())
-            .filter_map(|name| RelativePath::new(name).ok())
-            .collect()
+        let worktree = &repositories.snapshot.worktree;
+        beyond_link(worktree, &file)
+            || fs::symlink_metadata(worktree.join(&file)).is_err_and(|cause| {
+                matches!(
+                    cause.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                )
+            })
+    }
+
+    fn seal(&self, snapshot: snapshot::Id) -> snapshot::Id {
+        text(snapshot.as_lossless())
+            .ok()
+            .filter(|id| !id.starts_with(SEALED))
+            .and_then(|id| snapshot::Id::new(format!("{SEALED}{id}")).ok())
+            .unwrap_or(snapshot)
     }
 
     fn holds(&self, tree: &snapshot::Id, file: &RelativePath) -> bool {
         let Ok(repositories) = self.repositories("files") else {
             return true;
         };
-        match (text(tree.as_lossless()), text(file.as_lossless())) {
+        match (object(tree), text(file.as_lossless())) {
             (Ok(tree), Ok(file)) => !matches!(
                 self.git.entry(&repositories.snapshot, &tree, &file),
                 Ok(None)
             ),
             _ => true,
         }
+    }
+
+    fn unheld(&self, capture: &snapshot::Id, files: &[RelativePath]) -> Vec<RelativePath> {
+        let (Ok(repositories), Ok(capture)) = (self.repositories("restore"), object(capture))
+        else {
+            return files.to_vec();
+        };
+        let names = files
+            .iter()
+            .filter_map(|file| text(file.as_lossless()).ok())
+            .collect::<Vec<_>>();
+        let working = Working {
+            git: &self.git,
+            repository: &repositories.snapshot,
+            capture: &capture,
+            planned: names.iter().map(String::as_str).collect(),
+        };
+        files
+            .iter()
+            .filter(|file| !text(file.as_lossless()).is_ok_and(|name| working.replaceable(&name)))
+            .cloned()
+            .collect()
     }
 
     fn locate(&self, path: &str) -> String {
@@ -289,10 +418,16 @@ impl Snapshots for GitSnapshots {
         if !self.enabled {
             return Err(failure("restore", "Snapshots are disabled"));
         }
-        let repositories = self.repositories("restore")?;
+        let repositories = self.repositories("restore").map_err(|cause| {
+            if cause.message == NOT_GIT {
+                failure("restore", "Project is not a Git repository")
+            } else {
+                cause
+            }
+        })?;
         let files = files
             .iter()
-            .map(|(file, tree)| Ok((text(file.as_lossless())?, text(tree.as_lossless())?)))
+            .map(|(file, tree)| Ok((text(file.as_lossless())?, object(tree)?)))
             .collect::<Result<Vec<_>, SnapshotFailure>>()?;
         self.git
             .restore(&repositories.snapshot, &files)
@@ -307,11 +442,7 @@ impl Snapshots for GitSnapshots {
         let repositories = self.repositories("files")?;
         let changed = self
             .git
-            .tree_files(
-                &repositories.snapshot,
-                &text(from.as_lossless())?,
-                &text(to.as_lossless())?,
-            )
+            .tree_files(&repositories.snapshot, &object(from)?, &object(to)?)
             .map_err(|cause| failure("files", cause))?;
         let ignored = self
             .git
@@ -334,7 +465,7 @@ impl Snapshots for GitSnapshots {
         paths: &[RelativePath],
     ) -> Result<Vec<file_diff::Info>, SnapshotFailure> {
         let repositories = self.repositories("diff")?;
-        let (from, to) = (text(from.as_lossless())?, text(to.as_lossless())?);
+        let (from, to) = (object(from)?, object(to)?);
         let changed = self
             .git
             .tree_files(&repositories.snapshot, &from, &to)
@@ -363,6 +494,11 @@ impl Snapshots for GitSnapshots {
             )
             .map_err(|cause| failure("diff", cause))
     }
+}
+
+fn object(snapshot: &snapshot::Id) -> Result<String, SnapshotFailure> {
+    let id = text(snapshot.as_lossless())?;
+    Ok(id.strip_prefix(SEALED).map(str::to_owned).unwrap_or(id))
 }
 
 fn text(value: &ycoding_schema::LosslessString) -> Result<String, SnapshotFailure> {

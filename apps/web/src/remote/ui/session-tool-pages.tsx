@@ -1,4 +1,4 @@
-import { Index, Show, createMemo, createSignal, type JSX } from "solid-js"
+import { Index, Show, createEffect, createMemo, createSignal, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import type { RemoteMessageView } from "../projection"
@@ -111,6 +111,14 @@ export function SideChatsPage(props: { readonly onOpenSession: (sessionID: strin
   const [note, setNote] = createSignal<string>()
   const [busy, setBusy] = createSignal(false)
   const team = () => remote.state().team
+  let requestedRoot: string | undefined
+  createEffect(() => {
+    const current = team()
+    if (current?.status !== "ready") { requestedRoot = undefined; return }
+    if (requestedRoot === current.rootID) return
+    requestedRoot = current.rootID
+    void remote.store.loadTeamControls()
+  })
   const reply = async (sessionID: string, form: HTMLFormElement) => {
     const field = form.elements.namedItem("reply") as HTMLInputElement
     if (!field.value.trim() || busy()) return

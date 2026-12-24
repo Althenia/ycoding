@@ -5853,7 +5853,7 @@ async fn persistent_effort_adds_its_instructions_and_leaving_only_appends() {
         )
         .unwrap(),
     );
-    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-6.3-astra"}},"providers":{{"openai":{{"package":"@ai-sdk/openai","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-6.3-astra"}},"providers":{{"openai":{{"settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
     let local = Arc::new(local_services(
         &store,
         catalog,

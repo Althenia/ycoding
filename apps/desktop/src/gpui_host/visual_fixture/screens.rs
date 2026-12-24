@@ -900,14 +900,11 @@ fn decisions(state: &mut State) {
     let Read::Ready(context) = &mut companion.context else {
         return;
     };
-    let decision = |outcome, decided_by, action: &str, age: u64| GuardrailDecision {
+    let decision = |outcome, decided_by, rule: &str, age: u64| GuardrailDecision {
         created: Some(HOME_NOW - age),
         outcome,
         decided_by: Some(decided_by),
-        action: Some(action.into()),
-        rules: vec!["protected-files".into()],
-        scope: Some("session".into()),
-        resources: vec!["release/notes.md".into()],
+        rules: vec![rule.into()],
         session: Some(SESSION_ID.into()),
         request: Some(format!("req_{age}")),
         authority: Some("Sample owner".into()),
@@ -922,13 +919,13 @@ fn decisions(state: &mut State) {
             decision(
                 "Allowed once",
                 GuardrailDecisionMaker::Manual,
-                "edit",
+                "protected-files",
                 60_000,
             ),
             decision(
                 "Denied",
                 GuardrailDecisionMaker::DecisionModel,
-                "shell",
+                "destructive-shell",
                 3_600_000,
             ),
         ]),
@@ -1096,10 +1093,54 @@ fn state(id: usize) -> State {
     state
 }
 
+fn provider_variant(state: &mut ui::State, variant: &str) {
+    if variant == "none" {
+        state.models = Read::Unavailable;
+        return;
+    }
+    let Read::Ready(system) = &mut state.system else {
+        return;
+    };
+    let Some(ui::DisplayValue::List(providers)) = system.value.sections.get_mut("Providers") else {
+        return;
+    };
+    let text = |value: &str| ui::DisplayValue::Text(value.into());
+    providers.push(ui::DisplayValue::Fields(
+        [
+            ("id".to_owned(), text("openrouter")),
+            ("name".to_owned(), text("OpenRouter")),
+            (
+                "methods".to_owned(),
+                ui::DisplayValue::List(vec![ui::DisplayValue::Fields(
+                    [("type".to_owned(), text("key"))].into(),
+                )]),
+            ),
+        ]
+        .into(),
+    ));
+}
+
+fn provider_actions(variant: &str) -> Vec<management_console::Action> {
+    use management_console::{Action, ProviderFilter};
+    match variant {
+        "connected" => vec![
+            Action::More,
+            Action::ProviderFilter(ProviderFilter::Connected),
+        ],
+        "picked" => vec![Action::More, Action::SelectProvider("openrouter".into())],
+        "none" => vec![Action::ProviderFilter(ProviderFilter::Available)],
+        _ => Vec::new(),
+    }
+}
+
 pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Result<(), String> {
     let (number, light) = name
         .strip_suffix("-daylight")
         .map_or((name, false), |number| (number, true));
+    let (number, providers) = number
+        .split_once('-')
+        .map_or((number, None), |(number, variant)| (number, Some(variant)));
+    let providers = providers.map(str::to_owned);
     let id: usize = number
         .parse()
         .ok()
@@ -1125,7 +1166,11 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
         super::seal();
         shell::fix_clock(HOME_HOUR, HOME_NOW);
         cx.set_quit_mode(QuitMode::Explicit);
-        let app = Rc::new(Screens(RefCell::new(Arc::new(state(id)))));
+        let mut initial = state(id);
+        if let Some(variant) = &providers {
+            provider_variant(&mut initial, variant);
+        }
+        let app = Rc::new(Screens(RefCell::new(Arc::new(initial))));
         let layout = output.join("fixture-preferences").join("layout.json");
         let init = result.clone();
         let window = match cx.open_window(
@@ -1172,6 +1217,11 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
                             desktop.refresh(window, cx);
                             let destination = if id == 99 { 20 } else { id };
                             desktop.open_screen_destination(destination, window, cx);
+                            if let Some(variant) = &providers {
+                                for action in provider_actions(variant) {
+                                    desktop.handle(Action::Management(action), window, cx);
+                                }
+                            }
                             if id == 40 {
                                 desktop.companion.selected_source = Some("ses_child_build".into());
                             }
@@ -1291,6 +1341,7 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
                     "notice": notice,
                     "requestedViewport": [width, height],
                     "rasterSize": [image.width(), image.height()],
+                    "geometry": GEOMETRY.with(|geometry| geometry.borrow().clone()),
                 });
                 fs::write(output.join(format!("{stem}.json")), manifest.to_string())
                     .map_err(|error| error.to_string())
