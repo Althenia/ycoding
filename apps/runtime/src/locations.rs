@@ -19,6 +19,7 @@ use ycoding_core::session::{
     snapshot::GitSnapshots,
     store::Service as SessionStore,
 };
+use ycoding_core::skip;
 use ycoding_core::tools::policy::{
     Authority, Publisher,
     forms::Forms,
@@ -64,6 +65,7 @@ pub struct Configuration {
 type Key = (LosslessString, Option<LosslessString>);
 type Reviews = Arc<Mutex<BTreeMap<session::Id, BTreeSet<guardrail::RequestId>>>>;
 const PENDING_FORMS: &str = "session/forms/clean-restart";
+const FORMS_STAGE: &str = "pending forms";
 
 #[derive(Default)]
 pub(crate) struct Lifecycle(RwLock<()>);
@@ -1074,32 +1076,64 @@ impl Locations {
             .filter(|(_, form)| seen.insert((form.session_id.clone(), form.id.clone())))
             .map(|(_, form)| form.encode())
             .collect::<Vec<_>>();
-        if !self
-            .0
-            .invalid_forms
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-        {
-            let snapshot = self.0.client.snapshot().map_err(unavailable)?;
-            let retained =
-                resources::get_kv(&snapshot, &PENDING_FORMS.into()).map_err(unavailable)?;
-            let Some(JsonValue::Array(invalid)) = retained.as_ref().map(Document::value) else {
-                return Err(Failure::Unavailable(
-                    "Pending Form checkpoint is invalid".into(),
-                ));
-            };
-            rows.extend(invalid.iter().cloned());
+        let snapshot = self.0.client.snapshot().map_err(unavailable)?;
+        let stored = match resources::get_kv(&snapshot, &PENDING_FORMS.into()) {
+            Ok(stored) => stored,
+            Err(error) if error.stops_start() => return Err(unavailable(error)),
+            Err(_) => {
+                skip::report(FORMS_STAGE, PENDING_FORMS, skip::UNREADABLE);
+                return Ok(());
+            }
+        };
+        match stored.as_ref().map(Document::value) {
+            None => {}
+            Some(JsonValue::Array(stored)) => {
+                let invalid = self
+                    .0
+                    .invalid_forms
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                rows.extend(
+                    stored
+                        .iter()
+                        .filter(|row| form_owner(row).is_none_or(|id| invalid.contains(&id)))
+                        .cloned(),
+                );
+            }
+            Some(_) => {
+                skip::report(FORMS_STAGE, PENDING_FORMS, skip::UNREADABLE);
+                return Ok(());
+            }
         }
-        let document =
-            Document::<domain::Json>::new(JsonValue::Array(rows)).map_err(unavailable)?;
         let now = crate::ids::now_millis();
-        self.0
-            .client
-            .submit(move |tx| resources::set_kv(tx, &PENDING_FORMS.into(), &document, now))
-            .map_err(unavailable)?
-            .await
-            .map_err(unavailable)
+        let submitted =
+            Document::<domain::Json>::new(JsonValue::Array(rows)).and_then(|document| {
+                self.0
+                    .client
+                    .submit(move |tx| resources::set_kv(tx, &PENDING_FORMS.into(), &document, now))
+            });
+        let saved = match submitted {
+            Ok(receipt) => receipt.await,
+            Err(error) => Err(error),
+        };
+        match saved {
+            Ok(()) => Ok(()),
+            Err(error) if error.stops_start() => Err(unavailable(error)),
+            Err(_) => {
+                for owner in seen
+                    .into_iter()
+                    .map(|(owner, _)| owner)
+                    .collect::<BTreeSet<_>>()
+                {
+                    skip::report(
+                        FORMS_STAGE,
+                        &owner.to_utf8().unwrap_or_default(),
+                        skip::UNSAVED,
+                    );
+                }
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn check_form_checkpoint(&self, id: &session::Id) -> Result<(), Failure> {
@@ -1119,29 +1153,32 @@ impl Locations {
 
     pub(crate) async fn restore_forms(&self) -> Result<(), Failure> {
         let snapshot = self.0.client.snapshot().map_err(unavailable)?;
-        let Some(document) =
-            resources::get_kv(&snapshot, &PENDING_FORMS.into()).map_err(unavailable)?
-        else {
+        let document = match resources::get_kv(&snapshot, &PENDING_FORMS.into()) {
+            Ok(document) => document,
+            Err(error) if error.stops_start() => return Err(unavailable(error)),
+            Err(_) => {
+                skip::report(FORMS_STAGE, PENDING_FORMS, skip::UNREADABLE);
+                return Ok(());
+            }
+        };
+        let Some(document) = document else {
             return Ok(());
         };
         drop(snapshot);
         let JsonValue::Array(rows) = document.value() else {
-            return Err(Failure::Unavailable(
-                "Pending Form checkpoint is invalid".into(),
-            ));
+            skip::report(FORMS_STAGE, PENDING_FORMS, skip::UNREADABLE);
+            return Ok(());
         };
-        let invalid_owner = || Failure::Unavailable("Pending Form owner is invalid".into());
+        let mut retained = Vec::new();
         let mut invalid = BTreeSet::new();
         let mut entries = Vec::with_capacity(rows.len());
         let mut forms = BTreeSet::new();
         for row in rows {
-            let JsonValue::Object(object) = row else {
-                return Err(invalid_owner());
+            let Some(id) = form_owner(row) else {
+                skip::report(FORMS_STAGE, PENDING_FORMS, skip::UNREADABLE);
+                retained.push(row.clone());
+                continue;
             };
-            let Some(JsonValue::String(raw_id)) = object.get(&"sessionID".into()) else {
-                return Err(invalid_owner());
-            };
-            let id = session::Id::new(raw_id.clone()).map_err(|_| invalid_owner())?;
             let form = form::Info::decode(row).ok().filter(|f| {
                 ycoding_core::tools::policy::forms::validate_fields(&f.fields.0).is_ok()
             });
@@ -1149,34 +1186,40 @@ impl Locations {
                 .as_ref()
                 .is_none_or(|form| !forms.insert((id.clone(), form.id.clone())))
             {
-                if self
-                    .0
-                    .sessions
-                    .get_async(&id)
-                    .await
-                    .map_err(unavailable)?
-                    .is_none()
-                {
-                    return Err(invalid_owner());
-                }
                 invalid.insert(id.clone());
             }
             entries.push((id, row, form));
         }
-        let mut retained = Vec::new();
         for (id, row, form) in entries {
+            let owner = id.as_lossless().as_str().unwrap_or("unknown");
             if invalid.contains(&id) {
+                skip::report(FORMS_STAGE, owner, skip::UNUSABLE);
                 retained.push(row.clone());
                 continue;
             }
-            let Some(session) = self.0.sessions.get_async(&id).await.map_err(unavailable)? else {
+            let session = match self.0.sessions.get_async(&id).await {
+                Ok(session) => session,
+                Err(error) if error.stops_start() => return Err(unavailable(error)),
+                Err(_) => {
+                    skip::report(FORMS_STAGE, owner, skip::UNREADABLE);
+                    retained.push(row.clone());
+                    invalid.insert(id.clone());
+                    continue;
+                }
+            };
+            let (Some(session), Some(form)) = (session, form) else {
                 continue;
             };
             if session.time.archived.is_none()
                 && session.scope == ycoding_core::ycoding_schema::session_scope::Scope::Bound
+                && self.restore_form_for_session(&session, form).is_err()
             {
-                let form = form.ok_or_else(invalid_owner)?;
-                self.restore_form_for_session(&session, form)?;
+                if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(Failure::Unavailable("Location map is closed".into()));
+                }
+                skip::report(FORMS_STAGE, owner, skip::UNUSABLE);
+                retained.push(row.clone());
+                invalid.insert(id.clone());
             }
         }
         let now = crate::ids::now_millis();
@@ -2957,6 +3000,16 @@ fn find<T: TableSpec>(
 
 fn unavailable(_: Error) -> Failure {
     Failure::Unavailable("Session store unavailable".into())
+}
+
+fn form_owner(row: &JsonValue) -> Option<session::Id> {
+    let JsonValue::Object(object) = row else {
+        return None;
+    };
+    let Some(JsonValue::String(id)) = object.get(&"sessionID".into()) else {
+        return None;
+    };
+    session::Id::new(id.clone()).ok()
 }
 
 fn unrepresentable() -> Failure {

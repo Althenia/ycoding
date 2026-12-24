@@ -1,5 +1,8 @@
 use super::{FAMILY_LIMIT, Fallible, GoalDecisions, PAGE, Requirement, candidate::Fence, readable};
-use crate::session::{autonomy::State, key, orchestration::Atomic, prompt_cache::sha256};
+use crate::{
+    session::{autonomy::State, key, orchestration::Atomic, prompt_cache::sha256},
+    skip,
+};
 use std::{collections::BTreeSet, ops::Bound, sync::Arc};
 use ycoding_schema::session;
 use ycoding_store::{
@@ -148,7 +151,8 @@ impl GoalDecisions {
                 let prefix = key(parent.as_lossless());
                 let mut after = None;
                 loop {
-                    let page = snapshot.index_range::<SessionTable>(
+                    let page = skip::index_page::<SessionTable>(
+                        &snapshot,
                         "session_parent_idx",
                         IndexQuery {
                             lower: Bound::Unbounded,
@@ -158,13 +162,10 @@ impl GoalDecisions {
                             after: after.as_ref(),
                             limit: PAGE,
                         },
+                        "goal family",
                     )?;
-                    let Some(last) = page.last() else {
-                        break;
-                    };
-                    after = Some(last.cursor.clone());
-                    for entry in &page {
-                        let Some(child) = to_row(&entry.record) else {
+                    for record in &page.records {
+                        let Some(child) = to_row(record) else {
                             continue;
                         };
                         if (prune && eligible(&child)) || !seen.insert(child.id.clone()) {
@@ -172,7 +173,8 @@ impl GoalDecisions {
                         }
                         next.push(child);
                     }
-                    if rows.len() + next.len() >= FAMILY_LIMIT {
+                    after = page.next;
+                    if after.is_none() || rows.len() + next.len() >= FAMILY_LIMIT {
                         break;
                     }
                 }

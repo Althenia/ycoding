@@ -925,6 +925,8 @@ fn compact_model(left: &mut [Vec<Seg>], over: usize) -> bool {
     false
 }
 
+const REPAIR_MARK: &str = "Repair Session, not kept";
+
 pub(crate) fn footer(
     app: &App,
     (width, height): (usize, usize),
@@ -972,6 +974,9 @@ pub(crate) fn footer(
             )],
         );
     }
+    if app.repair_notice.is_some() {
+        left.insert(0, vec![seg(REPAIR_MARK, ink(WARNING), None)]);
+    }
     let mut right = status_keys(app);
     let span = |items: &[Vec<Seg>], gap: usize| {
         items.iter().map(|item| measure(item)).sum::<usize>() + items.len().saturating_sub(1) * gap
@@ -992,7 +997,8 @@ pub(crate) fn footer(
     };
     let mandatory_safety = |item: &Vec<Seg>| {
         item.first().is_some_and(|seg| {
-            (full_access && seg.intent == Some(Intent::Run(Command::Sandbox)))
+            seg.text == REPAIR_MARK
+                || (full_access && seg.intent == Some(Intent::Run(Command::Sandbox)))
                 || (seg.intent == Some(Intent::Run(Command::Approval)) && !idle(item))
                 || matches!(
                     seg.intent,

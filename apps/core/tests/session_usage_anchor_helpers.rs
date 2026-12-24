@@ -27,10 +27,7 @@ use ycoding_schema::{
     DomainDecode, JsonValue, ObjectEncoder, parse_json, session, session_message, session_pending,
     stringify_json, usage_anchor,
 };
-use ycoding_store::{
-    IndexOrder, Store,
-    session::{Append, NewEvent, append},
-};
+use ycoding_store::{IndexOrder, Store};
 
 #[path = "session_support/generation.rs"]
 mod generation;
@@ -45,6 +42,17 @@ type Ledger = ycoding_store::resources::Request;
 
 const PROMPT: &str = "Fix failing build";
 const DECISION: &str = r#"{"provider":"agent","request":{"state":{"action":"read"},"questions":[{"type":"choice","name":"route","instructions":"Choose based on evidence","choices":[{"value":"keep-current"},{"value":"review"}]}]}}"#;
+
+fn on_product_stack<F: std::future::Future<Output = ()>>(
+    test: impl FnOnce() -> F + Send + 'static,
+) {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| compio::runtime::Runtime::new().unwrap().block_on(test()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
     ycoding_core::exec::timeout(Duration::from_secs(30), future)
@@ -320,175 +328,182 @@ fn request(session: &str, input: &str, event: &str) -> Request {
     }
 }
 
-#[compio::test]
-async fn a_title_request_is_attributed_to_the_resolved_first_prompt() {
-    for (first, expected) in [
-        (First::Admitted, Some(anchor("ses_one", "msg_first"))),
-        (
-            First::CausedByAnotherSession,
-            Some(anchor("ses_two", "msg_origin")),
-        ),
-        (First::SeededWithoutAdmission, None),
-    ] {
-        let mut world = world(first, false).await;
-        assert_eq!(recorded_anchor(&world.title().await), expected);
-        within(world.server).await.unwrap();
-    }
+#[test]
+fn a_title_request_is_attributed_to_the_resolved_first_prompt() {
+    on_product_stack(|| async {
+        for (first, expected) in [
+            (First::Admitted, Some(anchor("ses_one", "msg_first"))),
+            (
+                First::CausedByAnotherSession,
+                Some(anchor("ses_two", "msg_origin")),
+            ),
+            (First::SeededWithoutAdmission, None),
+        ] {
+            let mut world = world(first, false).await;
+            assert_eq!(recorded_anchor(&world.title().await), expected);
+            within(world.server).await.unwrap();
+        }
+    })
 }
 
-#[compio::test]
-async fn a_decision_request_is_attributed_to_the_sessions_current_prompt_or_to_none() {
-    for (first, expected) in [
-        (First::Admitted, Some(anchor("ses_one", "msg_first"))),
-        (
-            First::CausedByAnotherSession,
-            Some(anchor("ses_two", "msg_origin")),
-        ),
-        (First::SeededWithoutAdmission, None),
-    ] {
-        let mut world = world(first, true).await;
-        assert_eq!(recorded_anchor(&world.decision().await), expected);
-        within(world.server).await.unwrap();
-    }
+#[test]
+fn a_decision_request_is_attributed_to_the_sessions_current_prompt_or_to_none() {
+    on_product_stack(|| async {
+        for (first, expected) in [
+            (First::Admitted, Some(anchor("ses_one", "msg_first"))),
+            (
+                First::CausedByAnotherSession,
+                Some(anchor("ses_two", "msg_origin")),
+            ),
+            (First::SeededWithoutAdmission, None),
+        ] {
+            let mut world = world(first, true).await;
+            assert_eq!(recorded_anchor(&world.decision().await), expected);
+            within(world.server).await.unwrap();
+        }
+    })
 }
 
-fn admit_seeded_user(f: &Fixture) {
+async fn promote_anchor_prompt(f: &Fixture) {
+    f.sessions
+        .admit_input_attributed(request("ses_one", "msg_anchor", "evt_anchor_user"), None)
+        .await
+        .unwrap();
+    assert_eq!(f.sessions.promote_steers(&f.id, 6).await.unwrap(), 1);
     f.store
         .submit(|tx| {
-            let appended = append(
+            ycoding_store::session::MessageTable::insert(
                 tx,
-                &NewEvent {
-                    id: "evt_anchor_user".into(),
-                    aggregate_id: generation::SESSION.into(),
-                    created: 5,
-                    type_: "session.input.admitted.1".into(),
-                    data: ObjectEncoder::new()
-                        .field("sessionID", generation::SESSION)
-                        .field("inputID", "msg_user")
-                        .field(
-                            "input",
-                            &session_pending::Message::decode(
-                                &parse_json(
-                                    r#"{"type":"user","data":{"text":"Seeded"},"delivery":"steer"}"#,
-                                )
-                                .unwrap(),
-                            )
-                            .unwrap(),
-                        )
-                        .finish(),
+                &ycoding_store::session::Message {
+                    id: "msg_anchor_answer".into(),
+                    session_id: "ses_one".into(),
+                    type_: "assistant".into(),
+                    seq: 100,
+                    time_created: 100,
+                    time_updated: 100,
+                    data: parse_json(
+                        r#"{"agent":"build","model":{"providerID":"openai","id":"gpt-reasoning"},"content":[{"type":"text","text":"The build passes now."}],"time":{"created":100,"completed":101}}"#,
+                    )
+                    .unwrap(),
                 },
-                None,
             )?;
-            match appended {
-                Append::Appended(_) => Ok(()),
-                _ => Err(ycoding_store::Error::Rejected("duplicate admitted event")),
-            }
+            ycoding_store::session::SequenceTable::put(
+                tx,
+                &ycoding_store::session::Sequence {
+                    aggregate_id: "ses_one".into(),
+                    seq: 100,
+                    owner_id: None,
+                },
+            )
         })
         .unwrap()
         .wait()
         .unwrap();
 }
 
-#[compio::test]
-async fn prediction_and_prompt_requests_are_attributed_at_entry() {
-    within(async {
-        for admitted in [false, true] {
-            let expected = admitted.then(|| anchor("ses_one", "msg_user"));
+#[test]
+fn prediction_and_prompt_requests_are_attributed_at_entry() {
+    on_product_stack(|| async {
+        within(async {
+            for admitted in [false, true] {
+                let expected = admitted.then(|| anchor("ses_one", "msg_anchor"));
 
-            let f = Fixture::new(Options::default()).await;
-            f.provider
-                .reply(Reply::Text("Run the focused tests".into()));
-            if admitted {
-                admit_seeded_user(&f);
-            }
-            assert!(
-                f.prediction()
-                    .request(&f.id, ycoding_core::session::prediction::Input::default())
-                    .await
-                    .is_some()
-            );
-            assert_eq!(
-                recorded_anchor(&ledger(&f.store, "ses_one", "prediction")),
-                expected
-            );
+                let f = Fixture::new(Options::default()).await;
+                f.provider
+                    .reply(Reply::Text("Run the focused tests".into()));
+                if admitted {
+                    promote_anchor_prompt(&f).await;
+                }
+                assert!(
+                    f.prediction()
+                        .request(&f.id, ycoding_core::session::prediction::Input::default())
+                        .await
+                        .is_some()
+                );
+                assert_eq!(
+                    recorded_anchor(&ledger(&f.store, "ses_one", "prediction")),
+                    expected
+                );
 
-            let f = Fixture::new(Options::default()).await;
-            f.provider.reply(Reply::Text(
-                "Fix the build, keep the API, and run the tests.".into(),
-            ));
-            if admitted {
-                admit_seeded_user(&f);
+                let f = Fixture::new(Options::default()).await;
+                f.provider.reply(Reply::Text(
+                    "Fix the build, keep the API, and run the tests.".into(),
+                ));
+                if admitted {
+                    promote_anchor_prompt(&f).await;
+                }
+                assert!(
+                    f.prompts()
+                        .request(
+                            &f.id,
+                            Input {
+                                mode: Mode::Steer,
+                                intent: "Cover the regression".into(),
+                                memory: vec![],
+                            },
+                        )
+                        .await
+                        .is_some()
+                );
+                assert_eq!(
+                    recorded_anchor(&ledger(&f.store, "ses_one", "prompt")),
+                    expected
+                );
             }
-            assert!(
-                f.prompts()
-                    .request(
-                        &f.id,
-                        Input {
-                            mode: Mode::Steer,
-                            intent: "Cover the regression".into(),
-                            memory: vec![],
-                        },
-                    )
-                    .await
-                    .is_some()
-            );
-            assert_eq!(
-                recorded_anchor(&ledger(&f.store, "ses_one", "prompt")),
-                expected
-            );
-        }
+        })
+        .await;
     })
-    .await;
 }
 
-#[compio::test]
-async fn a_goal_request_is_attributed_at_entry() {
-    within(async {
-        for admitted in [false, true] {
-            let f = Fixture::new(Options {
-                goal: true,
-                ..Options::default()
-            })
-            .await;
-            f.provider
-                .reply(Reply::Text("Inspect the migration next.".into()));
-            if admitted {
-                admit_seeded_user(&f);
+#[test]
+fn a_goal_request_is_attributed_at_entry() {
+    on_product_stack(|| async {
+        within(async {
+            for admitted in [false, true] {
+                let f = Fixture::new(Options {
+                    goal: true,
+                    ..Options::default()
+                })
+                .await;
+                f.provider
+                    .reply(Reply::Text("Inspect the migration next.".into()));
+                if admitted {
+                    promote_anchor_prompt(&f).await;
+                }
+                let agents = ycoding_core::resources::domain_state::DomainState::new(
+                    agent::Service::new(vec![goal::agent()]),
+                );
+                let generate = Arc::new(generation::local_with_settings(
+                    &f.store,
+                    &f.provider.address,
+                    Settings::default(),
+                ));
+                let serving = f.dependencies.location.clone();
+                let service = goal::Service::new(
+                    f.sessions.clone(),
+                    Arc::new(move |location| {
+                        (location == &serving).then(|| goal::Environment {
+                            location: serving.clone(),
+                            agents: agents.clone(),
+                            generate: generate.clone(),
+                        })
+                    }),
+                );
+                let session = f.sessions.get(&f.id).unwrap().unwrap();
+                service
+                    .start(
+                        &session,
+                        &Goal::new("Finish the migration", None, None),
+                        &Cancellation::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    recorded_anchor(&ledger(&f.store, "ses_one", "goal")),
+                    admitted.then(|| anchor("ses_one", "msg_anchor"))
+                );
             }
-            let agents =
-                ycoding_core::resources::domain_state::DomainState::new(agent::Service::new(vec![
-                    goal::agent(),
-                ]));
-            let generate = Arc::new(generation::local_with_settings(
-                &f.store,
-                &f.provider.address,
-                Settings::default(),
-            ));
-            let serving = f.dependencies.location.clone();
-            let service = goal::Service::new(
-                f.sessions.clone(),
-                Arc::new(move |location| {
-                    (location == &serving).then(|| goal::Environment {
-                        location: serving.clone(),
-                        agents: agents.clone(),
-                        generate: generate.clone(),
-                    })
-                }),
-            );
-            let session = f.sessions.get(&f.id).unwrap().unwrap();
-            service
-                .start(
-                    &session,
-                    &Goal::new("Finish the migration", None, None),
-                    &Cancellation::default(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                recorded_anchor(&ledger(&f.store, "ses_one", "goal")),
-                admitted.then(|| anchor("ses_one", "msg_user"))
-            );
-        }
+        })
+        .await;
     })
-    .await;
 }

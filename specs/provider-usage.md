@@ -97,6 +97,8 @@ Successful API snapshots are cached by provider and credential identity. Concurr
 
 Observed response data is stored separately and can be bound to a credential account generation. A newer observation takes precedence over overlapping API windows. Claude account-bound response headers retain non-overlapping cached OAuth windows. Only the background publisher loads missing OAuth snapshots and refreshes them on the [configured schedule](../docs/configuration.md#provider-usage-reporting); a failed refresh retains a stale snapshot, or the observed quota and a safe error message when no snapshot exists. Cache-only reads do not fetch. A scheduled refresh does not erase a newer observation.
 
+When the publisher cannot read the credential revision, it skips the provider check, uses up the pending refresh, defers due checks to their next scheduled time and publishes the failed state. It does not retry at once: the next refresh asks again, and otherwise the failed state is rechecked when it expires after 60 seconds or a check becomes due.
+
 No cache key contains a credential secret.
 
 ## Optional Codex app-server configuration

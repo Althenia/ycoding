@@ -1,7 +1,10 @@
 use super::{Fallible, GoalDecisions, PAGE};
-use crate::session::{
-    key,
-    question_settlement::{self, DIRTY, KIND},
+use crate::{
+    session::{
+        key,
+        question_settlement::{self, DIRTY, KIND},
+    },
+    skip,
 };
 use std::ops::Bound;
 use ycoding_schema::{LosslessString, session};
@@ -184,12 +187,21 @@ impl GoalDecisions {
         let upper = key(&format!("{DIRTY}g").into()); // keys have lowercase SHA-256 suffixes
         let mut first_error = None;
         loop {
-            let page = self.0.client.snapshot()?.scan::<KvTable>(
+            let page = self.0.client.snapshot()?.scan_each::<KvTable>(
                 Bound::Excluded(&previous),
                 Bound::Excluded(&upper),
                 PAGE,
             )?;
-            for row in &page {
+            for (stored, row) in &page {
+                previous.clone_from(stored);
+                let Ok(row) = row else {
+                    skip::report(
+                        "goal question settlement",
+                        &skip::item(stored),
+                        skip::UNREADABLE,
+                    );
+                    continue;
+                };
                 let applied = match question_settlement::pending(row) {
                     Ok((member, _)) => self
                         .recover_question_settlements(&member, None)
@@ -200,7 +212,6 @@ impl GoalDecisions {
                 if let Err(error) = applied {
                     first_error.get_or_insert(error);
                 }
-                previous = key(&row.key);
             }
             if page.len() < PAGE {
                 return first_error.map_or(Ok(()), Err);

@@ -577,7 +577,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
 
     async resume(input, local = false) {
       const lease = requireLease(input)
-      if (!lease.paused) throw new ChromeFault("stale")
+      if (!lease.paused && local) throw new ChromeFault("stale")
       if (lease.busy) throw new ChromeFault("busy")
       const fence = () => { if (leases.get(lease.id) !== lease || now() >= lease.expiresAt) throw new ChromeFault("stopped") }
       lease.busy = true

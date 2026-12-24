@@ -5160,6 +5160,7 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(client.drain_observers(Duration::from_secs(5)));
         let router = DotEventRouter::with_messenger(
             feed.clone(),
             sessions.clone(),

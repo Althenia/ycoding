@@ -2035,4 +2035,16 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(saved, format!("{big} trailing"));
     }
+
+    #[test]
+    fn a_delta_far_above_the_record_limit_is_checkpointed_in_small_chunks() {
+        let delta = "\u{e9}a".repeat(24 * 1024 * 1024);
+        let chunks = super::split_utf8_chunks(&delta, crate::session::draft::CHECKPOINT_MAX_BYTES);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.len() <= crate::session::draft::CHECKPOINT_MAX_BYTES)
+        );
+        assert_eq!(chunks.concat(), delta);
+    }
 }

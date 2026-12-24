@@ -80,7 +80,8 @@ impl Service {
             let mut cursor = None;
             let mut taken = 0;
             while taken <= limit {
-                let page = snapshot.index_range::<EventTable>(
+                let page = crate::skip::index_page::<EventTable>(
+                    &snapshot,
                     "event_aggregate_type_seq_idx",
                     IndexQuery {
                         lower: lower
@@ -92,11 +93,12 @@ impl Service {
                         after: cursor.as_ref(),
                         limit: (limit + 1 - taken).min(128),
                     },
+                    STAGE,
                 )?;
-                let Some(last) = page.last() else { break };
-                cursor = Some(last.cursor.clone());
-                taken += page.len();
-                rows.extend(page.into_iter().map(|row| row.record));
+                taken += page.records.len();
+                rows.extend(page.records);
+                let Some(next) = page.next else { break };
+                cursor = Some(next);
             }
         }
         rows.sort_by_key(|row| row.seq);
@@ -140,7 +142,8 @@ impl Service {
         let mut cursor = None;
         let mut events = Vec::new();
         while events.len() < limit {
-            let rows = snapshot.index_range::<EventTable>(
+            let page = crate::skip::index_page::<EventTable>(
+                &snapshot,
                 "event_aggregate_seq_idx",
                 IndexQuery {
                     lower: lower
@@ -152,17 +155,17 @@ impl Service {
                     after: cursor.as_ref(),
                     limit: (limit - events.len()).min(128),
                 },
+                STAGE,
             )?;
-            if rows.is_empty() {
-                break;
-            }
-            cursor = rows.last().map(|row| row.cursor.clone());
             events.extend(
-                rows.into_iter()
-                    .filter(|row| row.record.type_.as_str() != Some("session.tool.progress.1"))
-                    .map(|row| Entry::from_event(&row.record))
+                page.records
+                    .iter()
+                    .filter(|row| row.type_.as_str() != Some("session.tool.progress.1"))
+                    .map(Entry::from_event)
                     .collect::<Result<Vec<_>, Error>>()?,
             );
+            let Some(next) = page.next else { break };
+            cursor = Some(next);
         }
         let sequence = tables::latest_sequence(&snapshot, id.as_lossless())?;
         Ok(Page {
@@ -171,6 +174,8 @@ impl Service {
         })
     }
 }
+
+const STAGE: &str = "session log";
 
 fn version(type_: &ycoding_schema::LosslessString) -> i64 {
     type_

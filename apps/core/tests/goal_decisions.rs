@@ -1,3 +1,4 @@
+mod cut_support;
 #[path = "session_support/deferred.rs"]
 mod deferred;
 include!("policy_fixture.rs");
@@ -2247,4 +2248,42 @@ async fn durable_goal_triggers_committed_while_stopped_catch_up_from_cursor() {
     assert!(after.cursor >= during.high_water);
     assert!(harness.questions.list().is_empty());
     restarted.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn startup_recovery_passes_over_a_goal_owner_that_cannot_be_read() {
+    let harness = Harness::new();
+    let cut = harness.owner("ses_cut", true, "manual");
+    let owner = harness.owner("ses_first", true, "manual");
+    let wait = harness.ask(&owner, "que_first", FAST);
+    harness.answers(&owner, DecisionMode::Auto).await;
+    let key = tuple_key(&[KeyPart::String(cut.as_lossless())]);
+    let stored = key.clone();
+    harness
+        .fixture
+        .store
+        .submit(move |tx| {
+            let row = tx.get::<SessionTable>(&stored)?.unwrap();
+            tx.put::<cut_support::Cut<SessionTable>>(&row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let steer = RestartSteer(AtomicUsize::new(0), Some("Resume the work."));
+
+    harness.goals(true).recover_restart(&steer).await;
+
+    ycoding_core::exec::timeout(Duration::from_secs(2), wait)
+        .await
+        .unwrap();
+    assert_eq!(harness.outcomes(&owner), vec!["settled:allowed"]);
+    assert!(
+        harness
+            .fixture
+            .store
+            .snapshot()
+            .unwrap()
+            .get::<SessionTable>(&key)
+            .is_err()
+    );
 }

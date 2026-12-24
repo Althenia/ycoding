@@ -241,6 +241,7 @@ struct Inner {
     project: ProjectId,
     publish: Publisher,
     pending: Tracked<BTreeMap<permission::Id, Pending>>,
+    typed: Mutex<Vec<(SessionId, permission::Rule)>>,
     reconsidering: Arc<Mutex<BTreeSet<permission::Id>>>,
     context: OnceLock<Arc<crate::coordination::decision_context::Service>>,
     reviews: OnceLock<(Reviews, LosslessString)>,
@@ -331,6 +332,7 @@ impl Permissions {
             project,
             publish,
             pending: Tracked::new(BTreeMap::new()),
+            typed: Default::default(),
             reconsidering: Arc::new(Mutex::new(BTreeSet::new())),
             context: OnceLock::new(),
             reviews: OnceLock::new(),
@@ -954,6 +956,17 @@ impl Permissions {
     }
 
     fn remembered_rules(&self, authority: &SessionAuthority) -> Result<permission::Ruleset, Error> {
+        if authority.unknown_rules {
+            return Ok(self
+                .0
+                .typed
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .filter(|(root, _)| root == &authority.root_session_id)
+                .map(|(_, rule)| rule.clone())
+                .collect());
+        }
         let mut rules = self.0.saved.rules(&self.0.project)?;
         rules.extend(self.family_rules(
             &authority.root_session_id,
@@ -1716,12 +1729,29 @@ impl Permissions {
             && !save.is_empty()
         {
             let authority = self.configured(&item.request, item.agent.as_ref())?;
-            self.approve_family(
-                &authority.root_session_id,
-                &item.request.action,
-                save,
-                authority.root_autonomy.execution,
-            )?;
+            if authority.unknown_rules {
+                self.0
+                    .typed
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .extend(save.iter().map(|resource| {
+                        (
+                            authority.root_session_id.clone(),
+                            permission::Rule {
+                                action: item.request.action.clone(),
+                                resource: resource.clone(),
+                                effect: permission::Effect("allow".into()),
+                            },
+                        )
+                    }));
+            } else {
+                self.approve_family(
+                    &authority.root_session_id,
+                    &item.request.action,
+                    save,
+                    authority.root_autonomy.execution,
+                )?;
+            }
         }
         let item = pending.remove(id).expect("pending request held by lock");
         let result = if reject {

@@ -2139,7 +2139,7 @@ impl Driver {
         if self.machine.close_cause() == Some("ping_timeout") {
             tracing::warn!(
                 silent_ms = ?self.machine.silent_ms(self.now()),
-                waiting_frames = std::iter::from_fn(|| carrier.try_recv()).count(),
+                waiting_frames = crate::wire_trace::waiting_frames(carrier),
                 queued_bytes = self.machine.ping_timeout_backlog().map(|at| at.queued_bytes), unacknowledged_bytes = self.machine.ping_timeout_backlog().map(|at| at.unacknowledged_bytes),
                 "remote ping timeout"
             );
@@ -2764,5 +2764,115 @@ mod tests {
         .await;
         assert_eq!(conflict_outcome, BackoffOutcome::Retry);
         assert!(conflict_started.elapsed() >= Duration::from_millis(40));
+    }
+
+    #[test]
+    fn a_ping_timeout_with_the_relay_gone_is_logged_at_once() {
+        crate::wire_trace::departed_peer::closes_within_five_seconds(|progress| async move {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(std::io::sink)
+                    .finish(),
+            );
+            let environment = crate::server::test_shared(
+                crate::Services {
+                    identity: crate::Identity {
+                        version: "test".into(),
+                        pid: 1,
+                        source_epoch: "source".into(),
+                    },
+                    auth: crate::LocalAuth::disabled(),
+                    cors: vec![],
+                    budgets: Default::default(),
+                    core: None,
+                },
+                crate::handlers::standard().unwrap(),
+            )
+            .environment
+            .clone();
+            let config = |local_role, peer_role, connection_epoch: &str| Config {
+                local_role,
+                peer_role,
+                source_epoch: "source".into(),
+                connection_epoch: connection_epoch.into(),
+                budgets: ycoding_protocol::connection::Budgets {
+                    ping_interval_ms: 1_000,
+                    ..Default::default()
+                },
+                authorized_sessions: BTreeSet::new(),
+                authorized_workspaces: BTreeSet::new(),
+                reservation: None,
+                event_types: BTreeSet::from([v5::PublicEvent::full_name()]),
+                tracks: false,
+            };
+            let mut machine = Connection::new(
+                config(v5::PeerRole::Agent, v5::PeerRole::Relay, ""),
+                ycoding_protocol::OPERATIONS.clone(),
+                0,
+            )
+            .unwrap();
+            let mut relay = Connection::new(
+                config(v5::PeerRole::Relay, v5::PeerRole::Agent, "epoch"),
+                ycoding_protocol::OPERATIONS.clone(),
+                0,
+            )
+            .unwrap();
+            let transfer = |from: &mut Connection, to: &mut Connection, now| {
+                while let Some(prepared) = from.prepare_handoff(now) {
+                    let bytes = prepared.frame().encode_to_vec();
+                    let frame = ycoding_protocol::decode_strict::<v5::Frame>(&bytes).unwrap();
+                    from.handoff(prepared, bytes.len() as u64, now).unwrap();
+                    let token = to.admit_incoming(bytes.len() as u64).unwrap();
+                    to.accept_incoming(&token, frame, now).unwrap();
+                }
+            };
+            machine.set_pong_timeout_ms(ycoding_protocol::connection::RELAY_PONG_TIMEOUT_MS);
+            machine.start(0).unwrap();
+            for _ in 0..8 {
+                transfer(&mut machine, &mut relay, 0);
+                transfer(&mut relay, &mut machine, 0);
+            }
+            assert!(machine.is_established());
+            let _ = machine.advance(2_000);
+            while let Some(prepared) = machine.prepare_handoff(2_000) {
+                let bytes = prepared.frame().encode_to_vec().len() as u64;
+                machine.handoff(prepared, bytes, 2_000).unwrap();
+            }
+            let _ = machine.advance(60_000);
+            assert_eq!(machine.close_cause(), Some("ping_timeout"));
+            let wake = Arc::new(WaitQueue::new());
+            let driver = Driver {
+                machine,
+                peer: Peer::authenticate(
+                    &crate::connector::Enrolled::new("https://example.test", "device".into())
+                        .unwrap(),
+                    &crate::connector::Credential::new(
+                        "token".into(),
+                        1,
+                        "https://example.test".into(),
+                        "device".into(),
+                    ),
+                    0,
+                )
+                .unwrap(),
+                epoch: "epoch".into(),
+                started: Instant::now(),
+                work: BTreeMap::new(),
+                responses: VecDeque::new(),
+                response_turns: Default::default(),
+                transfers: VecDeque::new(),
+                active_transfers: BTreeMap::new(),
+                next_transfer: 1,
+                established: true,
+                events: events::Interests::new(environment, wake),
+                notifications: notifications::Notifications::new(),
+                track_stop: watch::channel(false).0,
+                dynamic_tracks: crate::tracks::DynamicTracks::default(),
+                bound_tracks: BTreeMap::new(),
+            };
+            let mut carrier = crate::wire_trace::departed_peer::carrier().await;
+            progress.send(()).unwrap();
+            driver.log_ping_timeout(&mut carrier);
+        });
     }
 }

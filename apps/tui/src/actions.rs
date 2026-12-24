@@ -1517,6 +1517,56 @@ mod tests {
     }
 
     #[test]
+    fn a_repair_session_keeps_why_as_the_first_line_of_every_transcript() {
+        let reason = "unreadable record ".repeat(34)[..600].to_owned();
+        let notice =
+            format!("Your saved Sessions couldn't be opened: {reason}. This is a repair Session.");
+        let packed = |text: &str| text.split_whitespace().collect::<String>();
+        for size in [(80, 24), (110, 50)] {
+            let mut app = self::app(manual(false));
+            app.rail.hidden = true;
+            app.repair_notice = Some(notice.clone());
+            let screen = |app: &App| {
+                encode(&view::frame(app, size), (0, 0, size.0, size.1))
+                    .lines()
+                    .filter_map(|line| line.strip_prefix('|'))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let in_full = |app: &App| packed(&screen(app)).contains(&packed(&notice));
+            let marked = |app: &App| screen(app).contains("Repair Session, not kept");
+            app.id = None;
+            assert!(in_full(&app), "{}", screen(&app));
+            assert!(marked(&app), "{}", screen(&app));
+            app.id = Some("ses_palette_keyboard".into());
+            app.transcript.messages =
+                vec![json!({"id": "msg_1", "type": "user", "text": "first prompt", "time": {}})];
+            app.transcript.anchor = Some(crate::transcript::Anchor {
+                id: crate::view::REPAIR_NOTICE.into(),
+                line: 0,
+            });
+            assert!(in_full(&app), "{}", screen(&app));
+            app.transcript.messages = (0..40)
+                .map(|index| {
+                    json!({"id": format!("msg_{index}"), "type": "user", "text": "more", "time": {}})
+                })
+                .collect();
+            app.transcript.anchor = None;
+            assert!(
+                !screen(&app).contains("Your saved Sessions"),
+                "{}",
+                screen(&app)
+            );
+            assert!(marked(&app), "{}", screen(&app));
+            app.id = Some("ses_other".into());
+            app.transcript.info["id"] = json!("ses_other");
+            app.transcript.messages.clear();
+            app.transcript.anchor = None;
+            assert!(in_full(&app), "{}", screen(&app));
+        }
+    }
+
+    #[test]
     fn set_goal_on_an_active_goal_edits_it_and_stopping_is_a_separate_action() {
         for size in [(80, 24), (140, 42)] {
             let mut state = manual(false);

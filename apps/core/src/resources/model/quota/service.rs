@@ -1048,13 +1048,15 @@ impl Service {
             {
                 return Ok(false);
             }
-            if self.check_due()
-                || self.manual_check_waiting(&key)
-                || state
-                    .polled
-                    .get(&key)
-                    .is_none_or(|polled| polled.generation != generation)
-            {
+            let unpolled = state
+                .polled
+                .get(&key)
+                .is_none_or(|polled| polled.generation != generation);
+            let read_failed = state
+                .values
+                .get(&key)
+                .is_some_and(|value| value.generation == generation && value.credentials.is_none());
+            if self.check_due() || self.manual_check_waiting(&key) || (unpolled && !read_failed) {
                 return Ok(true);
             }
             if state
@@ -1324,12 +1326,13 @@ impl Service {
             .collect::<Vec<_>>();
         let providers = active.as_slice();
         self.hydrate_history(now.get()).await;
-        let progress = self
-            .credentials
-            .versions()
-            .is_ok()
-            .then(|| self.schedule_check(location, generation, providers, now.get()))
-            .flatten();
+        let progress = match self.credentials.versions() {
+            Ok(_) => self.schedule_check(location, generation, providers, now.get()),
+            Err(_) => {
+                self.skip_check(location);
+                None
+            }
+        };
         let Some(mut progress) = progress else {
             return self
                 .publish_current(views, location, generation, providers, now, true)
@@ -1693,7 +1696,8 @@ impl Service {
             let snapshot = store.snapshot()?;
             let lower = tuple_key(&[KeyPart::I64(now.saturating_sub(3_600_000))]);
             let upper = tuple_key(&[KeyPart::I64(now)]);
-            let rows = snapshot.index_range::<ProviderQuotaSampleTable>(
+            let page = crate::skip::index_page::<ProviderQuotaSampleTable>(
+                &snapshot,
                 "provider_quota_sample_observed_at_idx",
                 IndexQuery {
                     lower: Bound::Included(&lower),
@@ -1703,8 +1707,9 @@ impl Service {
                     after: None,
                     limit: 2048,
                 },
+                "quota history",
             )?;
-            Ok(rows.into_iter().map(|entry| entry.record).collect())
+            Ok(page.records)
         })
         .await;
         let Ok(Ok(mut rows)) = loaded else {
@@ -2797,6 +2802,24 @@ impl Service {
             }
         }
         snapshots
+    }
+
+    fn skip_check(&self, location: &location::Ref) {
+        let owner = publication_key(location);
+        let now = (self.clock)();
+        let interval = self.refresh_interval();
+        let mut checks = self
+            .checks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        checks.requested.remove(&owner);
+        for slot in checks
+            .slots
+            .values_mut()
+            .filter(|slot| slot.owners.contains(&owner) && slot.next <= now)
+        {
+            slot.next = following_deadline(slot.first, now, interval);
+        }
     }
 
     fn schedule_check(

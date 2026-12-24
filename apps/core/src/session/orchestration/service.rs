@@ -20,6 +20,7 @@ use crate::{
         shared_context, step_boundary, store,
         usage_attribution::{self, Attribution},
     },
+    skip,
     tools::policy::{
         ANSWER_THRESHOLD,
         goal_answer::{GOAL_VIA, GoalReconsider},
@@ -114,6 +115,12 @@ pub enum Error {
     Store(ycoding_store::Error),
     Execution(run_coordinator::Error),
     Cancelled,
+}
+
+impl Error {
+    pub fn stops_start(&self) -> bool {
+        matches!(self, Self::Store(error) if error.stops_start())
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -2264,8 +2271,7 @@ impl Service {
                     }
                     return Ok(rows);
                 }
-                let mut rows = snapshot
-                    .scan::<TaskTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
+                let mut rows = skip::all::<TaskTable>(&snapshot, "stale tasks")?
                     .into_iter()
                     .filter(|row| ACTIVE.contains(&state_of(row).as_str()))
                     .collect::<Vec<_>>();
@@ -2318,7 +2324,11 @@ impl Service {
                     continue;
                 }
             }
-            let child_id = session_id(&row.session_id)?;
+            let Some(child_id) =
+                super::recovery::skip_failed(&row.session_id, session_id(&row.session_id))?
+            else {
+                continue;
+            };
             let _guard = self.lock(&row.session_id).await;
             let expected = row.clone();
             let committed = self
@@ -2339,7 +2349,9 @@ impl Service {
                     )?;
                     Ok(true)
                 })?
-                .await?;
+                .await
+                .map_err(Error::Store);
+            let committed = super::recovery::skip_failed(&row.session_id, committed)? == Some(true);
             if committed {
                 self.release_reservation(&child_id);
                 ycoding_store::analytics::operations::record(

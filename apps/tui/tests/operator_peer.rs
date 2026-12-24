@@ -1558,7 +1558,7 @@ fn update_installs_only_the_newest_stable_release_after_verifying_signatures() {
     );
     assert_eq!(
         install.log(),
-        "ycoding-runtime --version\nycoding-runtime --paths\n"
+        "ycoding-runtime --version\nycoding-runtime --paths\nycoding-runtime config update --check\n"
     );
 }
 
@@ -1585,7 +1585,7 @@ async fn update_to_an_explicit_older_release_restarts_an_idle_server() {
     assert!(install.receipt().starts_with("0.15.1 "));
     assert_eq!(
         install.log(),
-        "ycoding-runtime --version\nycoding-runtime --paths\nycoding service restart\n"
+        "ycoding-runtime --version\nycoding-runtime --paths\nycoding service restart\nycoding-runtime config update --check\n"
     );
 }
 
@@ -1609,7 +1609,11 @@ async fn update_leaves_a_busy_server_running_unless_forced() {
                 stdout.ends_with("Interrupting 2 running Sessions to restart the background server...\nManaged runtime restarted (PID 4242)\nRestarted the background server; interrupted 2 running Sessions\n"),
                 "{stdout}"
             );
-            assert!(install.log().ends_with("ycoding service restart\n"));
+            assert!(
+                install
+                    .log()
+                    .ends_with("ycoding service restart\nycoding-runtime config update --check\n")
+            );
         } else {
             assert!(
                 stdout.ends_with("2 Sessions have running work, so the background server was not restarted. Run `ycoding service restart` to apply the update once they finish.\n"),
@@ -1706,7 +1710,11 @@ fn update_force_reinstalls_same_or_older_version_and_restarts_server_regardless(
         ),
         "{stdout}"
     );
-    assert!(install.log().ends_with("ycoding service restart\n"));
+    assert!(
+        install
+            .log()
+            .ends_with("ycoding service restart\nycoding-runtime config update --check\n")
+    );
 
     let newer = Install::new("0.15.3");
     newer.releases(&[("v0.15.2", false, false)]);
@@ -1719,7 +1727,11 @@ fn update_force_reinstalls_same_or_older_version_and_restarts_server_regardless(
         "{forced_stdout}"
     );
     assert!(newer.receipt().starts_with("0.15.2 "));
-    assert!(newer.log().ends_with("ycoding service restart\n"));
+    assert!(
+        newer
+            .log()
+            .ends_with("ycoding service restart\nycoding-runtime config update --check\n")
+    );
 }
 
 fn desktop_requests(version: &str) -> Vec<String> {

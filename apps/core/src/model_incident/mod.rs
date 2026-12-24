@@ -163,7 +163,8 @@ impl Service {
                     prefix.push(KeyPart::String(agent));
                 }
                 let prefix = tuple_key(&prefix);
-                client.snapshot()?.index_range::<IncidentTable>(
+                crate::skip::index_page::<IncidentTable>(
+                    &client.snapshot()?,
                     if input.agent.is_some() {
                         MODEL_AGENT_INDEX
                     } else {
@@ -177,14 +178,22 @@ impl Service {
                         after: None,
                         limit: limit as usize,
                     },
+                    "model incidents",
                 )
             })
             .await?;
         Ok(model_incident::Recent {
             items: rows
+                .records
                 .into_iter()
-                .map(|row| item(row.record))
-                .collect::<Result<_, Error>>()?,
+                .filter_map(|row| {
+                    item(row)
+                        .inspect_err(|_| {
+                            crate::skip::report("model incidents", "", crate::skip::UNUSABLE)
+                        })
+                        .ok()
+                })
+                .collect(),
         })
     }
 
@@ -200,7 +209,11 @@ impl Service {
                 let snapshot = client.snapshot()?;
                 Ok((
                     guidance::text(&snapshot, &model, now)?,
-                    snapshot.get::<GuidanceClearTable>(&watermark_key(&model))?,
+                    crate::skip::get::<GuidanceClearTable>(
+                        &snapshot,
+                        &watermark_key(&model),
+                        "model guidance",
+                    )?,
                 ))
             })
             .await?;

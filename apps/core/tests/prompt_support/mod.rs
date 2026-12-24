@@ -225,8 +225,8 @@ pub async fn effective_prompt(world: &PromptWorld, session: &str, agent_id: &str
 pub fn assert_swarm(text: &str) {
     for rule in [
         "Keep one writer per resource.",
-        "Leave the admitted operation with its owner.",
-        "Do not relaunch to recover output.",
+        "Leave admitted work with its owner.",
+        "Never poll, probe progress or relaunch to recover output.",
     ] {
         assert_eq!(text.matches(rule).count(), 1, "{rule}");
     }

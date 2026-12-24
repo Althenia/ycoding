@@ -31,6 +31,32 @@ pub enum Error {
 }
 
 impl Error {
+    pub fn stops_start(&self) -> bool {
+        match self {
+            Self::Io(_)
+            | Self::Storage(_)
+            | Self::CommitUncertain(_)
+            | Self::RollbackFailed(_)
+            | Self::DiskFull
+            | Self::StorageBudgetExceeded
+            | Self::WriterFenced
+            | Self::WriterPanicked
+            | Self::Closed
+            | Self::QueueFull
+            | Self::SnapshotLimit
+            | Self::InvalidConfiguration(_)
+            | Self::UnregisteredTable(_)
+            | Self::UnregisteredIndex
+            | Self::Reentrant
+            | Self::TransactionAborted => true,
+            Self::Incompatible(_)
+            | Self::Record(_)
+            | Self::Rejected(_)
+            | Self::Domain { .. }
+            | Self::UniqueViolation { .. } => false,
+        }
+    }
+
     /// Operator-facing startup diagnostic. Raw codec, filesystem and redb
     /// errors may contain paths, table contents or other private data.
     pub fn startup_guidance(&self) -> String {

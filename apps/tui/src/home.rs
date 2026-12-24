@@ -54,6 +54,7 @@ pub(crate) struct Geometry {
     cards: Option<usize>,
     end: usize,
     tray: Vec<Line>,
+    notice: Vec<Line>,
 }
 
 impl Geometry {
@@ -206,7 +207,10 @@ pub(crate) fn geometry(app: &App, (width, height): (usize, usize)) -> Geometry {
         centred
     };
     let bars = atelier::bar_rows(height);
-    let avail = height.saturating_sub(2 * bars);
+    let notice = app.repair_notice.as_ref().map_or_else(Vec::new, |notice| {
+        crate::view::repair_lines(notice, sheet.saturating_sub(2).max(1))
+    });
+    let avail = height.saturating_sub(2 * bars + notice.len());
     let tray = if height >= 20
         && app.slash.is_none()
         && matches!(app.modal, Modal::None)
@@ -254,7 +258,7 @@ pub(crate) fn geometry(app: &App, (width, height): (usize, usize)) -> Geometry {
         .then(|| crate::intro::zone(app, (width, height), avail.saturating_sub(rows)))
         .flatten();
     let lift = zone.unwrap_or(0);
-    let top = bars + avail.saturating_sub(rows + lift) / 2 + lift;
+    let top = bars + notice.len() + avail.saturating_sub(rows + lift) / 2 + lift;
     let mut at = top;
     let mark = show[3].then_some(at);
     at += usize::from(show[3]) * (WORDMARK_ROWS + 1);
@@ -291,6 +295,7 @@ pub(crate) fn geometry(app: &App, (width, height): (usize, usize)) -> Geometry {
         chips,
         cards,
         tray,
+        notice,
     }
 }
 
@@ -463,6 +468,11 @@ pub(crate) fn frame(
             cols: left..left + cells,
             intent: Intent::Run(Command::Workspaces),
         });
+    }
+    for (offset, line) in geometry.notice.iter().enumerate() {
+        let row = sheet_row(atelier::bar_rows(height) + offset);
+        canvas.text(0, row, width, &" ".repeat(width), TEXT, false);
+        canvas.text(left, row, width, &line.text, WARNING, false);
     }
     let all = items(app);
     let shelf = |count: usize| {

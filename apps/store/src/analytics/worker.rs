@@ -1207,18 +1207,33 @@ fn settle<R>(receipt: crate::Receipt<R>, deadline: Instant) -> Result<R, Error> 
     }
 }
 
+type Batch = (Vec<Vec<Value>>, BTreeSet<Vec<u8>>);
+
 fn load_batch(
     store: &crate::Client,
     source: &Source,
     intents: &[&Intent],
     control: (&Cancellation, Instant),
-) -> Result<Vec<Vec<Value>>, Error> {
+) -> Result<Batch, Error> {
     let (cancellation, deadline) = control;
     let snapshot = store.snapshot()?;
     let mut rows = Vec::new();
+    let mut unreadable = BTreeSet::new();
     for intent in intents {
         cancellation.check(deadline)?;
-        let row = (source.load)(&snapshot, &intent.identity)?.filter(|_| !intent.delete);
+        let row = if intent.delete {
+            None
+        } else {
+            match (source.load)(&snapshot, &intent.identity) {
+                Ok(row) => row,
+                Err(error) if !error.stops_start() => {
+                    super::reports::passed_over(source.name);
+                    unreadable.insert(intent.identity.clone());
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
         let allowed = row
             .as_ref()
             .map(|row| (source.allowed)(&snapshot, &row.scope))
@@ -1234,7 +1249,7 @@ fn load_batch(
         }
         rows.push(values(row, intent.order));
     }
-    Ok(rows)
+    Ok((rows, unreadable))
 }
 
 fn apply(
@@ -1260,18 +1275,24 @@ fn apply(
             .filter(|intent| intent.source == source.name)
             .collect::<Vec<_>>();
         for batch in changed.chunks(BATCH_SIZE) {
-            let rows = load_batch(store, source, batch, control)?;
+            let (rows, unreadable) = load_batch(store, source, batch, control)?;
             cancellation.check(deadline)?;
-            let placeholders = vec!["?"; batch.len()].join(",");
-            transaction
-                .execute(
-                    &format!(
-                        "DELETE FROM {} WHERE source_id IN ({placeholders})",
-                        source.name
-                    ),
-                    params_from_iter(batch.iter().map(|intent| &intent.identity)),
-                )
-                .map_err(|error| source_error(source.name, "batch delete", error))?;
+            let replaced = batch
+                .iter()
+                .filter(|intent| !unreadable.contains(&intent.identity))
+                .collect::<Vec<_>>();
+            if !replaced.is_empty() {
+                let placeholders = vec!["?"; replaced.len()].join(",");
+                transaction
+                    .execute(
+                        &format!(
+                            "DELETE FROM {} WHERE source_id IN ({placeholders})",
+                            source.name
+                        ),
+                        params_from_iter(replaced.iter().map(|intent| &intent.identity)),
+                    )
+                    .map_err(|error| source_error(source.name, "batch delete", error))?;
+            }
             insert_rows(&transaction, source, source.name, &rows)?;
         }
     }

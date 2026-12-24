@@ -16,6 +16,22 @@ use ycoding_core::exec::WorkerThread;
 
 const MAX_COMPOSITIONS: usize = 64;
 const JOIN_BUDGET: Duration = Duration::from_secs(3);
+const STOP_RESERVE: Duration = Duration::from_secs(15);
+const REPORT_GRACE: Duration = Duration::from_secs(2);
+
+fn report_deadline(stop_expires: Option<Instant>, now: Instant) -> Instant {
+    stop_expires
+        .unwrap_or(now + crate::liveness::SHUTDOWN_DEADLINE)
+        .checked_sub(STOP_RESERVE + REPORT_GRACE)
+        .unwrap_or(now)
+}
+
+fn current_report_deadline() -> Instant {
+    report_deadline(
+        crate::liveness::Deadline::process().expires(),
+        Instant::now(),
+    )
+}
 
 type CompositionJob = Box<dyn FnOnce() + Send + 'static>;
 type Erased = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -383,7 +399,7 @@ impl Composition {
                 if let Some(mut maintainer) =
                     owners.lock().unwrap_or_else(PoisonError::into_inner).take()
                 {
-                    maintainer.stop()?;
+                    maintainer.stop(current_report_deadline())?;
                 }
                 Ok(())
             },
@@ -488,7 +504,8 @@ impl Composition {
     /// Stops the report workers without blocking the calling reactor: their thread joins run on
     /// the blocking pool, in the same order as `close`.
     pub async fn stop_reports(&self) -> Result<(), Failure> {
-        let finish = self.retire_reports(false);
+        let until = current_report_deadline();
+        let finish = self.retire_reports(false, until);
         let (send, done) = oneshot::channel();
         ycoding_core::exec::try_spawn_blocking(move || {
             let result = finish();
@@ -498,15 +515,16 @@ impl Composition {
         })
         .map_err(|_| unavailable("report retirement"))?
         .detach();
-        ycoding_core::exec::timeout(JOIN_BUDGET + Duration::from_secs(2), done)
+        ycoding_core::exec::timeout_at(until + REPORT_GRACE, done)
             .await
-            .map_err(|_| unavailable("report retirement deadline"))?
+            .map_err(|_| Failure::Unavailable("report retirement did not finish in time".into()))?
             .map_err(|_| unavailable("report retirement"))?
     }
 
     fn retire_reports(
         &self,
         on_executor: bool,
+        until: Instant,
     ) -> impl FnOnce() -> Result<(), Failure> + Send + 'static {
         self.wake.stop();
         self.observation
@@ -550,7 +568,7 @@ impl Composition {
                 inputs.views.invalidate();
                 inputs.quota.retire_publications();
             }
-            let reports = owner.map_or(Ok(()), |mut owner| owner.stop());
+            let reports = owner.map_or(Ok(()), |mut owner| owner.stop(until));
             super::cleanup_results([views, reports])
         }
     }
@@ -576,7 +594,7 @@ impl Composition {
             return Ok(());
         };
         let on_executor = task.is_current();
-        let retire = self.retire_reports(on_executor);
+        let retire = self.retire_reports(on_executor, current_report_deadline());
         if std::thread::panicking() {
             let jobs = self.handle.jobs.clone();
             let _ = std::thread::spawn(move || {
@@ -619,23 +637,36 @@ fn contained<T>(stage: &'static str, work: impl FnOnce() -> T) -> Option<T> {
 }
 
 impl Maintainer {
-    fn stop(&mut self) -> Result<(), Failure> {
+    fn stop(&mut self, until: Instant) -> Result<(), Failure> {
         self.wake.stop();
-        let quota = self.quota.take().map_or(Ok(()), |task| {
-            task.join_until(Instant::now() + JOIN_BUDGET)
-                .map_err(|_| unavailable("provider limit worker"))?
-        });
-        let analytics = self.task.take().map_or(Ok(()), |task| {
-            task.join_until(Instant::now() + JOIN_BUDGET)
-                .map_err(|_| unavailable("analytics maintainer"))?
-        });
+        let quota = join_report_worker(self.quota.take(), until, "provider limit worker");
+        let analytics = join_report_worker(self.task.take(), until, "analytics maintainer");
         super::cleanup_results([quota, analytics])
     }
 }
 
+fn join_report_worker(
+    task: Option<WorkerThread<Result<(), Failure>>>,
+    until: Instant,
+    worker: &'static str,
+) -> Result<(), Failure> {
+    let Some(task) = task else {
+        return Ok(());
+    };
+    task.join_until(until).map_err(|error| {
+        let reason = if error.kind() == std::io::ErrorKind::TimedOut {
+            "did not stop in time"
+        } else {
+            "ended abnormally"
+        };
+        tracing::error!(worker, reason, "report worker failed to stop");
+        Failure::Unavailable(format!("{worker} {reason}"))
+    })?
+}
+
 impl Drop for Maintainer {
     fn drop(&mut self) {
-        let _ = self.stop();
+        let _ = self.stop(current_report_deadline());
     }
 }
 
@@ -1481,6 +1512,77 @@ mod tests {
         assert!(pending);
         assert!(composition.handle.jobs.is_closed());
         assert_eq!(composition.handle.admission.load(Ordering::Acquire), 0);
+    }
+
+    fn report_maintainer(
+        work: impl FnOnce(std::sync::mpsc::Receiver<()>) + Send + 'static,
+    ) -> Maintainer {
+        let (sender, _) = std::sync::mpsc::sync_channel(1);
+        let (mirror, stopping) = std::sync::mpsc::sync_channel(1);
+        let (presentations, _) = std::sync::mpsc::sync_channel(1);
+        let (quota, _) = std::sync::mpsc::sync_channel(1);
+        let wake = Wake {
+            usage_published: watch::Sender::new(()),
+            sender,
+            mirror,
+            presentations,
+            quota,
+            stopped: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(WaitQueue::new()),
+            analytics: Arc::default(),
+        };
+        let task = WorkerThread::spawn(std::thread::Builder::new(), move || {
+            work(stopping);
+            Ok(())
+        })
+        .unwrap();
+        Maintainer {
+            wake,
+            task: Some(task),
+            quota: None,
+        }
+    }
+
+    #[test]
+    fn a_report_worker_still_busy_after_three_seconds_stops_without_a_failure() {
+        let mut maintainer = report_maintainer(|stopping| {
+            stopping.recv().unwrap();
+            std::thread::sleep(Duration::from_secs(4));
+        });
+        assert_eq!(
+            maintainer.stop(Instant::now() + Duration::from_secs(30)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_report_worker_that_never_stops_fails_the_stop_by_name() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let mut maintainer = report_maintainer(move |_| {
+            let _ = held.recv();
+        });
+        let outcome = maintainer.stop(Instant::now() + Duration::from_millis(50));
+        drop(release);
+        assert_eq!(
+            outcome,
+            Err(Failure::Unavailable(
+                "analytics maintainer did not stop in time".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn report_workers_leave_fifteen_seconds_of_the_stop_deadline_unused() {
+        let now = Instant::now();
+        let armed_ten_seconds_ago = now + Duration::from_secs(50);
+        assert_eq!(
+            report_deadline(Some(armed_ten_seconds_ago), now) + REPORT_GRACE,
+            now + Duration::from_secs(35)
+        );
+        assert_eq!(
+            report_deadline(None, now) + REPORT_GRACE,
+            now + Duration::from_secs(45)
+        );
     }
 
     #[test]

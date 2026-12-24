@@ -282,24 +282,34 @@ impl Service {
 
     pub fn list(&self) -> Result<Vec<Group>, Error> {
         let snapshot = self.client.snapshot()?;
-        snapshot
-            .index_range::<GroupTable>(
-                "coordination_group_updated_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: None,
-                    order: IndexOrder::Descending,
-                    after: None,
-                    limit: 200,
-                },
-            )?
-            .into_iter()
-            .map(|entry| {
-                let members = tables::members(&snapshot, &entry.record.id)?;
-                self.group(entry.record, members)
-            })
-            .collect()
+        let page = crate::skip::index_page::<GroupTable>(
+            &snapshot,
+            "coordination_group_updated_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: None,
+                order: IndexOrder::Descending,
+                after: None,
+                limit: 200,
+            },
+            "Project list",
+        )?;
+        let mut groups = Vec::new();
+        for record in page.records {
+            let item = crate::skip::item(&key(&record.id));
+            match tables::members(&snapshot, &record.id)
+                .map_err(Error::from)
+                .and_then(|members| self.group(record, members))
+            {
+                Ok(group) => groups.push(group),
+                Err(Error::Store(error)) if error.stops_start() => return Err(error.into()),
+                Err(_) => {
+                    crate::skip::report("Project list", &item, crate::skip::UNUSABLE);
+                }
+            }
+        }
+        Ok(groups)
     }
     pub fn scope_of(&self, id: &session::Id) -> Result<Option<Scope>, Error> {
         let snapshot = self.client.snapshot()?;

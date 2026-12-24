@@ -40,6 +40,7 @@ pub(crate) struct Arguments {
     directory: Option<OsString>,
     workspace: Option<String>,
     selection: Selection,
+    operator: bool,
 }
 
 pub(crate) enum Invocation {
@@ -72,7 +73,16 @@ impl Arguments {
             directory: None,
             workspace: None,
             selection: Selection::Home,
+            operator: true,
         }
+    }
+
+    pub(crate) fn repairable(&self) -> bool {
+        !self.operator && matches!(self.mode, Mode::Managed | Mode::Local | Mode::Private)
+    }
+
+    pub(crate) fn selects_session(&self) -> bool {
+        matches!(self.selection, Selection::Exact(_))
     }
 
     pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation> {
@@ -147,12 +157,13 @@ impl Arguments {
             directory: matches.get_one::<OsString>("directory").cloned(),
             workspace: matches.get_one::<String>("workspace").cloned(),
             selection,
+            operator: false,
         }))
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use unix::{service, update};
+pub(crate) use unix::{config, service, update};
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
@@ -163,6 +174,64 @@ pub(crate) enum Target {
     Managed(unix::Managed),
     #[cfg(unix)]
     Private(Box<unix::Private>),
+    #[cfg(unix)]
+    Repair(Box<unix::Private>, String),
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct Fault {
+    message: String,
+    reason: String,
+    owned: bool,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for Fault {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for Fault {}
+
+#[cfg(unix)]
+fn fault_of(error: &io::Error) -> Option<&Fault> {
+    error.get_ref().and_then(|source| source.downcast_ref())
+}
+
+#[cfg(unix)]
+pub(crate) fn repair_notice(error: &io::Error) -> Option<String> {
+    let fault = fault_of(error);
+    if fault.is_some_and(|fault| fault.owned) {
+        return None;
+    }
+    let reason = fault.map_or_else(|| error.to_string(), |fault| fault.reason.clone());
+    let reason = reason.trim_end_matches('.');
+    let waiting = if error.kind() == io::ErrorKind::TimedOut {
+        ". It may still be upgrading your saved Sessions and must not be stopped"
+    } else {
+        ""
+    };
+    Some(format!(
+        "Your saved Sessions couldn't be opened: {reason}{waiting}. This is a repair Session: nothing of yours was changed, and this Session isn't kept. Fix the cause here, then close it and start ycoding again."
+    ))
+}
+
+#[cfg(unix)]
+fn repair_hint(error: io::Error) -> io::Error {
+    if fault_of(&error).is_some_and(|fault| fault.owned) {
+        return error;
+    }
+    let message = error.to_string();
+    io::Error::new(
+        error.kind(),
+        format!(
+            "{}. Run ycoding in a terminal to repair it.",
+            message.trim_end_matches('.')
+        ),
+    )
 }
 
 impl Arguments {
@@ -215,6 +284,32 @@ impl Arguments {
 }
 
 impl Target {
+    #[cfg(unix)]
+    pub(crate) async fn repair(
+        notice: &str,
+        builtin_settings: bool,
+        shutdown: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> io::Result<Option<Self>> {
+        let environment = [
+            ("YCODING_DB", ":memory:"),
+            (
+                "YCODING_REPAIR_SETTINGS",
+                if builtin_settings { "builtin" } else { "user" },
+            ),
+        ];
+        let private =
+            unix::Private::start(&unix::Bundle::resolve()?, &environment, shutdown).await?;
+        Ok(private.map(|private| Self::Repair(Box::new(private), notice.to_owned())))
+    }
+
+    pub(crate) fn repair_notice(&self) -> Option<&str> {
+        match self {
+            #[cfg(unix)]
+            Self::Repair(_, notice) => Some(notice),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_remote(&self) -> bool {
         matches!(self, Self::Explicit(_, true) | Self::Saved(_, true, _))
     }
@@ -222,6 +317,10 @@ impl Target {
     pub(crate) fn frontend_package_cache(&self) -> Option<std::path::PathBuf> {
         use std::path::PathBuf;
         if matches!(self, Self::Explicit(_, _) | Self::Saved(..)) {
+            return None;
+        }
+        #[cfg(unix)]
+        if matches!(self, Self::Repair(..)) {
             return None;
         }
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
@@ -296,9 +395,13 @@ impl Target {
             }
             #[cfg(unix)]
             Mode::Private => {
-                let Some(private) =
-                    unix::Private::start(&unix::Bundle::resolve()?, shutdown).await?
-                else {
+                let started = unix::Private::start(&unix::Bundle::resolve()?, &[], shutdown).await;
+                let started = if options.operator {
+                    started.map_err(repair_hint)
+                } else {
+                    started
+                };
+                let Some(private) = started? else {
                     return Ok(None);
                 };
                 Self::Private(Box::new(private))
@@ -322,7 +425,7 @@ impl Target {
             #[cfg(unix)]
             Self::Managed(_) => crate::controls::backend::MANAGED.into(),
             #[cfg(unix)]
-            Self::Private(_) => crate::controls::backend::PRIVATE.into(),
+            Self::Private(_) | Self::Repair(..) => crate::controls::backend::PRIVATE.into(),
         }
     }
 
@@ -335,14 +438,14 @@ impl Target {
             #[cfg(unix)]
             Self::Managed(managed) => managed.connect().await,
             #[cfg(unix)]
-            Self::Private(private) => private.connect().await,
+            Self::Private(private) | Self::Repair(private, _) => private.connect().await,
         }
     }
 
     pub(crate) fn retry_initial_connect(&self, error: &io::Error) -> bool {
         match self {
             #[cfg(unix)]
-            Self::Managed(_) | Self::Private(_) => false,
+            Self::Managed(_) | Self::Private(_) | Self::Repair(..) => false,
             Self::Saved(..) => false,
             Self::Explicit(_, _) => {
                 matches!(
@@ -357,7 +460,7 @@ impl Target {
 
     pub(crate) async fn close(&mut self) -> io::Result<()> {
         #[cfg(unix)]
-        if let Self::Private(private) = self {
+        if let Self::Private(private) | Self::Repair(private, _) = self {
             private.close().await?;
         }
         Ok(())
@@ -438,10 +541,14 @@ pub(crate) fn random_hex() -> io::Result<String> {
 #[cfg(unix)]
 mod unix {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) mod config;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) mod service;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) mod update;
-    use super::{CONNECT_TIMEOUT, Target, VERSION, client_error, connect, random_hex};
+    use super::{
+        CONNECT_TIMEOUT, Fault, Target, VERSION, client_error, connect, random_hex, repair_hint,
+    };
     use crate::wire;
     use compio::{
         runtime::fd::PollFd,
@@ -470,6 +577,7 @@ mod unix {
         Some(channel) if !channel.is_empty() => channel,
         _ => "latest",
     };
+    const PATHS_TIMEOUT: Duration = Duration::from_secs(60);
     /// The runtime's managed shutdown deadline: a retiring owner may hold its leases this long.
     const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(60);
     const RETIRE_TIMEOUT: Duration = Duration::from_secs(SHUTDOWN_DEADLINE.as_secs() + 20);
@@ -543,10 +651,14 @@ mod unix {
 
     impl Target {
         pub(crate) async fn connect_operator(&mut self) -> io::Result<Client> {
-            match self {
+            let local = matches!(self, Self::Managed(_) | Self::Private(_));
+            let connected = match self {
                 Self::Managed(managed) => match registration(&managed.registration).await? {
                     Some(current) => match Box::pin(managed.authenticate(&current)).await {
-                        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                        Err(error)
+                            if error.kind() == io::ErrorKind::ConnectionRefused
+                                || error.to_string() == MANAGED_STARTUP_FAILED =>
+                        {
                             Box::pin(managed.connect()).await
                         }
                         result => result,
@@ -554,6 +666,11 @@ mod unix {
                     None => Box::pin(managed.connect()).await,
                 },
                 _ => Box::pin(self.connect()).await,
+            };
+            if local {
+                connected.map_err(repair_hint)
+            } else {
+                connected
             }
         }
     }
@@ -742,7 +859,7 @@ mod unix {
                 .process_group(0);
             let child = command.spawn()?;
             let pid = child.id();
-            let output = match timeout(CONNECT_TIMEOUT, child.wait_with_output()).await {
+            let output = match timeout(PATHS_TIMEOUT, child.wait_with_output()).await {
                 Ok(result) => result?,
                 Err(_) => {
                     unsafe {
@@ -766,9 +883,10 @@ mod unix {
         }
 
         pub(super) async fn connect(&mut self) -> io::Result<Client> {
+            let mut replaced = false;
             let client = timeout(START_TIMEOUT, async {
                 loop {
-                    match self.connect_once().await {
+                    match self.connect_once(&mut replaced).await {
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             sleep(Duration::from_millis(100)).await;
                         }
@@ -782,7 +900,7 @@ mod unix {
             Ok(client)
         }
 
-        async fn connect_once(&self) -> io::Result<Client> {
+        async fn connect_once(&self, replaced: &mut bool) -> io::Result<Client> {
             let stale = match registration(&self.registration).await? {
                 Some(current) => match self.authenticate(&current).await {
                     Ok(client) if current.version == VERSION => return Ok(client),
@@ -807,6 +925,28 @@ mod unix {
                             ));
                         }
                         Some(current)
+                    }
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    Err(error)
+                        if !*replaced
+                            && error.to_string() == MANAGED_STARTUP_FAILED
+                            && lease_held(&lease_path(&self.registration))? =>
+                    {
+                        *replaced = true;
+                        match service::retire_failed(self).await {
+                            Ok(stale) => stale,
+                            Err(_) => {
+                                if registration(&self.registration).await?.as_ref()
+                                    != Some(&current)
+                                {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::WouldBlock,
+                                        "managed registration changed while replacing a failed owner",
+                                    ));
+                                }
+                                return Err(error);
+                            }
+                        }
                     }
                     Err(error) => return Err(error),
                 },
@@ -853,16 +993,19 @@ mod unix {
                             // A yield with a recorded reason (another runtime
                             // owns the store) cannot succeed on retry.
                             if let Some(detail) = error_file.detail() {
-                                return Err(io::Error::other(format!(
-                                    "the managed runtime did not start: {detail}"
-                                )));
+                                return Err(start_fault(
+                                    format!("the managed runtime did not start: {detail}"),
+                                    Some(detail),
+                                    error_file.code().as_deref(),
+                                ));
                             }
                             return Err(io::Error::new(
                                 io::ErrorKind::WouldBlock,
                                 "managed runtime yielded before registration appeared",
                             ));
                         }
-                        let message = match error_file.detail() {
+                        let detail = error_file.detail();
+                        let message = match &detail {
                             Some(detail) => format!(
                                 "the managed runtime exited ({status}) before readiness: {detail}"
                             ),
@@ -870,13 +1013,18 @@ mod unix {
                                 "the managed runtime exited ({status}) before readiness; check the service port and runtime log"
                             ),
                         };
-                        return Err(io::Error::other(message));
+                        return Err(start_fault(message, detail, error_file.code().as_deref()));
                     }
                     sleep(Duration::from_millis(100)).await;
                 }
             })
             .await
-            .map_err(|_| io::Error::other("the managed runtime did not report readiness"))?
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the managed runtime did not report readiness",
+                )
+            })?
         }
 
         async fn authenticate_started(
@@ -892,9 +1040,14 @@ mod unix {
             match self.authenticate(current).await {
                 Err(error) if error.to_string() == MANAGED_STARTUP_FAILED => {
                     if let Some(detail) = error_file.detail() {
-                        return Err(io::Error::other(format!(
+                        let message = format!(
                             "managed runtime startup failed: {detail}; inspect the runtime log or use service stop"
-                        )));
+                        );
+                        return Err(start_fault(
+                            message,
+                            Some(detail),
+                            error_file.code().as_deref(),
+                        ));
                     }
                     Err(error)
                 }
@@ -1038,14 +1191,19 @@ mod unix {
 
         pub(super) async fn start(
             bundle: &Bundle,
+            environment: &[(&str, &str)],
             shutdown: Pin<&mut impl Future<Output = ()>>,
         ) -> io::Result<Option<Self>> {
             let credential = random_hex()?;
+            let error_file = StartupErrorFile::new()?;
             let mut child = bundle
                 .serve("--stdio")
                 .args(["--port", "0", "--hostname", "127.0.0.1"])
                 .env("YCODING_PASSWORD", &credential)
                 .env_remove("YCODING_SERVER_PASSWORD")
+                .env("YCODING_SERVICE_STARTUP_ERROR_FILE", error_file.path())
+                .envs(environment.iter().copied())
+                .env("YCODING_LAUNCH_RESTORE", launch_restore(environment))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?;
@@ -1103,7 +1261,10 @@ mod unix {
                     })
                     .await
                     .map_err(|_| {
-                        io::Error::other("the private runtime did not provide readiness")
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the private runtime did not provide readiness",
+                        )
                     })??;
                     let endpoint = Endpoint::private(&url, credential, pid, VERSION)
                         .map_err(|_| io::Error::other("invalid private runtime identity"))?;
@@ -1151,7 +1312,14 @@ mod unix {
                 }
                 Err(error) => {
                     let _ = close_child(&mut child, &mut stdin).await;
-                    Err(error)
+                    Err(match error_file.detail() {
+                        Some(detail) => start_fault(
+                            format!("{error}: {detail}"),
+                            Some(detail),
+                            error_file.code().as_deref(),
+                        ),
+                        None => error,
+                    })
                 }
             }
         }
@@ -1205,6 +1373,48 @@ mod unix {
         )
     }
 
+    fn launch_restore(repair: &[(&str, &str)]) -> std::ffi::OsString {
+        let mut names = vec!["YCODING_SERVICE_STARTUP_ERROR_FILE"];
+        if !repair.is_empty() {
+            names.extend([
+                "YCODING_VERSION",
+                "YCODING_CHANNEL",
+                "YCODING_PASSWORD",
+                "YCODING_SERVER_PASSWORD",
+            ]);
+            names.extend(repair.iter().map(|(name, _)| *name));
+        }
+        let mut restore = std::ffi::OsString::new();
+        for name in names {
+            if !restore.is_empty() {
+                restore.push("\x1f");
+            }
+            restore.push(name);
+            if let Some(value) = std::env::var_os(name) {
+                restore.push("=");
+                restore.push(value);
+            }
+        }
+        restore
+    }
+
+    fn start_fault(message: String, detail: Option<String>, code: Option<&str>) -> io::Error {
+        let kind = if code == Some("starting") {
+            io::ErrorKind::TimedOut
+        } else {
+            io::ErrorKind::Other
+        };
+        let reason = detail.unwrap_or_else(|| message.clone());
+        io::Error::new(
+            kind,
+            Fault {
+                message,
+                reason,
+                owned: code == Some("owned"),
+            },
+        )
+    }
+
     struct StartupErrorFile(PathBuf);
 
     impl StartupErrorFile {
@@ -1220,6 +1430,22 @@ mod unix {
         }
 
         fn detail(&self) -> Option<String> {
+            let report = self.report()?;
+            let line = report
+                .split_once('\t')
+                .map_or(report.as_str(), |(_, line)| line);
+            let detail = crate::terminal_text::safe(line);
+            let detail = detail.trim();
+            (!detail.is_empty()).then(|| detail.to_owned())
+        }
+
+        fn code(&self) -> Option<String> {
+            self.report()?
+                .split_once('\t')
+                .map(|(code, _)| code.to_owned())
+        }
+
+        fn report(&self) -> Option<String> {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1230,9 +1456,7 @@ mod unix {
             }
             let mut bytes = Vec::new();
             file.take(4096).read_to_end(&mut bytes).ok()?;
-            let detail = crate::terminal_text::safe(&String::from_utf8_lossy(&bytes));
-            let detail = detail.trim();
-            (!detail.is_empty()).then(|| detail.to_owned())
+            Some(String::from_utf8_lossy(&bytes).into_owned())
         }
     }
 
@@ -1738,7 +1962,9 @@ mod unix {
             )
             .unwrap();
             fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
-            let error = managed.start(None).await.err().unwrap().to_string();
+            let failure = managed.start(None).await.err().unwrap();
+            assert!(super::super::repair_notice(&failure).is_some(), "{failure}");
+            let error = failure.to_string();
             assert!(error.contains("before readiness"), "{error}");
             assert!(error.contains("line1 port 4096 in use"), "{error}");
             assert!(!error.contains('\x1b'), "{error}");
@@ -1933,8 +2159,9 @@ mod unix {
                     );
                     socket.write_all(response).await.0.unwrap();
                 };
+                let mut replaced_owner = false;
                 let (result, ()) = compio::time::timeout(Duration::from_secs(5), async {
-                    futures_util::join!(managed.connect_once(), peer)
+                    futures_util::join!(managed.connect_once(&mut replaced_owner), peer)
                 })
                 .await
                 .unwrap();
@@ -1997,12 +2224,12 @@ mod unix {
                 },
                 initial: true,
             };
-            let error = managed.connect_once().await.err().unwrap();
+            let error = managed.connect_once(&mut false).await.err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
             assert!(!marker.exists(), "a live owner's refusal started a runtime");
 
             drop(lease);
-            assert!(managed.connect_once().await.is_err());
+            assert!(managed.connect_once(&mut false).await.is_err());
             assert!(
                 marker.is_file(),
                 "a stale registration did not start a runtime"
@@ -2042,7 +2269,7 @@ mod unix {
                 },
                 initial: true,
             };
-            let error = managed.connect_once().await.err().unwrap();
+            let error = managed.connect_once(&mut false).await.err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
             assert!(
                 !marker.exists(),
@@ -2050,7 +2277,7 @@ mod unix {
             );
 
             drop(lease);
-            assert!(managed.connect_once().await.is_err());
+            assert!(managed.connect_once(&mut false).await.is_err());
             assert!(marker.is_file(), "a released lease did not start a runtime");
         }
 
@@ -2114,6 +2341,163 @@ mod unix {
             assert!(matches!(withdrawn, Replaced::Retired(None)));
         }
 
+        struct FailedOwner {
+            root: PathBuf,
+            managed: Managed,
+            stops: std::rc::Rc<std::cell::Cell<u32>>,
+        }
+
+        impl Drop for FailedOwner {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        impl FailedOwner {
+            async fn serving(version: &str, health: u16, restart: &str, next: u16) -> Self {
+                use compio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let root = std::env::temp_dir()
+                    .join(format!("ycoding-tui-failed-{}", random_hex().unwrap()));
+                fs::create_dir(&root).unwrap();
+                let registration = root.join("service.json");
+                let runtime = root.join("ycoding-runtime");
+                fs::write(
+                    &runtime,
+                    format!("#!/bin/sh\necho start >> \"${{0%/*}}/starts\"\n{restart}\n"),
+                )
+                .unwrap();
+                fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+                let mut moq = ycoding_moq::Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
+                let listener = compio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let record = |id: &str, version: &str| {
+                    serde_json::json!({"id": id, "version": version, "pid": std::process::id(), "url": url, "password": "synthetic"})
+                        .to_string()
+                };
+                let document = |id: &str, version: &str| {
+                    serde_json::json!({"healthy": true, "version": version, "pid": std::process::id(), "sourceEpoch": id, "moq": {"port": moq.port(), "certificateSha256": moq.certificate_sha256()}})
+                        .to_string()
+                };
+                let failed = document("failed_owner", version);
+                let replacement = document("next_owner", VERSION);
+                fs::write(&registration, record("failed_owner", version)).unwrap();
+                fs::write(root.join("next.json"), record("next_owner", VERSION)).unwrap();
+                let lease = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(lease_path(&registration))
+                    .unwrap();
+                lease.lock().unwrap();
+                let stops = std::rc::Rc::new(std::cell::Cell::new(0));
+                let counted = stops.clone();
+                let record_path = registration.clone();
+                compio::runtime::spawn(async move {
+                    let mut lease = Some(lease);
+                    let mut carriers = Vec::new();
+                    loop {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let mut query = Vec::new();
+                        while !query.ends_with(b"\r\n\r\n") {
+                            let compio::BufResult(res, byte) = socket.read_exact([0u8; 1]).await;
+                            res.unwrap();
+                            query.push(byte[0]);
+                        }
+                        let stopping = query.starts_with(b"POST /api/service/stop ");
+                        while stopping && !query.ends_with(b"}") {
+                            let compio::BufResult(res, byte) = socket.read_exact([0u8; 1]).await;
+                            res.unwrap();
+                            query.push(byte[0]);
+                        }
+                        let (status, body) = if stopping {
+                            (200, r#"{"accepted":true}"#.to_owned())
+                        } else if counted.get() == 0 {
+                            (health, failed.clone())
+                        } else {
+                            (next, replacement.clone())
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(response.into_bytes()).await.0.unwrap();
+                        if stopping {
+                            counted.set(counted.get() + 1);
+                            fs::remove_file(&record_path).unwrap();
+                            drop(lease.take());
+                        } else if status == 200 {
+                            carriers.push(crate::testing::accept_peer(&mut moq, "next_owner").await);
+                        }
+                    }
+                })
+                .detach();
+                let managed = Managed {
+                    registration,
+                    bundle: Bundle {
+                        runtime,
+                        frontend: root.join("ycoding-tui"),
+                    },
+                    initial: true,
+                };
+                Self {
+                    root,
+                    managed,
+                    stops,
+                }
+            }
+
+            fn starts(&self) -> usize {
+                fs::read_to_string(self.root.join("starts"))
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+            }
+        }
+
+        const REGISTERS: &str = "cp \"${0%/*}/next.json\" \"${0%/*}/service.json\"";
+
+        #[compio::test]
+        async fn a_failed_owner_of_any_version_is_replaced_once_its_cause_is_gone() {
+            for version in ["0.4.5", VERSION] {
+                let mut owner =
+                    FailedOwner::serving(version, 500, &format!("{REGISTERS}\nexit 0"), 200).await;
+                let client =
+                    compio::time::timeout(Duration::from_secs(20), owner.managed.connect())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(client.source_epoch(), "next_owner");
+                assert_eq!((owner.stops.get(), owner.starts()), (1, 1), "{version}");
+                client.shutdown().await.unwrap();
+            }
+        }
+
+        #[compio::test]
+        async fn a_replacement_that_fails_too_reports_its_own_reason_and_is_not_replaced_again() {
+            let restart = format!(
+                "printf 'failed\\tfresh reason' > \"$YCODING_SERVICE_STARTUP_ERROR_FILE\"\n{REGISTERS}\nexit 1"
+            );
+            let mut owner = FailedOwner::serving(VERSION, 500, &restart, 500).await;
+            let error = compio::time::timeout(Duration::from_secs(20), owner.managed.connect())
+                .await
+                .unwrap()
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("fresh reason"), "{error}");
+            assert_eq!((owner.stops.get(), owner.starts()), (1, 1));
+        }
+
+        #[compio::test]
+        async fn a_starting_owner_is_neither_stopped_nor_replaced() {
+            let mut owner = FailedOwner::serving(VERSION, 503, "exit 0", 200).await;
+            let waited =
+                compio::time::timeout(Duration::from_secs(2), owner.managed.connect()).await;
+            assert!(waited.is_err());
+            assert_eq!((owner.stops.get(), owner.starts()), (0, 0));
+        }
+
         #[compio::test]
         async fn managed_yield_with_a_recorded_reason_fails_without_retrying() {
             let root =
@@ -2130,7 +2514,7 @@ mod unix {
             fs::write(
                 &runtime,
                 "#!/bin/sh\n\
-                 printf 'Another runtime owns the selected store.' > \"$YCODING_SERVICE_STARTUP_ERROR_FILE\"\n\
+                 printf 'owned\\tAnother runtime owns the selected store.' > \"$YCODING_SERVICE_STARTUP_ERROR_FILE\"\n\
                  exit 0\n",
             )
             .unwrap();
@@ -2151,6 +2535,8 @@ mod unix {
                     .contains("Another runtime owns the selected store"),
                 "{error}"
             );
+            assert!(!error.to_string().contains("owned\t"), "{error}");
+            assert_eq!(super::super::repair_notice(&error), None);
         }
 
         #[compio::test]
@@ -2186,10 +2572,12 @@ mod unix {
             };
             let shutdown = std::future::pending::<()>();
             let shutdown = std::pin::pin!(shutdown);
-            let result =
-                compio::time::timeout(Duration::from_secs(3), Private::start(&bundle, shutdown))
-                    .await
-                    .expect("Private::start must not hang when child exits with open stdout");
+            let result = compio::time::timeout(
+                Duration::from_secs(3),
+                Private::start(&bundle, &[], shutdown),
+            )
+            .await
+            .expect("Private::start must not hang when child exits with open stdout");
             let error = result.err().unwrap().to_string();
             assert!(error.contains("exited"), "{error}");
             assert!(error.contains("before readiness"), "{error}");
@@ -2300,12 +2688,14 @@ mod unix {
             };
             let shutdown = std::future::pending::<()>();
             let shutdown = std::pin::pin!(shutdown);
-            let mut private =
-                compio::time::timeout(Duration::from_secs(5), Private::start(&bundle, shutdown))
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
+            let mut private = compio::time::timeout(
+                Duration::from_secs(5),
+                Private::start(&bundle, &[], shutdown),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             while !done.is_file() {
                 assert!(std::time::Instant::now() < deadline);
@@ -2358,7 +2748,7 @@ mod tests {
     fn launch_options_preserve_values_and_reject_conflicts() {
         let parse = |args: &[&str]| Arguments::parse(args.iter().map(|arg| (*arg).into()));
         assert!(
-            matches!(parse(&["--server=https://example.invalid", "--session=ses_child", "--workspace", "space", "./repo"]), Ok(Invocation::Run(Arguments { mode: Mode::Explicit(server), directory: Some(directory), workspace: Some(workspace), selection: Selection::Exact(session) })) if server == "https://example.invalid" && directory == "./repo" && workspace == "space" && session == "ses_child")
+            matches!(parse(&["--server=https://example.invalid", "--session=ses_child", "--workspace", "space", "./repo"]), Ok(Invocation::Run(Arguments { mode: Mode::Explicit(server), directory: Some(directory), workspace: Some(workspace), selection: Selection::Exact(session), .. })) if server == "https://example.invalid" && directory == "./repo" && workspace == "space" && session == "ses_child")
         );
         assert!(
             matches!(parse(&["--continue", "--", "-directory"]), Ok(Invocation::Run(Arguments { selection: Selection::Latest, directory: Some(directory), .. })) if directory == "-directory")

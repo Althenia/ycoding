@@ -1,3 +1,6 @@
+mod cut_support;
+
+use cut_support::Cut;
 use std::{
     future::Future,
     ops::Bound,
@@ -6,7 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use ycoding_core::{
     resources::{config::Roots, tool_output_store},
@@ -672,9 +675,43 @@ async fn projections_release_snapshots_before_backup_and_between_batches() {
     assert_eq!(client.active_snapshots(), 0);
 }
 
+fn stall_then_hold(page: usize, stall: u64, released: &AtomicBool) {
+    match page {
+        0 => std::thread::sleep(Duration::from_millis(stall)),
+        1 => {
+            let held = Instant::now();
+            while !released.load(Ordering::SeqCst) && held.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn reaches(pages: &AtomicUsize, count: usize) {
+    let waiting = Instant::now();
+    while pages.load(Ordering::SeqCst) < count {
+        assert!(
+            waiting.elapsed() < Duration::from_secs(20),
+            "the deferred purge did not continue right after startup"
+        );
+        ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn purge_pending(store: &Store) -> bool {
+    store
+        .snapshot()
+        .unwrap()
+        .get::<analytics::DeliveryTable>(&[])
+        .unwrap()
+        .is_some_and(|delivery| delivery.purge_all || !delivery.purges.is_empty())
+}
+
 #[compio::test]
-async fn startup_hourly_single_owner_failures_and_close_drain() {
-    static DELAY_FIRST_PAGE: AtomicBool = AtomicBool::new(true);
+async fn close_during_a_long_purge_returns_promptly_and_leaves_it_pending() {
+    static PAGES: AtomicUsize = AtomicUsize::new(0);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
     const SOURCES: &[analytics::Source] = &[analytics::Source {
         name: "cleanup_fixture",
         version: 1,
@@ -685,9 +722,44 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
         allowed: |_, _| Ok(true),
         load: |_, _| Ok(None),
         page: |_, _, _| {
-            if DELAY_FIRST_PAGE.swap(false, Ordering::SeqCst) {
-                std::thread::sleep(analytics::REPORT_DEADLINE + Duration::from_millis(100));
-            }
+            stall_then_hold(PAGES.fetch_add(1, Ordering::SeqCst), 5_100, &RELEASED);
+            Ok(Vec::new())
+        },
+    }];
+    let store = store();
+    seed(&store, "ses_long_purge", OLD);
+    let reports = report_support::start_sources(store.client(), SOURCES, false);
+    let fixture = Fixture::new();
+    let mut owner = Maintenance::start(fixture.cleanup(store.client()))
+        .await
+        .unwrap();
+    reaches(&PAGES, 2).await;
+    let closing = Instant::now();
+    owner.close().await.unwrap();
+    let took = closing.elapsed();
+    let pending = purge_pending(&store);
+    RELEASED.store(true, Ordering::SeqCst);
+    assert!(took < Duration::from_secs(3));
+    assert!(pending);
+    drop(reports);
+    store.shutdown().unwrap();
+}
+
+#[compio::test]
+async fn startup_hourly_single_owner_failures_and_close_drain() {
+    static PAGES: AtomicUsize = AtomicUsize::new(0);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    const SOURCES: &[analytics::Source] = &[analytics::Source {
+        name: "cleanup_fixture",
+        version: 1,
+        columns: &[analytics::Column {
+            name: "value",
+            kind: analytics::ColumnType::Integer,
+        }],
+        allowed: |_, _| Ok(true),
+        load: |_, _| Ok(None),
+        page: |_, _, _| {
+            stall_then_hold(PAGES.fetch_add(1, Ordering::SeqCst), 16_000, &RELEASED);
             Ok(Vec::new())
         },
     }];
@@ -711,7 +783,9 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
         }),
         settings(),
     );
+    let starting = Instant::now();
     let mut owner = Maintenance::start(cleanup).await.unwrap();
+    assert!(starting.elapsed() < Duration::from_secs(13));
     assert_eq!(owner.startup().file_changes, 1);
     assert_eq!(owner.startup().context_exclusions, 1);
     assert!(matches!(
@@ -732,6 +806,8 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
             .await
             .is_err()
     );
+    reaches(&PAGES, 2).await;
+    RELEASED.store(true, Ordering::SeqCst);
     fixture
         .clock
         .sleeping
@@ -739,6 +815,7 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
         .await
         .unwrap()
         .forget();
+    assert!(!purge_pending(&store));
     seed(&store, "ses_hourly", OLD);
     assert_eq!(count::<tables::FileChangeTable>(&store), 1);
     fixture.clock.tick.send_modify(|tick| *tick += 1);
@@ -878,4 +955,38 @@ async fn quota_samples_retention_prunes_expired_rows_and_purges_analytics() {
     assert_eq!(remaining[0].observed_at, BOUNDARY);
     drop(reports);
     store.shutdown().unwrap();
+}
+
+#[compio::test]
+async fn a_session_record_that_cannot_be_read_fails_no_cleanup_and_keeps_its_rows() {
+    let store = store();
+    let fixture = Fixture::new();
+    seed(&store, "ses_old", OLD);
+    seed(&store, "ses_cut", OLD);
+    store
+        .submit(|tx| {
+            let row = tx
+                .get::<tables::SessionTable>(&key(&"ses_cut".into()))?
+                .unwrap();
+            tx.put::<Cut<tables::SessionTable>>(&row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let reports = report_support::start(store.client());
+    let before = count::<tables::ExclusionTable>(&store);
+
+    let sweep = fixture.cleanup(store.client()).sweep().await;
+
+    assert!(sweep.failures.is_empty(), "{:?}", sweep.failures);
+    assert_eq!(count::<tables::ExclusionTable>(&store), before - 1);
+    assert_eq!(sweep.context_exclusions, 1);
+    assert!(
+        store
+            .snapshot()
+            .unwrap()
+            .get::<tables::SessionTable>(&key(&"ses_cut".into()))
+            .is_err()
+    );
+    drop(reports);
 }

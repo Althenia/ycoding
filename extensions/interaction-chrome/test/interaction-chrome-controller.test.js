@@ -1146,6 +1146,26 @@ test.each(["file_chooser", "dialog"])("an action that needs the user's focus for
   expect(commands.some((method) => method.startsWith("Emulation."))).toBe(false)
 })
 
+test("a lease the service paused with only a fence accepts the service's resume and needs a new observation", async () => {
+  let dispatches = 0
+  const controller = createChromeController({
+    list: async () => [{ ...page }], tab: async () => ({ ...page }),
+    attach: async (tab) => ({ tabId: tab.id, windowId: tab.windowId }), verify: async () => true,
+    observe: async () => ({ pathname: "/form", elements: [{ id: ref, role: "button", label: "Next", editable: false }] }),
+    perform: async (_target, _action, fence, dispatched) => { fence(); dispatched(); dispatches++; return {} },
+    resume: async () => {}, detach: async () => {},
+  }, { now: () => 500, revoked: () => {} })
+  const challenge = await pending({ controller })
+  const attached = await controller.attach({ target: challenge.target, proof: controller.approve({ ...challenge.request, grouping: "move" }, selection) })
+  const observed = await controller.observe(attached)
+  controller.fence({ ...attached, intent: 2 })
+  expect(await controller.resume(attached)).toBe(true)
+  const call = { ...attached, revision: observed.revision, action: { platform: "chrome", type: "click", elementID: ref } }
+  await rejectsWith(controller.perform({ ...call, callID: crypto.randomUUID() }), "stale")
+  expect(dispatches).toBe(0)
+  await rejectsWith(controller.resume(attached, true), "stale")
+})
+
 test("a paused lease refuses actions until resumed, and Stop still works while paused", async () => {
   const events = []
   let dispatches = 0

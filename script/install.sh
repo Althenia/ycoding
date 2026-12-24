@@ -1118,7 +1118,25 @@ case "$target" in
   *) fail "Unsupported platform: $target" ;;
 esac
 
-if [ "$target" != darwin-arm64 ] && printf '%s\n' "${version%%[-+]*}" | LC_ALL=C awk -F . '
+if [ "$target" = linux-x64 ]; then
+  glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null) || glibc=
+  case "$glibc" in
+    "glibc "*) ;;
+    *) fail "YCoding for Linux needs glibc 2.38 or newer; this system has no glibc (musl systems such as Alpine are not supported)." ;;
+  esac
+  printf '%s\n' "${glibc#glibc }" | LC_ALL=C awk -F . '{ exit !($1 > 2 || ($1 == 2 && $2 >= 38)) }' ||
+    fail "YCoding for Linux needs glibc 2.38 or newer; this system has $glibc."
+fi
+
+if [ "$target" = linux-x64 ] && printf '%s\n' "${version%%[-+]*}" | LC_ALL=C awk -F . '
+  { before_linux = $1 == 0 && ($2 < 4 || ($2 == 4 && $3 < 6)) }
+  END { exit !before_linux }
+'; then
+  fail "YCoding $version has no Linux build. Linux x64 releases start at 0.4.6."
+fi
+
+if [ "$target" != darwin-arm64 ] && printf '%s\n' "${version%%[-+]*}" | YCODING_TARGET="$target" LC_ALL=C awk -F . '
+  ENVIRON["YCODING_TARGET"] == "linux-x64" && ($1 > 0 || ($2 >= 4 && $2 <= 6) || $2 >= 17) { apple_silicon = 0; next }
   $1 > 0 || $2 < 7 || $2 > 13 || ($2 == 13 && $3 != 1) { apple_silicon = 1 }
   END { exit !apple_silicon }
 '; then

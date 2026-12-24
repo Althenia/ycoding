@@ -1,4 +1,4 @@
-use super::{Bundle, Managed, registration};
+use super::{Bundle, CHANNEL, Managed, registration};
 use crate::{ui::progress::ProgressBar, wire};
 use serde_json::json;
 use std::{
@@ -17,14 +17,15 @@ const INSTALLER: &str = include_str!("../../../../../script/install.sh");
 const PROGRESS_PREFIX: &str = "YCODING_PROGRESS ";
 const RESTART: &str = "`ycoding service restart`";
 const DESKTOP_APP: &str = "YCoding Desktop.app";
+const TEXTS_NOTICE: &str = "Your prompts, agents and commands were not changed. See what is new: ycoding config update --check";
 const HELP: &str = "\
 Usage: ycoding update [--version <version>] [--force]
 
 Install the newest stable YCoding release when it is newer than the installed one, or the
 release named by --version, which may be older. The terminal client, the runtime and an
 installed YCoding Desktop (in ~/Applications or YCODING_DESKTOP_APP) are
-replaced together with the same release. The archive checksums, their entries and the macOS
-code signatures are verified before anything is replaced, and a failed replacement restores
+replaced together with the same release. The archive checksums, their entries and, on macOS,
+the code signatures are verified before anything is replaced, and a failed replacement restores
 the previous installation. A running background server without Session work is then
 restarted onto the new release; a running Desktop restarts itself onto it.
 
@@ -152,7 +153,10 @@ impl Desktop {
 }
 
 pub(crate) fn managed() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64")) && install_directory().is_ok()
+    cfg!(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )) && install_directory().is_ok()
 }
 
 pub(crate) fn interactive(confirmed: Option<&str>) -> io::Result<crate::updates::Outcome> {
@@ -286,6 +290,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
         } else {
             println!("ycoding {installed} is already up to date");
         }
+        announce_new_texts(&target_install.directory);
         return Ok(ExitCode::SUCCESS);
     }
     if !target_install.migrating
@@ -332,13 +337,33 @@ fn update(options: &Options) -> io::Result<ExitCode> {
     }
     progress.clear();
     println!("Updated ycoding to {target}");
-    Ok(restart(
+    let code = restart(
         &target_install.directory,
         target,
         options.force,
         desktop.as_ref(),
         &mut progress,
-    ))
+    );
+    announce_new_texts(&target_install.directory);
+    Ok(code)
+}
+
+fn announce_new_texts(directory: &Path) {
+    if texts_differ(directory, |mut command| command.output()) {
+        println!("{TEXTS_NOTICE}");
+    }
+}
+
+fn texts_differ(
+    directory: &Path,
+    mut run: impl FnMut(Command) -> io::Result<std::process::Output>,
+) -> bool {
+    let mut command = Command::new(directory.join("ycoding-runtime"));
+    command
+        .args(["config", "update", "--check"])
+        .env("YCODING_CHANNEL", CHANNEL)
+        .stdin(Stdio::null());
+    run(command).is_ok_and(|output| output.status.code() == Some(1) && !output.stdout.is_empty())
 }
 
 fn run_installer_with_progress(
@@ -825,6 +850,31 @@ mod tests {
             "1.0.0 2.0.0\n3.0.0\n",
         ] {
             assert!(newer_release(pair, None).is_err(), "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn update_mentions_new_texts_only_when_the_installed_check_lists_a_change() {
+        use std::os::unix::process::ExitStatusExt;
+        for (status, stdout, expected) in [
+            (256, "updated   prompts/main.md\n", true),
+            (0, "Already up to date\n", false),
+            (256, "", false),
+            (512, "usage", false),
+        ] {
+            let differs = texts_differ(Path::new("/fixture/bin"), |command| {
+                assert_eq!(command.get_program(), "/fixture/bin/ycoding-runtime");
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    ["config", "update", "--check"]
+                );
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(status),
+                    stdout: stdout.into(),
+                    stderr: vec![],
+                })
+            });
+            assert_eq!(differs, expected, "{status} {stdout:?}");
         }
     }
 

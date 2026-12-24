@@ -1,6 +1,6 @@
 use super::filesystem::{Paths, object, path_text, string, utf8};
 use crate::{
-    platform::diff::{create_two_files_patch, diff_lines},
+    platform::diff::{MAX_SHOWN_PATCH_BYTES, create_two_files_patch, diff_lines},
     platform::filesystem::mutation,
     tools::{
         context::{Context, policy::LeafPolicy},
@@ -92,8 +92,17 @@ impl Tool for Edit {
                 .await
                 .map_err(|_| Failure::message(format!("Unable to edit {path}")))?;
             let resource_for_diff = target.mutation.resource.clone();
-            let (source, old_string, new_string, replacements, additions, deletions, patch, bytes) =
-                crate::exec::spawn_blocking(move || {
+            let (
+                source,
+                old_string,
+                new_string,
+                replacements,
+                additions,
+                deletions,
+                patch,
+                left_out,
+                bytes,
+            ) = crate::exec::spawn_blocking(move || {
                     let bom = source.starts_with(&[0xef, 0xbb, 0xbf]);
                     let body = if bom { &source[3..] } else { source.as_slice() };
                     let source_text = String::from_utf8_lossy(body).into_owned();
@@ -131,12 +140,16 @@ impl Tool for Edit {
                         .filter(|change| change.removed)
                         .map(|change| change.count)
                         .sum::<usize>();
-                    let patch = create_two_files_patch(
+                    let mut patch = create_two_files_patch(
                         &resource_for_diff,
                         &resource_for_diff,
                         &source_text,
                         &replaced,
                     );
+                    let left_out = patch.len() > MAX_SHOWN_PATCH_BYTES;
+                    if left_out {
+                        patch = String::new();
+                    }
                     let mut bytes = if bom {
                         vec![0xef, 0xbb, 0xbf]
                     } else {
@@ -151,6 +164,7 @@ impl Tool for Edit {
                         additions,
                         deletions,
                         patch,
+                        left_out,
                         bytes,
                     ))
                 })
@@ -210,6 +224,11 @@ impl Tool for Edit {
                     .field("status", "modified")
                     .finish(),
             ];
+            let note = if left_out {
+                "\nThe full diff is over 2 MiB and was left out."
+            } else {
+                ""
+            };
             let mut output = ToolOutput {
                 structured: ObjectEncoder::new()
                     .field("files", &files)
@@ -217,7 +236,7 @@ impl Tool for Edit {
                     .finish(),
                 content: vec![ToolContent::Text(ToolTextContent {
                     text: format!(
-                        "Edited file successfully: {}\nReplacements: {replacements}\n```diff\n{}\n```",
+                        "Edited file successfully: {}\nReplacements: {replacements}\n```diff\n{}\n```{note}",
                         target.mutation.resource,
                         preview(&old_string, '-')
                             .into_iter()

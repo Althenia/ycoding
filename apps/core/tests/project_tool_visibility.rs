@@ -662,7 +662,7 @@ async fn master_subagent_effective_prompt_remains_read_only_and_cannot_delegate(
     assert!(
         text.contains("Do read-only research, review and evidence verification for your parent")
     );
-    assert!(text.contains("Do not delegate or call `question`."));
+    assert!(text.contains("Never delegate or call `question`."));
     assert!(!text.contains("Project role: supervisor."));
     println!("<<<master-subagent>>>\n{text}\n<<<end:master-subagent>>>");
 }

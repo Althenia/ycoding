@@ -9,7 +9,7 @@ use ycoding_core::resources::config::capabilities::{ConfigCapabilities, Websearc
 use ycoding_core::resources::config::{
     Configuration, Entry, LoadOptions, MissingFile, ParseSource, Roots, substitute,
 };
-use ycoding_schema::{DomainDecode, JsonValue, parse_json};
+use ycoding_schema::{JsonValue, parse_json};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -209,9 +209,12 @@ fn first_boot_creates_only_the_canonical_config_resources() {
     assert_eq!(roots.state, fixture.0.join("state/ycoding"));
     let configuration = roots.config.join("ycoding.jsonc");
     assert_eq!(fs::read_to_string(&configuration).unwrap(), "{}\n");
-    for name in ["commands", "plugins", "skills"] {
+    for name in ["plugins", "skills"] {
         assert_eq!(fs::read_dir(roots.config.join(name)).unwrap().count(), 0);
     }
+    assert!(roots.config.join("commands/learn.md").is_file());
+    assert!(roots.config.join("commands/dev:analyze.md").is_file());
+    fs::remove_file(roots.config.join("commands/learn.md")).unwrap();
     let guardrails = roots.config.join("guardrails");
     let rules = ycoding_core::process::guardrails::DEFAULT_RULES;
     assert_eq!(fs::read_dir(&guardrails).unwrap().count(), rules.len());
@@ -251,6 +254,7 @@ fn first_boot_creates_only_the_canonical_config_resources() {
         "User project prompt"
     );
     assert_eq!(fs::read(prompts.join("main.md")).unwrap(), main);
+    assert!(!roots.config.join("commands/learn.md").exists());
     let agents = ycoding_core::resources::agent::builtin::catalog(
         roots,
         ycoding_schema::session_scope::Scope::Bound,
@@ -272,367 +276,49 @@ fn first_boot_creates_only_the_canonical_config_resources() {
 }
 
 #[test]
-fn startup_archives_equivalent_legacy_prompts_after_an_existing_layout_upgrade() {
-    use ycoding_core::resources::discovery::markdown;
-
-    let fixture = Fixture::new();
-    let roots = Roots::development(&fixture.0.join("development")).unwrap();
-    roots.initialize().unwrap();
-    let prompts = roots.config.join("prompts");
-    let archive = roots.config.join(".legacy-prompts-v1");
-    let providers = [
-        (
-            "anthropic",
-            include_str!("../src/session/system_prompt/anthropic.md"),
-        ),
-        ("base", include_str!("../src/session/system_prompt/base.md")),
-        (
-            "codex",
-            include_str!("../src/session/system_prompt/codex.md"),
-        ),
-        (
-            "gemini",
-            include_str!("../src/session/system_prompt/gemini.md"),
-        ),
-        ("gpt", include_str!("../src/session/system_prompt/gpt.md")),
-        ("kimi", include_str!("../src/session/system_prompt/kimi.md")),
-        (
-            "trinity",
-            include_str!("../src/session/system_prompt/trinity.md"),
-        ),
-    ];
-    fs::remove_file(roots.config.join(".lazy-provider-prompts-v1")).unwrap();
-    for (id, body) in providers {
-        let canonical = format!("---\nid: {id}\n---\n{body}");
-        fs::write(prompts.join(format!("{id}.md")), canonical).unwrap();
-        fs::write(prompts.join(format!("{id}.txt")), body).unwrap();
-    }
-
-    for _ in 0..2 {
-        roots.initialize().unwrap();
-        for (id, expected) in providers {
-            let name = format!("{id}.txt");
-            assert!(
-                !prompts.join(&name).exists(),
-                "{name} remained in the active directory"
-            );
-            let markdown = format!("{id}.md");
-            let canonical = if id == "base" {
-                prompts.join(&markdown)
-            } else {
-                assert!(!prompts.join(&markdown).exists());
-                archive.join(format!("unused-{markdown}")).join(&markdown)
-            };
-            let body = markdown::parse(&fs::read_to_string(canonical).unwrap())
-                .unwrap()
-                .content;
-            assert_eq!(body, expected);
-            assert_eq!(
-                fs::read_to_string(archive.join(&name).join(&name)).unwrap(),
-                expected
-            );
-        }
-    }
-    assert_eq!(
-        fs::read_dir(archive).unwrap().count(),
-        2 * providers.len() - 1
-    );
-}
-
-#[test]
-fn current_role_tier_moves_directly_under_agents_and_preserves_custom_precedence() {
-    use ycoding_core::resources::{agent, discovery};
-
-    let fixture = Fixture::new();
-    let roots = Roots::development(&fixture.0.join("development")).unwrap();
-    let agents = roots.config.join("agents");
-    let old_tier = agents.join("builtin");
-    fs::create_dir_all(&old_tier).unwrap();
-    fs::create_dir_all(roots.config.join("prompts")).unwrap();
-    fs::write(roots.config.join(".canonical-prompt-layout-v1"), b"1\n").unwrap();
-    let prior = "---\nid: occam\ndescription: Editable Occam description\nmode: subagent\nhidden: true\n---\nActive Occam body.\n";
-    let misplaced = "---\ndescription: Earlier description\n---\nActive Occam body.\n";
-    fs::write(old_tier.join("occam.md"), prior).unwrap();
-    fs::write(roots.config.join("prompts/occam.md"), misplaced).unwrap();
-    fs::write(
-        old_tier.join("god.md"),
-        "---\nid: god\n---\nOlder God body.\n",
-    )
-    .unwrap();
-    let direct = "---\nid: previous-custom-id\ndescription: Existing God override\n---\nExisting God body.\n";
-    fs::write(agents.join("god.md"), direct).unwrap();
-
-    for _ in 0..2 {
-        roots.initialize().unwrap();
-        assert_eq!(fs::read_to_string(agents.join("god.md")).unwrap(), direct);
-        assert!(old_tier.join("god.md").is_file());
-        assert!(!old_tier.join("occam.md").exists());
-        assert!(!roots.config.join("prompts/occam.md").exists());
-        let archive = roots.config.join(".legacy-prompts-v1");
-        assert_eq!(
-            fs::read_to_string(archive.join("builtin-occam.md/occam.md")).unwrap(),
-            prior
-        );
-        assert_eq!(
-            fs::read_to_string(archive.join("occam.md/occam.md")).unwrap(),
-            misplaced
-        );
-
-        let builtin =
-            agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound).unwrap();
-        let occam = builtin
-            .iter()
-            .find(|agent| agent.id == "occam".into())
-            .unwrap();
-        assert_eq!(
-            occam.description.as_ref().and_then(|text| text.as_str()),
-            Some("Editable Occam description")
-        );
-        assert_eq!(occam.mode.as_str(), Some("subagent"));
-        assert!(occam.hidden);
-        assert!(
-            occam
-                .system
-                .as_ref()
-                .and_then(|text| text.as_str())
-                .unwrap()
-                .contains("Active Occam body.")
-        );
-        let service = agent::Service::from_entries(
-            &[ycoding_core::resources::config::Entry::Directory(
-                roots.config.clone(),
-            )],
-            &roots.home,
-            builtin,
-            &mut Vec::new(),
-        )
-        .unwrap();
-        let god = service.get(&"god".into()).unwrap();
-        assert_eq!(
-            god.description.as_ref().and_then(|text| text.as_str()),
-            Some("Existing God override")
-        );
-        assert!(
-            god.system
-                .as_ref()
-                .and_then(|text| text.as_str())
-                .unwrap()
-                .contains("Existing God body.")
-        );
-        assert_eq!(
-            discovery::scan(&roots.config, discovery::Kind::Agent).unwrap(),
-            [agents.join("god.md")]
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn archive_retries_without_overwriting_entries_or_following_symlinks() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-
-    let fixture = Fixture::new();
-    let roots = Roots::development(&fixture.0.join("development")).unwrap();
-    roots.initialize().unwrap();
-    let prompts = roots.config.join("prompts");
-    let archive = roots.config.join(".legacy-prompts-v1");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .create(&archive)
-        .unwrap();
-    fs::set_permissions(&archive, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::create_dir(archive.join("base.txt")).unwrap(); // Interrupted reservation.
-    fs::create_dir(archive.join("base.txt.1")).unwrap();
-    fs::write(archive.join("base.txt.1/base.txt"), b"Existing archive").unwrap();
-    fs::write(
-        prompts.join("base.md"),
-        "---\nid: base\n---\nCustom body.\n",
-    )
-    .unwrap();
-    let legacy = prompts.join("base.txt");
-    let original = b"\xef\xbb\xbfCustom body.\n";
-    fs::write(&legacy, original).unwrap();
-    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o640)).unwrap();
-    let before = fs::metadata(&legacy).unwrap();
-
-    fs::write(
-        prompts.join("gpt.md"),
-        "---\nid: unrelated\n---\nSame body.\n",
-    )
-    .unwrap();
-    fs::write(prompts.join("gpt.txt"), "Same body.\n").unwrap();
-    fs::write(prompts.join("notes.txt"), "Same body.\n").unwrap();
-    let outside = fixture.0.join("outside.txt");
-    fs::write(&outside, "Same body.\n").unwrap();
-    fs::write(prompts.join("codex.md"), "Same body.\n").unwrap();
-    symlink(&outside, prompts.join("codex.txt")).unwrap();
-
-    roots.initialize().unwrap();
-    let archived = archive.join("base.txt.2/base.txt");
-    assert_eq!(fs::read(&archived).unwrap(), original);
-    let after = fs::metadata(&archived).unwrap();
-    assert_eq!(before.ino(), after.ino());
-    assert_eq!(before.mode(), after.mode());
-    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
-    assert!(!legacy.exists());
-    assert_eq!(
-        fs::read(archive.join("base.txt.1/base.txt")).unwrap(),
-        b"Existing archive"
-    );
-    assert_eq!(fs::read_dir(archive.join("base.txt")).unwrap().count(), 0);
-    assert!(prompts.join("gpt.txt").is_file());
-    assert!(prompts.join("notes.txt").is_file());
-    assert!(prompts.join("codex.txt").is_symlink());
-    assert_eq!(fs::read(outside).unwrap(), b"Same body.\n");
-}
-
-#[test]
-fn startup_imports_legacy_prompt_bodies_only_into_absent_canonical_paths() {
-    use ycoding_core::resources::discovery::markdown;
-
+fn startup_adds_missing_mandatory_files_without_touching_existing_ones_or_commands() {
     let fixture = Fixture::new();
     let roots = Roots::development(&fixture.0.join("development")).unwrap();
     let prompts = roots.config.join("prompts");
+    let tier = roots.config.join("agents/builtin");
     fs::create_dir_all(&prompts).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&prompts, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::create_dir_all(&tier).unwrap();
+    let existing = [
+        (roots.config.join("ycoding.jsonc"), "{}\n"),
+        (prompts.join("base.txt"), "Old provider prompt.\n"),
+        (prompts.join("god.md"), "Misplaced role.\n"),
+        (prompts.join("codex.md"), "My Codex prompt.\n"),
+        (tier.join("occam.md"), "Earlier tier.\n"),
+    ];
+    for (path, content) in &existing {
+        fs::write(path, content).unwrap();
     }
-    let archive = roots.config.join(".legacy-prompts-v1");
-    let old_provider = "---\nThis delimiter belongs to the provider prompt.\r\n\r\n";
-    let old_role = "---\ndescription: Legacy agent metadata\n---\nCustom role body.\n";
-    let canonical_codex =
-        "---\nid: codex\ndescription: Custom Codex prompt\n---\n  Existing canonical body.\n";
-    fs::write(prompts.join("base.txt"), old_provider).unwrap();
-    fs::write(prompts.join("god.md"), old_role).unwrap();
-    fs::write(prompts.join("codex.txt"), "Legacy Codex body").unwrap();
-    fs::write(prompts.join("codex.md"), canonical_codex).unwrap();
 
     for _ in 0..2 {
         roots.initialize().unwrap();
-        let body = |path| {
-            markdown::parse(&fs::read_to_string(path).unwrap())
-                .unwrap()
-                .content
-        };
-        assert_eq!(body(prompts.join("base.md")), old_provider);
+        for (path, content) in &existing {
+            assert_eq!(fs::read_to_string(path).unwrap(), *content);
+        }
+        for name in ["prompts/base.md", "agents/god.md", "agents/occam.md"] {
+            assert!(roots.config.join(name).is_file(), "{name}");
+        }
         assert_eq!(
-            body(roots.config.join("agents/god.md")),
-            "Custom role body.\n"
+            fs::read_dir(roots.config.join("commands")).unwrap().count(),
+            0
         );
-        assert_eq!(
-            fs::read_to_string(prompts.join("codex.md")).unwrap(),
-            canonical_codex
-        );
-        assert_eq!(
-            fs::read_to_string(archive.join("base.txt/base.txt")).unwrap(),
-            old_provider
-        );
-        assert_eq!(
-            fs::read_to_string(archive.join("god.md/god.md")).unwrap(),
-            old_role
-        );
-        assert!(!prompts.join("base.txt").exists());
-        assert!(!prompts.join("god.md").exists());
-        assert_eq!(
-            fs::read(prompts.join("codex.txt")).unwrap(),
-            b"Legacy Codex body"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&prompts).unwrap().permissions().mode() & 0o777,
-                0o750
-            );
+        for name in [
+            ".legacy-prompts-v1",
+            ".canonical-prompt-layout-v1",
+            ".canonical-agent-layout-v2",
+            ".lazy-provider-prompts-v1",
+        ] {
+            assert!(!roots.config.join(name).exists(), "{name}");
         }
     }
-    let repository = roots.config.join("repos/repo_fixture");
-    fs::create_dir_all(repository.join("prompts")).unwrap();
-    fs::write(repository.join("prompts/gpt.txt"), "Repository provider.\n").unwrap();
-    let repository_body = "  Repository decision role.\r\n\n";
-    fs::write(repository.join("prompts/decision.md"), repository_body).unwrap();
-    roots.migrate_repository_prompts(&repository).unwrap();
-    assert!(!repository.join("prompts/gpt.md").exists());
-    let model = ycoding_schema::model::Ref::decode(
-        &parse_json(r#"{"providerID":"openai","id":"gpt-5"}"#).unwrap(),
-    )
-    .unwrap();
-    let system = ycoding_core::session::generate::system_with_paths(
-        &ycoding_core::resources::agent::empty("test".into()),
-        &ycoding_core::resources::catalog::Catalog::default(),
-        &model,
-        &[],
-        "".into(),
-        Some(&ycoding_core::session::generate::SystemPromptPaths {
-            configuration: roots.config.clone(),
-            repository: Some(repository.clone()),
-        }),
-    )
-    .unwrap();
-    assert_eq!(system[0].text.as_str(), Some("Repository provider.\n"));
-    let migrated = repository.join("prompts/gpt.md");
-    assert_eq!(
-        markdown::parse(&fs::read_to_string(&migrated).unwrap())
-            .unwrap()
-            .content,
-        "Repository provider.\n"
-    );
-    fs::remove_file(&migrated).unwrap();
-    roots.migrate_repository_prompts(&repository).unwrap();
-    assert!(!migrated.exists());
-
-    let global_role = roots.config.join("agents/decision.md");
-    fs::write(
-        &global_role,
-        "---\nid: decision\n---\nGlobal decision role.\n",
-    )
-    .unwrap();
-    let resolve = || {
-        ycoding_core::resources::agent::builtin::catalog_with_repository(
-            &roots,
-            ycoding_schema::session_scope::Scope::Bound,
-            Some(&repository),
-        )
-    };
-    let decision = |agents: Vec<ycoding_schema::agent::Info>| {
-        agents
-            .into_iter()
-            .find(|agent| agent.id == "decision".into())
-            .unwrap()
-            .system
-            .unwrap()
-            .to_utf8()
-            .unwrap()
-    };
-    assert_eq!(decision(resolve().unwrap()), "Global decision role.\n");
-    fs::remove_file(global_role).unwrap();
-    assert_eq!(decision(resolve().unwrap()), repository_body);
-    let repository_role = repository.join("agents/decision.md");
-    fs::write(
-        &repository_role,
-        "---\nid: unrelated\nbuiltin_role: true\n---\nInvalid identity.\n",
-    )
-    .unwrap();
-    let error = resolve().unwrap_err().to_string();
-    assert!(error.contains("resource id must match") && error.contains("decision.md"));
-    assert_eq!(
-        fs::read_to_string(repository.join(".legacy-prompts-v1/decision.md/decision.md")).unwrap(),
-        repository_body
-    );
-
-    fs::remove_file(prompts.join("base.md")).unwrap();
-    roots.initialize().unwrap();
-    assert!(
-        !fs::read_to_string(prompts.join("base.md"))
-            .unwrap()
-            .contains(old_provider)
-    );
 }
 
 #[test]
-fn resolved_sources_validate_and_failed_reload_preserves_prior_sources_and_entries() {
+fn resolved_sources_validate_and_a_source_with_a_missing_reference_is_left_out() {
     use ycoding_core::resources::config::Source;
     let fixture = Fixture::new();
     fixture.write("project/ycoding.json", r#"{"username":"project"}"#);
@@ -655,14 +341,17 @@ fn resolved_sources_validate_and_failed_reload_preserves_prior_sources_and_entri
         "https://config.example.test".into()
     );
     assert!(!config.capabilities.allows_tool(&"read".into()));
-    let entries = config.entries.clone();
-    let failed = config.reload_with_sources(vec![Source {
-        origin: "https://config.example.test".into(),
-        info: parse_json(r#"{"username":"{file:missing}"}"#).unwrap(),
-    }]);
-    assert!(failed.is_err());
-    assert_eq!(config.entries, entries);
-    assert_eq!(config.snapshot().unwrap().entries, entries);
+    config
+        .reload_with_sources(vec![Source {
+            origin: "https://config.example.test".into(),
+            info: parse_json(r#"{"username":"{file:missing}"}"#).unwrap(),
+        }])
+        .unwrap();
+    assert!(config.left_out());
+    assert_eq!(
+        config.latest("username"),
+        Some(&parse_json(r#""project""#).unwrap())
+    );
     config.reload_with_sources(Vec::new()).unwrap();
     assert_eq!(
         config.latest("username"),
@@ -1006,7 +695,7 @@ fn capabilities_merge_each_leaf_and_replace_lists() {
 }
 
 #[test]
-fn absent_capabilities_are_permissive_and_failed_reload_preserves_policy() {
+fn absent_capabilities_are_permissive_and_a_left_out_file_contributes_none() {
     let fixture = Fixture::new();
     let source = fixture.write("project/ycoding.json", r#"{"shell":"kept"}"#);
     let mut config = Configuration::load(fixture.options("project")).unwrap();
@@ -1029,9 +718,9 @@ fn absent_capabilities_are_permissive_and_failed_reload_preserves_policy() {
         r#"{"username":"{file:missing.txt}","capabilities":{"tools":{"enabled":true}}}"#,
     )
     .unwrap();
-    assert!(config.reload().is_err());
-    assert_eq!(config.capabilities.tools.enabled, Some(false));
-    assert!(!config.capabilities.allows_tool(&"read".into()));
+    config.reload().unwrap();
+    assert!(config.left_out());
+    assert_eq!(config.latest("username"), None);
 }
 
 #[test]
@@ -1163,16 +852,14 @@ fn substitution_keeps_raw_environment_values_honors_overrides_and_reports_file_e
 }
 
 #[test]
-fn a_failed_reload_retains_the_previous_complete_snapshot() {
+fn a_reload_leaves_out_a_file_whose_reference_is_missing() {
     let fixture = Fixture::new();
     let source = fixture.write("project/ycoding.json", r#"{"username":"before"}"#);
     let mut config = Configuration::load(fixture.options("project")).unwrap();
     fs::write(source, r#"{"username":"{file:missing.txt}"}"#).unwrap();
-    assert!(config.reload().is_err());
-    assert_eq!(
-        config.latest("username"),
-        Some(&JsonValue::String("before".into()))
-    );
+    config.reload().unwrap();
+    assert!(config.left_out());
+    assert_eq!(config.latest("username"), None);
 }
 
 #[test]
@@ -1483,12 +1170,15 @@ fn development_rejects_explicit_files_and_file_substitution_that_escape_its_root
     );
     let mut content = options();
     content.content = Some(r#"{"username":"{file:../../outside.json}"}"#.into());
-    assert!(
-        Configuration::load(content)
-            .unwrap_err()
-            .to_string()
-            .contains("development root")
-    );
+    let config = Configuration::load(content).unwrap();
+    assert!(!format!("{:?}", config.entries).contains(r#""outside""#));
+    assert!(config.diagnostics.iter().any(|diagnostic| {
+        diagnostic.path.as_str() == Some("YCODING_CONFIG_CONTENT")
+            && diagnostic
+                .message
+                .to_utf8()
+                .is_ok_and(|message| message.contains("development root"))
+    }));
     let mut directory = options();
     directory.directory = fixture.0.join("outside-project");
     assert!(
@@ -1556,15 +1246,18 @@ fn runtime_root_initialization_creates_owned_paths_and_private_log_directory() {
 }
 
 #[test]
-fn nonmissing_nonpermission_file_errors_propagate_instead_of_being_ignored() {
+fn nonmissing_nonpermission_file_errors_leave_the_file_out_and_name_it() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.0.join("project/ycoding.json")).unwrap();
-    let result = Configuration::load(fixture.options("project"));
-    assert!(result.is_err());
-    assert_eq!(
-        result.unwrap_err().source_path(),
-        Some(fixture.0.join("project/ycoding.json").as_path())
-    );
+    let config = Configuration::load(fixture.options("project")).unwrap();
+    let named = config
+        .diagnostics
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.path.as_str() == fixture.0.join("project/ycoding.json").to_str()
+        })
+        .expect("the file that cannot be read is named");
+    assert!(named.message.to_utf8().unwrap().contains("cannot be read"));
 }
 
 #[test]
@@ -1785,4 +1478,73 @@ fn standalone_snapshot_preserves_global_model_context_window_tokens() {
         snapshot.configuration.model_context_window_tokens(),
         750_000
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_settings_entry_that_cannot_be_read_is_named_left_as_it_is_and_never_stops_the_start() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+    for name in ["ycoding.json", "ycoding.jsonc"] {
+        for kind in ["dead link", "looping link", "folder", "no permission"] {
+            let fixture = Fixture::new();
+            let roots =
+                Roots::runtime(&fixture.0.join("home"), &fixture.0, &BTreeMap::new()).unwrap();
+            roots.initialize().unwrap();
+            let path = roots.config.join(name);
+            let _ = fs::remove_file(&path);
+            match kind {
+                "dead link" => symlink(roots.config.join("gone"), &path).unwrap(),
+                "looping link" => symlink(&path, &path).unwrap(),
+                "folder" => fs::create_dir(&path).unwrap(),
+                _ => {
+                    fs::write(&path, "{}\n").unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+                }
+            }
+            let before = fs::symlink_metadata(&path).unwrap();
+            let target = fs::read_link(&path).ok();
+
+            roots.initialize().unwrap();
+            let configuration = Configuration::load(LoadOptions {
+                directory: roots.config.clone(),
+                roots: roots.clone(),
+                project: false,
+                file: None,
+                content: None,
+                env: BTreeMap::new(),
+            })
+            .unwrap();
+
+            assert!(
+                configuration
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.path.as_str() == path.to_str()),
+                "{name} {kind}: not named"
+            );
+            let after = fs::symlink_metadata(&path).unwrap();
+            assert_eq!(after.ino(), before.ino(), "{name} {kind}: replaced");
+            assert_eq!(after.mode(), before.mode(), "{name} {kind}");
+            assert_eq!(fs::read_link(&path).ok(), target, "{name} {kind}");
+            assert!(!roots.config.join("gone").exists(), "{name} {kind}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_settings_write_never_replaces_a_link_that_leads_nowhere() {
+    let fixture = Fixture::new();
+    let link = fixture.0.join("ycoding.json");
+    std::os::unix::fs::symlink(fixture.0.join("gone"), &link).unwrap();
+
+    let written = ycoding_jsonc::edit_file(
+        &link,
+        &[(vec!["autoupdate".to_owned()], JsonValue::Bool(false))],
+    );
+
+    assert!(written.is_err());
+    assert!(link.is_symlink());
+    assert!(!fixture.0.join("gone").exists());
 }

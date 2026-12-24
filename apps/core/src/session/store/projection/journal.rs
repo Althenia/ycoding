@@ -1,3 +1,4 @@
+use crate::{session::index::decode_string_key, skip};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     cell::RefCell,
@@ -281,6 +282,16 @@ fn kv_key(raw: &str) -> Vec<u8> {
 
 fn change_key_str(partition: u8, offset: u64) -> String {
     format!("{CHANGE_PREFIX}{partition:02}.{offset:020}")
+}
+
+fn change_offset(key: &[u8]) -> Option<u64> {
+    decode_string_key(key)?
+        .to_utf8()
+        .ok()?
+        .rsplit('.')
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn partition_start_key(partition: u8, after_offset: u64) -> Bound<Vec<u8>> {
@@ -896,14 +907,14 @@ where
     F: FnMut(&JournalEntry) -> Result<(), Error>,
 {
     ensure_kv_supported(client)?;
-    let (mut chk, entries) = {
+    let (mut chk, rows) = {
         let snapshot = client.snapshot()?;
         let Some(chk) = read_checkpoint(&snapshot, consumer, schema_version, partition)? else {
             return Ok(BatchOutcome::default());
         };
         let start = partition_start_key(partition, chk.applied_offset);
         let end = partition_end_key(partition);
-        let rows = snapshot.scan::<KvTable>(
+        let rows = snapshot.scan_each::<KvTable>(
             match &start {
                 Bound::Included(bytes) => Bound::Included(bytes.as_slice()),
                 Bound::Excluded(bytes) => Bound::Excluded(bytes.as_slice()),
@@ -912,24 +923,27 @@ where
             Bound::Excluded(end.as_slice()),
             batch_limit,
         )?;
-        let mut entries = Vec::with_capacity(rows.len());
-        for row in rows {
-            entries.push(decode_doc::<JournalEntry>(&row.value)?);
-        }
-        (chk, entries)
+        (chk, rows)
     };
-    if entries.is_empty() {
+    if rows.is_empty() {
         return Ok(BatchOutcome::default());
     }
 
-    let scanned = entries.len();
+    let scanned = rows.len();
     let initial_applied = chk.applied_offset;
     let initial_fact_seq = chk.last_fact_seq;
     let mut applied = 0usize;
     let mut duplicates_skipped = 0usize;
     let mut held = false;
 
-    for entry in entries {
+    for (key, row) in rows {
+        let Ok(entry) = row.and_then(|row| decode_doc::<JournalEntry>(&row.value)) else {
+            skip::report("journal", &skip::item(&key), skip::UNREADABLE);
+            if let Some(offset) = change_offset(&key) {
+                chk.applied_offset = chk.applied_offset.max(offset);
+            }
+            continue;
+        };
         if entry.offset <= chk.applied_offset {
             duplicates_skipped += 1;
             continue;
@@ -1074,6 +1088,55 @@ mod tests {
 
         record_rebuild_checkpoints(&client, "beat", 1, 2, &empty_meta(client.metadata())).unwrap();
         assert_eq!(writes.get(), 3, "reported after observation ended");
+        store.shutdown().unwrap();
+    }
+
+    fn garble(client: &Client, partition: u8, offset: u64) {
+        let unreadable =
+            Document::<domain::Json>::new(ycoding_schema::parse_json("{}").unwrap()).unwrap();
+        let key = LosslessString::from(change_key_str(partition, offset).as_str());
+        client
+            .submit(move |tx| set_kv(tx, &key, &unreadable, 1))
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    #[test]
+    fn unreadable_entries_count_toward_the_batch_and_are_passed() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([57; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        record_rebuild_checkpoints(&client, "bad", 1, 1, &empty_meta(client.metadata())).unwrap();
+        for (partition, unreadable, readable) in
+            [(0, vec![1], vec![2, 3]), (1, vec![1, 2], vec![3])]
+        {
+            publish(&client, &owner_in(partition), 3);
+            for offset in unreadable {
+                garble(&client, partition, offset);
+            }
+            let mut applied = Vec::new();
+            let mut batch = || {
+                apply_partition_batch(&client, "bad", 1, partition, 2, |entry| {
+                    applied.push(entry.offset);
+                    Ok(())
+                })
+                .unwrap()
+            };
+
+            assert!(batch().has_more);
+            assert!(!batch().has_more);
+
+            assert_eq!(applied, readable);
+            let checkpoint = read_checkpoint(&client.snapshot().unwrap(), "bad", 1, partition)
+                .unwrap()
+                .unwrap();
+            assert_eq!(checkpoint.applied_offset, 3);
+        }
         store.shutdown().unwrap();
     }
 

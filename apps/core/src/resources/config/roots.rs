@@ -1,4 +1,4 @@
-use super::Error;
+use super::{Error, shipped};
 use std::{
     collections::BTreeMap,
     fs,
@@ -45,6 +45,14 @@ fn seed_if_missing(path: &Path, content: &[u8]) -> io::Result<()> {
     let cleanup = fs::remove_file(&temporary);
     published?;
     cleanup
+}
+
+fn absent(path: &Path) -> Result<bool, Error> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(cause) if cause.kind() == ErrorKind::NotFound => Ok(true),
+        Err(cause) => Err(io_error(path, cause)),
+    }
 }
 
 fn existing_file(path: &Path) -> io::Result<bool> {
@@ -277,7 +285,16 @@ impl Roots {
             self.check(&path)?;
             fs::create_dir_all(&path).map_err(|cause| io_error(&path, cause))?;
         }
-        seed(&self.config.join("ycoding.jsonc"), b"{}\n")?;
+        let settings = self.config.join("ycoding.jsonc");
+        let mut first_setup = true;
+        for path in [&settings, &self.config.join("ycoding.json")] {
+            first_setup &= absent(path)?;
+        }
+        if first_setup {
+            for file in shipped::files().filter(|file| file.kind == shipped::Kind::Command) {
+                seed(&self.config.join(&file.path), file.seeded()?.as_bytes())?;
+            }
+        }
         for (name, content) in crate::process::guardrails::DEFAULT_RULES {
             seed(
                 &self.config.join("guardrails").join(name),
@@ -285,240 +302,32 @@ impl Roots {
             )?;
         }
         self.seed_user_prompts()?;
+        if absent(&settings)? {
+            seed(&settings, b"{}\n")?;
+        }
         Ok(())
     }
 
     pub fn seed_user_prompts(&self) -> Result<(), Error> {
-        self.prompt_layout(&self.config, true)
-    }
-
-    pub fn migrate_repository_prompts(&self, root: &Path) -> Result<(), Error> {
-        self.check(root)?;
-        if root.try_exists().map_err(|cause| io_error(root, cause))? {
-            let repositories = self.config.join("repos");
-            if !root.starts_with(&repositories)
-                || !canonical_existing(root)?.starts_with(canonical_existing(&self.config)?)
-            {
+        for file in shipped::files().filter(|file| file.kind.mandatory()) {
+            let target = self.config.join(&file.path);
+            let directory = target.parent().expect("shipped file directory");
+            self.check(directory)?;
+            if existing_file(&target).map_err(|cause| io_error(&target, cause))? {
+                continue;
+            }
+            if !canonical_existing(directory)?.starts_with(canonical_existing(&self.config)?) {
                 return Err(io_error(
-                    root,
+                    directory,
                     io::Error::new(
                         ErrorKind::InvalidData,
-                        "repository prompt root is outside the managed config directory",
+                        "canonical prompt destination is outside its resource root",
                     ),
                 ));
             }
-            self.prompt_layout(root, false)?;
+            fs::create_dir_all(directory).map_err(|cause| io_error(directory, cause))?;
+            seed(&target, file.seeded()?.as_bytes())?;
         }
-        Ok(())
-    }
-
-    fn prompt_layout(&self, root: &Path, defaults: bool) -> Result<(), Error> {
-        use crate::resources::agent::prompts::{ROLE_SEEDS, SEEDS};
-        use crate::session::generate::SYSTEM_PROMPT_SEEDS;
-
-        let marker = root.join(".canonical-prompt-layout-v1");
-        let import = !existing_file(&marker).map_err(|cause| io_error(&marker, cause))?;
-        if defaults {
-            for (name, content) in SEEDS {
-                self.seed_prompt(root, "prompts", name, content, None, defaults)?;
-            }
-        }
-        let roles_marker = root.join(".canonical-agent-layout-v2");
-        let import_roles =
-            !existing_file(&roles_marker).map_err(|cause| io_error(&roles_marker, cause))?;
-        for (name, content) in ROLE_SEEDS {
-            let previous = root.join("agents/builtin").join(name);
-            let misplaced = root.join("prompts").join(name);
-            let target = root.join("agents").join(name);
-            if (defaults || import_roles)
-                && !existing_file(&target).map_err(|cause| io_error(&target, cause))?
-            {
-                let source = if import_roles && previous_role_source(&previous, name, !import)? {
-                    Some((previous.as_path(), true))
-                } else if import_roles && import {
-                    Some((misplaced.as_path(), content.starts_with("---\n")))
-                } else {
-                    None
-                };
-                self.seed_prompt(root, "agents", name, content, source, defaults)?;
-            }
-            archive_prompt(root, &previous, "agents", name, true);
-            archive_prompt(
-                root,
-                &misplaced,
-                "agents",
-                name,
-                content.starts_with("---\n"),
-            );
-        }
-        if import_roles {
-            seed(&roles_marker, b"1\n")?;
-        }
-        let provider_marker = root.join(".lazy-provider-prompts-v1");
-        let prune_stock = defaults
-            && !existing_file(&provider_marker)
-                .map_err(|cause| io_error(&provider_marker, cause))?;
-        for (name, content) in SYSTEM_PROMPT_SEEDS {
-            let legacy = root.join("prompts").join(legacy_provider_name(name));
-            if *name == "base.md" && (defaults || import) {
-                self.seed_prompt(
-                    root,
-                    "prompts",
-                    name,
-                    content,
-                    import.then_some((legacy.as_path(), false)),
-                    defaults,
-                )?;
-            }
-            archive_prompt(root, &legacy, "prompts", name, false);
-            if prune_stock
-                && *name != "base.md"
-                && let Err(error) = archive_stock_family(root, name, content, &legacy)
-                && error.kind() != ErrorKind::NotFound
-            {
-                tracing::warn!(prompt = name, %error, "Could not archive unused bundled prompt");
-            }
-        }
-        if prune_stock {
-            seed(&provider_marker, b"1\n")?;
-        }
-        if import {
-            seed(&marker, b"1\n")?;
-        }
-        Ok(())
-    }
-
-    fn seed_prompt(
-        &self,
-        root: &Path,
-        directory: &str,
-        name: &str,
-        template: &str,
-        legacy: Option<(&Path, bool)>,
-        defaults: bool,
-    ) -> Result<(), Error> {
-        let directory = root.join(directory);
-        self.check(&directory)?;
-        let target = directory.join(name);
-        if existing_file(&target).map_err(|cause| io_error(&target, cause))? {
-            return Ok(());
-        }
-        let id = name
-            .strip_suffix(".md")
-            .expect("canonical prompt extension");
-        let role = directory.ends_with("agents");
-        let content = if let Some((source, markdown)) = legacy
-            && existing_file(source).map_err(|cause| io_error(source, cause))?
-        {
-            if !canonical_existing(source)?.starts_with(canonical_existing(root)?) {
-                return Err(io_error(
-                    source,
-                    io::Error::new(
-                        ErrorKind::InvalidData,
-                        "legacy prompt resolves outside its resource root",
-                    ),
-                ));
-            }
-            let raw = match fs::read(source) {
-                Ok(raw) => raw,
-                Err(cause)
-                    if cause.kind() == ErrorKind::NotFound
-                        && existing_file(&target).map_err(|cause| io_error(&target, cause))? =>
-                {
-                    // A concurrent startup published the replacement and archived its source.
-                    return Ok(());
-                }
-                Err(cause) => return Err(io_error(source, cause)),
-            };
-            let raw =
-                String::from_utf8_lossy(raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&raw));
-            if role && markdown {
-                mark_role(&raw, id).map_err(|cause| io_error(source, cause))?
-            } else if role {
-                format!("---\nid: {id}\nbuiltin_role: true\n---\n{raw}")
-            } else {
-                format!("---\nid: {id}\n---\n{raw}")
-            }
-        } else if defaults && role {
-            mark_role(template, id).map_err(|cause| io_error(&target, cause))?
-        } else if defaults {
-            if let Some(rest) = template.strip_prefix("---\n") {
-                format!("---\nid: {id}\n{rest}")
-            } else {
-                format!("---\nid: {id}\n---\n{template}")
-            }
-        } else {
-            return Ok(());
-        };
-        if !canonical_existing(&directory)?.starts_with(canonical_existing(root)?) {
-            return Err(io_error(
-                &directory,
-                io::Error::new(
-                    ErrorKind::InvalidData,
-                    "canonical prompt destination is outside its resource root",
-                ),
-            ));
-        }
-        fs::create_dir_all(&directory).map_err(|cause| io_error(&directory, cause))?;
-        seed(&target, content.as_bytes())
-    }
-
-    pub(crate) fn materialize_family_prompt(
-        configuration: &Path,
-        repository: Option<&Path>,
-        name: &str,
-        template: &str,
-    ) -> Result<(), crate::resources::discovery::Error> {
-        use crate::resources::discovery;
-
-        let legacy_name = legacy_provider_name(name);
-        let mut source_root = configuration;
-        let mut legacy_body = None;
-        for root in std::iter::once(configuration).chain(repository) {
-            let legacy = root.join("prompts").join(&legacy_name);
-            if fs::symlink_metadata(&legacy).is_ok_and(|metadata| metadata.is_file())
-                && fs::canonicalize(&legacy).ok()
-                    == fs::canonicalize(root)
-                        .ok()
-                        .map(|root| root.join("prompts").join(&legacy_name))
-            {
-                let body = match fs::read_to_string(&legacy) {
-                    Ok(body) => body,
-                    Err(error) if error.kind() == ErrorKind::NotFound => {
-                        if root.join("prompts").join(name).is_file() {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    Err(error) => return Err(discovery::io(&legacy, error)),
-                };
-                legacy_body = Some(body.strip_prefix('\u{feff}').unwrap_or(&body).to_owned());
-                source_root = root;
-                break;
-            }
-        }
-        let directory = source_root.join("prompts");
-        let path = directory.join(name);
-        let publish = || {
-            let expected = fs::canonicalize(source_root)?.join("prompts");
-            if canonical_existing(&directory).map_err(io::Error::other)? != expected {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "model-family prompt directory is outside its resource root",
-                ));
-            }
-            fs::create_dir_all(&directory)?;
-            let contents = seeded_prompt(name, legacy_body.as_deref().unwrap_or(template));
-            seed_if_missing(&path, contents.as_bytes())
-        };
-        publish().map_err(|cause| discovery::io(&path, cause))?;
-        archive_prompt(
-            source_root,
-            &directory.join(legacy_name),
-            "prompts",
-            name,
-            false,
-        );
         Ok(())
     }
 
@@ -567,40 +376,7 @@ impl Roots {
     }
 }
 
-fn previous_role_source(path: &Path, name: &str, completed_v1: bool) -> Result<bool, Error> {
-    if !existing_file(path).map_err(|cause| io_error(path, cause))? {
-        return Ok(false);
-    }
-    if completed_v1 {
-        return Ok(true);
-    }
-    // A partial v1 bootstrap labeled its files, even before publishing its marker.
-    // Before v1 the same subdirectory could contain ordinary custom agents.
-    let content = fs::read_to_string(path).map_err(|cause| io_error(path, cause))?;
-    Ok(crate::resources::discovery::markdown::parse(&content)
-        .ok()
-        .and_then(|prompt| prompt.data.get("id").cloned())
-        == name
-            .strip_suffix(".md")
-            .map(|id| crate::resources::discovery::markdown::Value::String(id.into())))
-}
-
-fn legacy_provider_name(name: &str) -> String {
-    format!(
-        "{}.txt",
-        name.strip_suffix(".md")
-            .expect("canonical prompt extension")
-    )
-}
-
-fn seeded_prompt(name: &str, body: &str) -> String {
-    let id = name
-        .strip_suffix(".md")
-        .expect("canonical prompt extension");
-    format!("---\nid: {id}\n---\n{body}")
-}
-
-fn mark_role(raw: &str, id: &str) -> io::Result<String> {
+pub(super) fn mark_role(raw: &str, id: &str) -> io::Result<String> {
     use crate::resources::{agent::prompts, discovery::markdown};
 
     let parsed = markdown::parse(raw)
@@ -642,186 +418,6 @@ fn mark_role(raw: &str, id: &str) -> io::Result<String> {
         return Ok(format!("{opening}\n{identity}builtin_role: true\n{rest}"));
     }
     Ok(format!("---\nid: {id}\nbuiltin_role: true\n---\n{raw}"))
-}
-
-fn legacy_prompt_body(raw: &str, markdown: bool) -> io::Result<String> {
-    if markdown {
-        crate::resources::discovery::markdown::parse(raw)
-            .map(|markdown| markdown.content)
-            .map_err(|cause| io::Error::new(ErrorKind::InvalidData, cause.to_string()))
-    } else {
-        Ok(raw.into())
-    }
-}
-
-fn archive_prompt(root: &Path, legacy: &Path, directory: &str, name: &str, markdown: bool) {
-    let target = root.join(directory).join(name);
-    if let Err(error) = archive_equivalent_prompt(root, legacy, &target, name, markdown)
-        && error.kind() != ErrorKind::NotFound
-    {
-        tracing::warn!(path = %legacy.display(), %error, "Could not archive legacy prompt");
-    }
-}
-
-fn archive_equivalent_prompt(
-    root: &Path,
-    legacy: &Path,
-    target: &Path,
-    name: &str,
-    markdown: bool,
-) -> io::Result<()> {
-    if !fs::symlink_metadata(legacy)?.is_file() || !fs::symlink_metadata(target)?.is_file() {
-        return Ok(());
-    }
-    let root_real = fs::canonicalize(root)?;
-    for path in [legacy, target] {
-        if fs::canonicalize(path)?
-            != root_real.join(path.strip_prefix(root).expect("resource path"))
-        {
-            return Ok(());
-        }
-    }
-
-    let legacy_bytes = fs::read(legacy)?;
-    let Ok(legacy_text) = str::from_utf8(&legacy_bytes) else {
-        return Ok(());
-    };
-    let legacy_text = legacy_text.strip_prefix('\u{feff}').unwrap_or(legacy_text);
-    let Ok(legacy_body) = legacy_prompt_body(legacy_text, markdown) else {
-        return Ok(());
-    };
-    let canonical_text = fs::read_to_string(target)?;
-    let Ok(canonical_body) =
-        crate::resources::agent::prompts::validated_prompt(target, name, &canonical_text)
-    else {
-        return Ok(());
-    };
-    if canonical_body.content.is_empty() || canonical_body.content != legacy_body {
-        return Ok(());
-    }
-    if target
-        .parent()
-        .is_some_and(|parent| parent.ends_with("agents"))
-    {
-        use crate::resources::agent;
-        let mut role = agent::empty(name.strip_suffix(".md").expect("role filename").into());
-        if agent::builtin::apply_role_metadata(&mut role, &canonical_body).is_err() {
-            return Ok(());
-        }
-    }
-
-    let tier = legacy
-        .parent()
-        .is_some_and(|parent| parent.ends_with("agents/builtin"));
-    move_to_prompt_archive(
-        root,
-        &root_real,
-        legacy,
-        Some(target),
-        if tier { "builtin-" } else { "" },
-    )
-}
-
-fn archive_stock_family(root: &Path, name: &str, template: &str, legacy: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(legacy) {
-        Ok(_) => return Ok(()), // A differing legacy customization is still present.
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let path = root.join("prompts").join(name);
-    if !fs::symlink_metadata(&path)?.is_file() {
-        return Ok(());
-    }
-    let root_real = fs::canonicalize(root)?;
-    if fs::canonicalize(&path)? != root_real.join("prompts").join(name)
-        || fs::read(&path)? != seeded_prompt(name, template).as_bytes()
-    {
-        return Ok(());
-    }
-    // The shipped body is still available for materialization by the actual model route.
-    move_to_prompt_archive(root, &root_real, &path, None, "unused-")
-}
-
-fn move_to_prompt_archive(
-    root: &Path,
-    root_real: &Path,
-    legacy: &Path,
-    replacement: Option<&Path>,
-    prefix: &str,
-) -> io::Result<()> {
-    let archive = root.join(".legacy-prompts-v1");
-    match private_directory(&archive) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let archive_metadata = fs::symlink_metadata(&archive)?;
-    if !archive_metadata.is_dir()
-        || fs::canonicalize(&archive)? != root_real.join(".legacy-prompts-v1")
-    {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "legacy prompt archive must be a local directory",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if archive_metadata.permissions().mode() & 0o077 != 0 {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "legacy prompt archive must be private",
-            ));
-        }
-
-        // Persist canonical publication before removing the old active directory entry.
-        if let Some(target) = replacement {
-            fs::File::open(target)?.sync_all()?;
-            for directory in target
-                .ancestors()
-                .skip(1)
-                .take_while(|directory| *directory != root)
-            {
-                fs::File::open(directory)?.sync_all()?;
-            }
-        }
-        fs::File::open(root)?.sync_all()?;
-    }
-    let legacy_name = legacy.file_name().expect("legacy prompt filename");
-    #[cfg(not(unix))]
-    let _ = replacement;
-    let mut entry_name = std::ffi::OsString::from(prefix);
-    entry_name.push(legacy_name);
-    let mut entry = archive.join(&entry_name);
-    for serial in 1_u64.. {
-        match private_directory(&entry) {
-            Ok(()) => break,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let mut numbered = entry_name.clone();
-                numbered.push(format!(".{serial}"));
-                entry = archive.join(numbered);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    #[cfg(unix)]
-    fs::File::open(&archive)?.sync_all()?;
-
-    // A new private directory gives this rename an unused target. The rename retains
-    // the original file and its metadata even when its frontmatter differs.
-    if let Err(error) = fs::rename(legacy, entry.join(legacy_name)) {
-        let _ = fs::remove_dir(&entry);
-        return Err(error);
-    }
-    #[cfg(unix)]
-    for directory in [
-        &entry,
-        &archive,
-        legacy.parent().expect("legacy prompt parent"),
-    ] {
-        fs::File::open(directory)?.sync_all()?;
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -1045,10 +641,7 @@ fn merge_directory(legacy: &Path, target: &Path) -> io::Result<()> {
 }
 
 fn seeded(name: &str, content: &[u8]) -> bool {
-    matches!(
-        name,
-        ".canonical-prompt-layout-v1" | ".canonical-agent-layout-v2" | ".lazy-provider-prompts-v1"
-    ) || (name == "ycoding.jsonc" && content.trim_ascii() == b"{}")
+    name == "ycoding.jsonc" && content.trim_ascii() == b"{}"
 }
 
 pub(super) fn absolute(path: &Path) -> Result<PathBuf, Error> {

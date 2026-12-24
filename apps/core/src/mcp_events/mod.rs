@@ -28,7 +28,7 @@ use ycoding_schema::{
 use ycoding_store::{
     Client, IndexOrder, IndexQuery, KeyPart, TableSpec, Write,
     analytics::facts,
-    mcp_events::{OutboxTable, SubscriptionTable},
+    mcp_events::{Outbox, OutboxTable, SubscriptionTable},
     session::SessionTable,
     tuple_key,
 };
@@ -155,7 +155,7 @@ impl Service {
     }
 
     fn load_key(&self, native: &Path) -> Result<secret_box::SecretBox, Failure> {
-        let active = self.active_ciphertexts()?;
+        let (active, skipped) = self.active_ciphertexts()?;
         let load = |path: &Path| secret_box::SecretBox::load(path).map_err(|_| secure_storage());
         let box_ = match (
             load(native)?,
@@ -164,7 +164,7 @@ impl Service {
             (Some(native), Some(stable)) if native.same_key(&stable) => native,
             (Some(_), Some(_)) => return Err(secure_storage()),
             (Some(key), None) | (None, Some(key)) => key,
-            (None, None) if active.is_empty() => {
+            (None, None) if active.is_empty() && skipped == 0 => {
                 secret_box::SecretBox::load_or_create(native).map_err(|_| secure_storage())?
             }
             (None, None) => return Err(secure_storage()),
@@ -180,29 +180,64 @@ impl Service {
         Ok(box_)
     }
 
-    fn active_ciphertexts(&self) -> Result<Vec<LosslessString>, Failure> {
+    fn active_ciphertexts(&self) -> Result<(Vec<LosslessString>, usize), Failure> {
         let now = (self.deps.clock)();
         let snapshot = self.deps.store.snapshot().map_err(storage)?;
         let mut found = vec![];
+        let mut skipped = 0;
         let mut after: Option<Vec<u8>> = None;
         loop {
-            let rows = snapshot
-                .scan::<SubscriptionTable>(
-                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                    Bound::Unbounded,
-                    100,
-                )
-                .map_err(storage)?;
-            let Some(last) = rows.last() else {
-                return Ok(found);
-            };
-            after = Some(SubscriptionTable::primary_key(last));
+            let page = crate::skip::page::<SubscriptionTable>(
+                &snapshot,
+                after.as_deref(),
+                100,
+                "MCP Events key",
+            )
+            .map_err(storage)?;
+            skipped += page.skipped;
             found.extend(
-                rows.into_iter()
+                page.records
+                    .into_iter()
                     .filter(|row| row.disabled == 0 && row.expires_at > now)
                     .map(|row| row.secret_ciphertext),
             );
+            let Some(next) = page.next else {
+                return Ok((found, skipped));
+            };
+            after = Some(next);
         }
+    }
+
+    fn recorded(&self, dedupe_key: &LosslessString) -> Result<bool, Failure> {
+        let prefix = tuple_key(&[KeyPart::String(dedupe_key)]);
+        Ok(!self
+            .deps
+            .store
+            .snapshot()
+            .map_err(storage)?
+            .index_range_each::<OutboxTable>(
+                "mcp_event_outbox_dedupe_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Ascending,
+                    after: None,
+                    limit: 1,
+                },
+            )
+            .map_err(storage)?
+            .is_empty())
+    }
+
+    fn history(&self, id: &LosslessString) -> Result<Vec<Outbox>, Failure> {
+        crate::skip::index_all::<OutboxTable>(
+            &self.deps.store.snapshot().map_err(storage)?,
+            "mcp_event_outbox_subscription_seq_idx",
+            &tuple_key(&[KeyPart::String(id)]),
+            "MCP Events replay",
+        )
+        .map_err(storage)
     }
 
     pub async fn subscribe(
@@ -375,6 +410,7 @@ impl Service {
         } else {
             None
         };
+        let history = self.history(&id)?;
         let settled = self
             .deps
             .store
@@ -430,9 +466,9 @@ impl Service {
                     },
                 )?;
                 if let Some(after) = replay {
-                    delivery::replay(tx, &id, after, confirmed)?;
+                    delivery::replay(tx, &history, after, confirmed)?;
                 }
-                let watermark = delivery::watermark(tx, &id, pruned)?;
+                let watermark = delivery::watermark(tx, &history, pruned)?;
                 let refresh_before = match timestamp(expires_at) {
                     Ok(value) => value,
                     Err(failure) => return Err(refuse(tx, &outcome, failure)),
@@ -651,33 +687,28 @@ impl Service {
         let mut after = None;
         loop {
             let prefix = tuple_key(&[KeyPart::String(&id)]);
-            let rows = self
-                .deps
-                .store
-                .snapshot()
-                .map_err(storage)?
-                .index_range::<OutboxTable>(
-                    "mcp_event_outbox_subscription_seq_idx",
-                    IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&prefix),
-                        order: IndexOrder::Ascending,
-                        after: after.as_ref(),
-                        limit: 100,
-                    },
-                )
-                .map_err(storage)?;
-            if rows.is_empty() {
-                break;
-            }
-            after = rows.last().map(|entry| entry.cursor.clone());
+            let page = crate::skip::index_page::<OutboxTable>(
+                &self.deps.store.snapshot().map_err(storage)?,
+                "mcp_event_outbox_subscription_seq_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Ascending,
+                    after: after.as_ref(),
+                    limit: 100,
+                },
+                "MCP Events unsubscribe",
+            )
+            .map_err(storage)?;
+            after = page.next;
+            let rows = page.records;
             self.deps
                 .store
                 .submit(move |tx| {
                     for entry in rows {
                         if let Some(mut row) =
-                            tx.get::<OutboxTable>(&OutboxTable::primary_key(&entry.record))?
+                            tx.get::<OutboxTable>(&OutboxTable::primary_key(&entry))?
                         {
                             row.dead = 1;
                             OutboxTable::put(tx, &row)?;
@@ -689,6 +720,9 @@ impl Service {
                 .await
                 .map_err(storage)?;
             self.delivery_wake.wake();
+            if after.is_none() {
+                break;
+            }
             crate::exec::yield_now().await;
         }
         Ok(())

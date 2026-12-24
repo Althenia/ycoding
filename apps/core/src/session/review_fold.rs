@@ -1,4 +1,5 @@
 use super::{key, projector};
+use crate::skip;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use ycoding_schema::{
@@ -637,13 +638,41 @@ impl Read<'_, '_> {
             after,
             limit,
         };
-        match self {
-            Self::Snapshot(snapshot) => {
-                snapshot.index_range::<EventTable>("event_aggregate_type_seq_idx", query)
+        let mut from = query.after.cloned();
+        loop {
+            let next = IndexQuery {
+                after: from.as_ref(),
+                ..query
+            };
+            let rows = match self {
+                Self::Snapshot(snapshot) => {
+                    snapshot.index_range_each::<EventTable>("event_aggregate_type_seq_idx", next)
+                }
+                Self::Transaction(tx) => {
+                    tx.index_range_each::<EventTable>("event_aggregate_type_seq_idx", next)
+                }
+            }?;
+            let full = rows.len() == query.limit;
+            let last = rows.last().map(|(cursor, _)| cursor.clone());
+            let entries = rows
+                .into_iter()
+                .filter_map(|(cursor, record)| {
+                    record
+                        .inspect_err(|_| {
+                            skip::report(
+                                "review events",
+                                &session.to_utf8().unwrap_or_default(),
+                                skip::UNREADABLE,
+                            )
+                        })
+                        .ok()
+                        .map(|record| IndexEntry { record, cursor })
+                })
+                .collect::<Vec<_>>();
+            if !entries.is_empty() || !full {
+                return Ok(entries);
             }
-            Self::Transaction(tx) => {
-                tx.index_range::<EventTable>("event_aggregate_type_seq_idx", query)
-            }
+            from = last;
         }
     }
 }

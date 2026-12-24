@@ -77,7 +77,7 @@ macro_rules! table {
                 row.check()?;
                 let mut body = Vec::new();
                 row.encode(&mut body)?;
-                Ok(crate::compression::encode_framed(CODEC_V3, &body))
+                crate::compression::encode_framed(CODEC_V3, &body)
             }
             fn decode(bytes: &[u8]) -> Result<$row, Error> {
                 let (version, body) = crate::compression::decode_framed(bytes)
@@ -542,13 +542,46 @@ fn projection(request: Measures<'_>, dimensions: Dimensions) -> Result<Projectio
         context,
     })
 }
-fn request_projection(tx: &mut Write<'_>, key: &[u8]) -> Result<Option<Projection>, Error> {
-    let Some(row) = tx.get::<resources::RequestTable>(key)? else {
-        return Ok(None);
+fn left_out() -> Option<Option<Projection>> {
+    tracing::warn!(
+        reason = "a stored record cannot be read",
+        "usage record left out of the totals; it is kept unchanged"
+    );
+    None
+}
+
+fn request_id(key: &[u8]) -> Result<LosslessString, Error> {
+    let mut escaped = key
+        .strip_prefix(&[4])
+        .and_then(|key| key.strip_suffix(&[0, 0]))
+        .ok_or(Error::Incompatible("invalid usage request key"))?
+        .iter();
+    let mut bytes = Vec::new();
+    while let Some(&byte) = escaped.next() {
+        bytes.push(byte);
+        if byte == 0 {
+            escaped.next();
+        }
+    }
+    let (units, _) = bytes.as_chunks::<2>();
+    Ok(LosslessString::from_utf16(
+        units.iter().map(|unit| u16::from_be_bytes(*unit)).collect(),
+    ))
+}
+
+fn request_projection(tx: &mut Write<'_>, key: &[u8]) -> Result<Option<Option<Projection>>, Error> {
+    let row = match tx.get_each::<resources::RequestTable>(key)? {
+        Some(Ok(row)) => row,
+        Some(Err(_)) => return Ok(left_out()),
+        None => return Ok(Some(None)),
     };
-    let parent = tx
-        .get::<session::SessionTable>(&tuple_key(&[KeyPart::String(&row.session_id)]))?
-        .ok_or(Error::Rejected("prepared Usage Session is missing"))?;
+    let parent = match tx
+        .get_each::<session::SessionTable>(&tuple_key(&[KeyPart::String(&row.session_id)]))?
+    {
+        Some(Ok(parent)) => parent,
+        Some(Err(_)) => return Ok(left_out()),
+        None => return Err(Error::Rejected("prepared Usage Session is missing")),
+    };
     let anchor = row
         .usage_anchor
         .as_ref()
@@ -593,11 +626,13 @@ fn request_projection(tx: &mut Write<'_>, key: &[u8]) -> Result<Option<Projectio
         },
         dimensions,
     )
-    .map(Some)
+    .map(|projection| Some(Some(projection)))
 }
-fn fact_projection(tx: &mut Write<'_>, key: &[u8]) -> Result<Option<Projection>, Error> {
-    let Some(row) = tx.get::<resources::UsageAnalyticsRequestTable>(key)? else {
-        return Ok(None);
+fn fact_projection(tx: &mut Write<'_>, key: &[u8]) -> Result<Option<Option<Projection>>, Error> {
+    let row = match tx.get_each::<resources::UsageAnalyticsRequestTable>(key)? {
+        Some(Ok(row)) => row,
+        Some(Err(_)) => return Ok(left_out()),
+        None => return Ok(Some(None)),
     };
     let anchor = row
         .usage_anchor
@@ -637,7 +672,7 @@ fn fact_projection(tx: &mut Write<'_>, key: &[u8]) -> Result<Option<Projection>,
         },
         dimensions,
     )
-    .map(Some)
+    .map(|projection| Some(Some(projection)))
 }
 fn put<T: TableSpec>(tx: &mut Write<'_>, row: &T::Record) -> Result<(), Error> {
     tx.put::<T>(row)?;
@@ -841,7 +876,7 @@ pub(crate) fn apply_fact(
         resources::RequestTable::NAME => (
             "session",
             if deleted {
-                None
+                Some(None)
             } else {
                 request_projection(tx, key)?
             },
@@ -849,12 +884,15 @@ pub(crate) fn apply_fact(
         resources::UsageAnalyticsRequestTable::NAME => (
             "backend",
             if deleted {
-                None
+                Some(None)
             } else {
                 fact_projection(tx, key)?
             },
         ),
         _ => return Ok(()),
+    };
+    let Some(projection) = projection else {
+        return Ok(());
     };
     update(tx, family, &source_id(key), projection, missing_only)
 }
@@ -960,18 +998,26 @@ fn backfill_totals(tx: &mut Write<'_>, state: &mut Backfill) -> Result<(), Error
                 .ok_or(Error::Incompatible("invalid prepared Usage readiness"))
         })
         .transpose()?;
-    let leaves = tx.scan::<LeafTable>(
+    let leaves = tx.scan_each::<LeafTable>(
         after
             .as_deref()
             .map_or(Bound::Included(prefix.as_slice()), Bound::Excluded),
         Bound::Excluded(&end),
         LEAVES,
     )?;
-    for leaf in leaves.iter().filter(|leaf| leaf.span == TOTAL_SOURCE_SPAN) {
-        accumulate(tx, &leaf.contribution.session_total(), 1)?;
+    for (_, leaf) in &leaves {
+        match leaf {
+            Ok(leaf) if leaf.span == TOTAL_SOURCE_SPAN => {
+                accumulate(tx, &leaf.contribution.session_total(), 1)?;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                left_out();
+            }
+        }
     }
-    if let Some(last) = leaves.last() {
-        state.after = Some(source_id(&LeafTable::primary_key(last)));
+    if let Some((key, _)) = leaves.last() {
+        state.after = Some(source_id(key));
     }
     state.complete = i64::from(leaves.len() < LEAVES);
     Ok(())
@@ -1067,34 +1113,39 @@ pub fn maintain(client: &crate::Client) -> Result<bool, Error> {
                     .as_ref()
                     .map(|id| tuple_key(&[KeyPart::String(id)]));
                 let lower = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-                let ids = if family == "session" {
-                    tx.scan::<resources::RequestTable>(lower, Bound::Unbounded, BACKFILL_REQUESTS)?
-                        .into_iter()
-                        .map(|row| row.id)
-                        .collect::<Vec<_>>()
-                } else {
-                    tx.scan::<resources::UsageAnalyticsRequestTable>(
+                let keys = if family == "session" {
+                    tx.scan_each::<resources::RequestTable>(
                         lower,
                         Bound::Unbounded,
                         BACKFILL_REQUESTS,
                     )?
                     .into_iter()
-                    .map(|row| row.id)
+                    .map(|(key, _)| key)
+                    .collect::<Vec<_>>()
+                } else {
+                    tx.scan_each::<resources::UsageAnalyticsRequestTable>(
+                        lower,
+                        Bound::Unbounded,
+                        BACKFILL_REQUESTS,
+                    )?
+                    .into_iter()
+                    .map(|(key, _)| key)
                     .collect::<Vec<_>>()
                 };
-                for id in &ids {
-                    let primary = tuple_key(&[KeyPart::String(id)]);
+                for primary in &keys {
                     let projection = if family == "session" {
-                        request_projection(tx, &primary)?
+                        request_projection(tx, primary)?
                     } else {
-                        fact_projection(tx, &primary)?
+                        fact_projection(tx, primary)?
                     };
-                    update(tx, family, &source_id(&primary), projection, true)?;
+                    if let Some(projection) = projection {
+                        update(tx, family, &source_id(primary), projection, true)?;
+                    }
                 }
-                if let Some(id) = ids.last() {
-                    state.after = Some(id.clone());
+                if let Some(key) = keys.last() {
+                    state.after = Some(request_id(key)?);
                 }
-                state.complete = i64::from(ids.len() < BACKFILL_REQUESTS);
+                state.complete = i64::from(keys.len() < BACKFILL_REQUESTS);
                 put::<BackfillTable>(tx, &state)?;
                 if family == "backend" && state.complete == 1 {
                     continue;
@@ -1109,6 +1160,193 @@ pub fn maintain(client: &crate::Client) -> Result<bool, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Cut;
+
+    impl TableSpec for Cut {
+        type Record = resources::Request;
+        const NAME: &'static str = resources::RequestTable::NAME;
+        const INDEXES: &'static [IndexDefinition] = resources::RequestTable::INDEXES;
+        fn primary_key(row: &resources::Request) -> Vec<u8> {
+            resources::RequestTable::primary_key(row)
+        }
+        fn encode(row: &resources::Request) -> Result<Vec<u8>, Error> {
+            let mut bytes = resources::RequestTable::encode(row)?;
+            bytes.truncate(bytes.len() / 2);
+            Ok(bytes)
+        }
+        fn decode(bytes: &[u8]) -> Result<resources::Request, Error> {
+            resources::RequestTable::decode(bytes)
+        }
+        fn index_key(
+            index: &IndexDefinition,
+            row: &resources::Request,
+        ) -> Result<Option<Vec<u8>>, Error> {
+            resources::RequestTable::index_key(index, row)
+        }
+    }
+
+    struct CutBytes;
+
+    impl TableSpec for CutBytes {
+        type Record = Vec<u8>;
+        const NAME: &'static str = resources::RequestTable::NAME;
+        const INDEXES: &'static [IndexDefinition] = resources::RequestTable::INDEXES;
+        fn primary_key(_: &Vec<u8>) -> Vec<u8> {
+            tuple_key(&[KeyPart::String(&"request_b".into())])
+        }
+        fn encode(bytes: &Vec<u8>) -> Result<Vec<u8>, Error> {
+            Ok(bytes.clone())
+        }
+        fn decode(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+            Ok(bytes.to_vec())
+        }
+        fn index_key(_: &IndexDefinition, _: &Vec<u8>) -> Result<Option<Vec<u8>>, Error> {
+            Err(Error::UnregisteredIndex)
+        }
+    }
+
+    fn request(id: &str) -> resources::Request {
+        resources::Request {
+            id: id.into(),
+            session_id: "ses_synthetic".into(),
+            input_id: None,
+            assistant_message_id: None,
+            connection_identity_digest: None,
+            source: "step".into(),
+            agent: "build".into(),
+            model: session::Document::new(
+                ycoding_schema::parse_json(r#"{"providerID":"local","id":"synthetic"}"#).unwrap(),
+            )
+            .unwrap(),
+            route_id: "synthetic".into(),
+            prompt_cache_key: "synthetic".into(),
+            system_digest: "synthetic".into(),
+            tool_digest: "synthetic".into(),
+            request: 1,
+            attempts: 1,
+            invalidation: "none".into(),
+            continuation: "full".into(),
+            usage_reported: Some(1),
+            cache_read_reported: None,
+            timing: None,
+            cost: Some(0.0),
+            tokens: session::Document::new(
+                ycoding_schema::parse_json(
+                    r#"{"input":10,"output":20,"reasoning":5,"cache":{"read":3,"write":4}}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            time_created: 1,
+            usage_anchor: None,
+            outcome: None,
+        }
+    }
+
+    fn maintained(client: &crate::Client) {
+        assert!(
+            (0..100).any(|_| maintain(client).unwrap()),
+            "usage totals were never prepared"
+        );
+    }
+
+    #[test]
+    fn a_cut_off_request_between_two_healthy_ones_leaves_the_totals_prepared() {
+        let store = crate::Store::disposable(
+            crate::Options::core(),
+            crate::native::catalog(crate::native::DatabaseKind::Core),
+            crate::Metadata::new([7; 16], 1),
+        )
+        .unwrap();
+        let owner = || LosslessString::from("ses_synthetic");
+        store
+            .submit(move |tx| {
+                crate::project::ProjectTable::insert(
+                    tx,
+                    &crate::project::Project {
+                        id: "prj_synthetic".into(),
+                        worktree: "/synthetic".into(),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )?;
+                session::SessionTable::insert(
+                    tx,
+                    &session::Session {
+                        id: owner(),
+                        project_id: "prj_synthetic".into(),
+                        workspace_id: None,
+                        parent_id: None,
+                        fork_session_id: None,
+                        fork_message_id: None,
+                        fork_seq: None,
+                        directory: "/synthetic".into(),
+                        path: None,
+                        title: "Synthetic".into(),
+                        cost: 0.0,
+                        tokens_input: 0,
+                        tokens_output: 0,
+                        tokens_reasoning: 0,
+                        tokens_cache_read: 0,
+                        tokens_cache_write: 0,
+                        revert: None,
+                        permission: None,
+                        autonomy: None,
+                        autonomy_revision: 0,
+                        orchestration_revision: 0,
+                        agent: None,
+                        model: None,
+                        profile_binding: None,
+                        daybreak: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_archived: None,
+                        time_removed: None,
+                        time_active: None,
+                        time_pinned: None,
+                        time_suspended: None,
+                        usage_pruned_through: None,
+                        origin: None,
+                        scope: "bound".into(),
+                    },
+                )?;
+                let numbered = |number, id| resources::Request {
+                    request: number,
+                    ..request(id)
+                };
+                for (number, id) in (1..).zip(["request_a", "request_b", "request_c"]) {
+                    resources::RequestTable::insert(tx, &numbered(number, id))?;
+                }
+                tx.put::<Cut>(&numbered(2, "request_b"))
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let client = store.client();
+        let key = tuple_key(&[KeyPart::String(&"request_b".into())]);
+        let stored = || client.snapshot().unwrap().get::<CutBytes>(&key).unwrap();
+        let cut = stored();
+
+        maintained(&client);
+        let totals = session_totals(&client.snapshot().unwrap(), &owner()).unwrap();
+        assert_eq!(totals.iter().map(|cell| cell.counts[0]).sum::<i64>(), 2);
+        maintained(&client);
+        assert_eq!(
+            session_totals(&client.snapshot().unwrap(), &owner()).unwrap(),
+            totals
+        );
+        assert_eq!(stored(), cut);
+        store.shutdown().unwrap();
+    }
 
     #[test]
     fn signed_bucket_codec_preserves_alignment_and_numeric_validation() {

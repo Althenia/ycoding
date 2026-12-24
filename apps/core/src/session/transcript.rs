@@ -1,13 +1,16 @@
 use super::{history_pruning, instruction_state, key, projector::record_error};
 use crate::exec::budgets::{AllocationLease, BudgetRegistry, CacheOwner};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ops::{Bound, RangeBounds},
     sync::{Arc, Mutex},
 };
-use ycoding_schema::{DomainDecode, LosslessString, session, session_message, stringify_json};
+use ycoding_schema::{
+    DomainDecode, JsonObject, JsonValue, LosslessString, ObjectEncoder, session, session_message,
+    stringify_json,
+};
 use ycoding_store::{
-    Client, Error, IndexOrder, IndexQuery, Snapshot, TableSpec, Write,
+    Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
     analytics::operations::{self, Metric, Outcome},
     session::{
         ContextStateTable, Event, JobTable, MessageTable, SessionTable, TranscriptBodyTable,
@@ -17,6 +20,7 @@ use ycoding_store::{
         transcript::{self as stored, CHECKPOINT, MESSAGE, NOTICE},
         transcript_row_key,
     },
+    tuple_key,
 };
 
 const OWNER: CacheOwner = CacheOwner::HistoricalTranscriptWindows;
@@ -379,7 +383,7 @@ impl Cache {
 }
 
 fn decode(snapshot: &Snapshot, row: &TranscriptRow) -> Result<session_message::Info, Error> {
-    let result = (|| {
+    let result: Result<session_message::Info, Error> = (|| {
         let body = snapshot
             .get::<TranscriptBodyTable>(&TranscriptRowTable::primary_key(row))?
             .and_then(|row| row.data)
@@ -401,7 +405,66 @@ fn decode(snapshot: &Snapshot, row: &TranscriptRow) -> Result<session_message::I
             Outcome::Failed
         },
     );
-    result
+    match result {
+        Err(error) if !error.stops_start() => {
+            let item = format!(
+                "{}/{}",
+                crate::skip::item(&key(&row.session_id)),
+                crate::skip::item(&key(&row.id))
+            );
+            crate::skip::report(STAGE, &item, crate::skip::UNREADABLE);
+            placeholder(snapshot, &row.session_id, &row.id)
+        }
+        result => result,
+    }
+}
+
+fn placeholder(
+    snapshot: &Snapshot,
+    session: &LosslessString,
+    id: &LosslessString,
+) -> Result<session_message::Info, Error> {
+    let session = snapshot
+        .get::<SessionTable>(&key(session))
+        .or_else(|error| {
+            if error.stops_start() {
+                Err(error)
+            } else {
+                Ok(None)
+            }
+        })?;
+    let created = session.as_ref().map_or(0, |row| row.time_created) as f64;
+    let name = String::from_utf16_lossy(&id.code_units().collect::<Vec<_>>());
+    let unknown = || JsonValue::String("unknown".into());
+    let model = session.and_then(|row| row.model).map_or_else(
+        || {
+            ObjectEncoder::new()
+                .field("id", &LosslessString::from("unknown"))
+                .field("providerID", &LosslessString::from("unknown"))
+                .finish()
+        },
+        |model| model.value().clone(),
+    );
+    let time = ObjectEncoder::new()
+        .field("created", &created)
+        .field("completed", &created)
+        .finish();
+    let error = ObjectEncoder::new()
+        .field("type", &LosslessString::from("unreadable"))
+        .field(
+            "message",
+            &LosslessString::from(format!("Message {name} can't be read. It is still stored.")),
+        )
+        .finish();
+    let mut message = JsonObject::new();
+    message.insert("id".into(), JsonValue::String(id.clone()));
+    message.insert("type".into(), JsonValue::String("assistant".into()));
+    message.insert("agent".into(), unknown());
+    message.insert("model".into(), model);
+    message.insert("content".into(), JsonValue::Array(Vec::new()));
+    message.insert("time".into(), time);
+    message.insert("error".into(), error);
+    session_message::Info::decode(&JsonValue::Object(message)).map_err(record_error)
 }
 
 pub(super) struct Floor {
@@ -577,12 +640,115 @@ impl Floor {
         if lower > upper {
             return Ok(Vec::new());
         }
-        snapshot.scan_ordered::<TranscriptRowTable>(
-            Bound::Included(&transcript_row_key(&self.owner, kind, lower)),
-            Bound::Included(&transcript_row_key(&self.owner, kind, upper)),
+        let lower = transcript_row_key(&self.owner, kind, lower);
+        let upper = transcript_row_key(&self.owner, kind, upper);
+        match snapshot.scan_ordered::<TranscriptRowTable>(
+            Bound::Included(&lower),
+            Bound::Included(&upper),
             order,
             limit,
-        )
+        ) {
+            Err(error) if !error.stops_start() => {
+                self.scan_damaged(snapshot, kind, &lower, &upper, order, limit)
+            }
+            rows => rows,
+        }
+    }
+
+    fn scan_damaged(
+        &self,
+        snapshot: &Snapshot,
+        kind: i64,
+        lower: &[u8],
+        upper: &[u8],
+        order: IndexOrder,
+        limit: usize,
+    ) -> Result<Vec<TranscriptRow>, Error> {
+        let mut rows = VecDeque::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page = snapshot.scan_each::<TranscriptRowTable>(
+                after
+                    .as_deref()
+                    .map_or(Bound::Included(lower), Bound::Excluded),
+                Bound::Included(upper),
+                128,
+            )?;
+            let Some((last, _)) = page.last() else { break };
+            after = Some(last.clone());
+            for (key, row) in page {
+                let row = match row {
+                    Ok(row) => Some(row),
+                    Err(_) => {
+                        crate::skip::report(
+                            STAGE,
+                            &crate::skip::item(&key),
+                            crate::skip::UNREADABLE,
+                        );
+                        self.stand_in(snapshot, kind, &key)?
+                    }
+                };
+                rows.extend(row);
+                if rows.len() > limit {
+                    match order {
+                        IndexOrder::Ascending => {
+                            rows.pop_back();
+                        }
+                        IndexOrder::Descending => {
+                            rows.pop_front();
+                        }
+                    }
+                }
+            }
+        }
+        if order == IndexOrder::Descending {
+            rows.make_contiguous().reverse();
+        }
+        Ok(rows.into())
+    }
+
+    fn stand_in(
+        &self,
+        snapshot: &Snapshot,
+        kind: i64,
+        row_key: &[u8],
+    ) -> Result<Option<TranscriptRow>, Error> {
+        let Some(seq) = row_key
+            .last_chunk::<8>()
+            .map(|bytes| i64::from_be_bytes(*bytes) ^ i64::MIN)
+        else {
+            return Ok(None);
+        };
+        if kind != MESSAGE {
+            return Ok(None);
+        }
+        let exact = tuple_key(&[KeyPart::String(&self.owner), KeyPart::I64(seq)]);
+        let cursor = snapshot
+            .index_cursors::<MessageTable>(
+                "session_message_session_seq_idx",
+                IndexQuery {
+                    lower: Bound::Included(&exact),
+                    upper: Bound::Included(&exact),
+                    prefix: None,
+                    order: IndexOrder::Ascending,
+                    after: None,
+                    limit: 1,
+                },
+            )?
+            .pop();
+        Ok(cursor
+            .and_then(|cursor| super::index::decode_string_key(&cursor.primary_key))
+            .map(|id| TranscriptRow {
+                session_id: self.owner.clone(),
+                kind,
+                seq,
+                id,
+                revision: "unreadable".into(),
+                bytes: 0,
+                legacy_floor: 0,
+                completed: 1,
+                measured: None,
+            }))
     }
 }
 
@@ -768,6 +934,149 @@ pub(super) fn fork(
     }
 }
 
+const STAGE: &str = "transcript";
+
+async fn rebuild_around_damage(client: Client) -> Result<bool, Error> {
+    let reader = client.clone();
+    let damage = crate::exec::spawn_blocking(move || damage(&reader.snapshot()?))
+        .await
+        .map_err(|_| Error::Closed)??;
+    if matches!(damage, Damage::None) {
+        return Ok(false);
+    }
+    client
+        .submit_background(move |tx| skip_damage(tx, damage))?
+        .await?;
+    Ok(true)
+}
+
+enum Damage {
+    None,
+    Messages {
+        readable: Vec<Vec<u8>>,
+        last: LosslessString,
+        done: bool,
+    },
+    Session {
+        id: LosslessString,
+        unreadable: Vec<(i64, session_message::Info)>,
+    },
+}
+
+fn damage(snapshot: &Snapshot) -> Result<Damage, Error> {
+    let Some(rebuild) = snapshot.get::<TranscriptRebuildTable>(&[])? else {
+        return Ok(Damage::None);
+    };
+    if rebuild.messages_done == 0 {
+        let after = rebuild.message_after.as_ref().map(key);
+        let page = snapshot.scan_each::<MessageTable>(
+            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+            RESTORE_MESSAGES,
+        )?;
+        let Some((last, _)) = page.last() else {
+            return Ok(Damage::None);
+        };
+        let Some(last) = super::index::decode_string_key(last) else {
+            return Ok(Damage::None);
+        };
+        let done = page.len() < RESTORE_MESSAGES;
+        let readable = page
+            .into_iter()
+            .filter_map(|(key, row)| {
+                if row.is_err() {
+                    crate::skip::report(STAGE, &crate::skip::item(&key), crate::skip::UNREADABLE);
+                    return None;
+                }
+                Some(key)
+            })
+            .collect();
+        return Ok(Damage::Messages {
+            readable,
+            last,
+            done,
+        });
+    }
+    let after = rebuild.session_after.as_ref().map(key);
+    let Some((primary, _)) = snapshot
+        .scan_each::<SessionTable>(
+            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+            1,
+        )?
+        .pop()
+    else {
+        return Ok(Damage::None);
+    };
+    let Some(id) = super::index::decode_string_key(&primary) else {
+        return Ok(Damage::None);
+    };
+    let prefix = key(&id);
+    let mut unreadable = Vec::new();
+    let mut after = None;
+    loop {
+        let page = snapshot.index_range_each::<MessageTable>(
+            "session_message_session_seq_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Ascending,
+                after: after.as_ref(),
+                limit: 128,
+            },
+        )?;
+        let Some((last, _)) = page.last() else {
+            return Ok(Damage::Session { id, unreadable });
+        };
+        after = Some(last.clone());
+        for (cursor, row) in page {
+            if row.is_ok() {
+                continue;
+            }
+            let (Some(seq), Some(message)) = (
+                cursor
+                    .logical_key
+                    .last_chunk::<8>()
+                    .map(|bytes| i64::from_be_bytes(*bytes) ^ i64::MIN),
+                super::index::decode_string_key(&cursor.primary_key),
+            ) else {
+                continue;
+            };
+            unreadable.push((seq, placeholder(snapshot, &id, &message)?));
+        }
+    }
+}
+
+fn skip_damage(tx: &mut Write<'_>, damage: Damage) -> Result<(), Error> {
+    let Some(mut rebuild) = tx.get::<TranscriptRebuildTable>(&[])? else {
+        return Ok(());
+    };
+    match damage {
+        Damage::None => return Ok(()),
+        Damage::Messages {
+            readable,
+            last,
+            done,
+        } => {
+            for primary in readable {
+                if let Some(row) = tx.get::<MessageTable>(&primary)? {
+                    stored::prepare_existing_message(tx, &row)?;
+                }
+            }
+            rebuild.message_after = Some(last);
+            rebuild.messages_done = i64::from(done);
+        }
+        Damage::Session { id, unreadable } => {
+            for (seq, message) in unreadable {
+                stored::put_display(tx, &id, MESSAGE, seq, &message)?;
+            }
+            rebuild.session_after = Some(id);
+        }
+    }
+    TranscriptRebuildTable::put(tx, &rebuild)
+}
+
 pub(super) async fn maintain(client: Client) -> Result<bool, Error> {
     if !client
         .catalog()
@@ -777,7 +1086,8 @@ pub(super) async fn maintain(client: Client) -> Result<bool, Error> {
     {
         return Ok(false);
     }
-    let (changed, retired) = client
+    let damaged = client.clone();
+    let prepared = client
         .submit_background(move |tx| {
             if tx.get::<TranscriptRebuildTable>(&[])?.is_some() {
                 rebuild(tx)?;
@@ -821,7 +1131,13 @@ pub(super) async fn maintain(client: Client) -> Result<bool, Error> {
                 (retired_rows > 0).then_some((retired_rows, display_bytes)),
             ))
         })?
-        .await?;
+        .await;
+    let (changed, retired) = match prepared {
+        Err(error) if !error.stops_start() => {
+            return rebuild_around_damage(damaged).await;
+        }
+        prepared => prepared?,
+    };
     if let Some((rows, bytes)) = retired {
         operations::record(Metric::TranscriptRetiredRows, rows, Outcome::Ok);
         if let Some(bytes) = bytes {

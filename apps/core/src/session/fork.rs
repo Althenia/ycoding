@@ -8,7 +8,7 @@ use ycoding_schema::{
     DomainEncode, LosslessString, ObjectDecoder, ObjectEncoder, session, session_message,
 };
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, KeyPart, Write,
+    Error, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
     session::{
         self as tables, ContextState, ContextStateTable, Event, Message, MessageTable, NewEvent,
         PendingTable, Revision, RevisionTable, SessionTable,
@@ -33,6 +33,7 @@ impl Service {
                 .trim_start_matches("evt_")
         ))
         .map_err(record_error)?;
+        readable_to(&self.client.snapshot()?, &parent, boundary.as_ref())?;
         self.client
             .submit(move |tx| {
                 let row =
@@ -275,6 +276,32 @@ pub(crate) fn apply(
         )?;
     }
     Ok(())
+}
+
+const UNREADABLE: &str = "forking here needs a message that can't be read (it is still stored); fork before an earlier message";
+
+fn readable_to(
+    snapshot: &Snapshot,
+    parent: &session::Id,
+    boundary: Option<&session_message::Id>,
+) -> Result<(), Error> {
+    let upper = match boundary {
+        Some(id) => match snapshot.get::<MessageTable>(&key(id.as_lossless())) {
+            Ok(Some(message)) => Bound::Excluded(message.seq),
+            Ok(None) => return Ok(()),
+            Err(error) if error.stops_start() => return Err(error),
+            Err(_) => return Err(Error::Rejected(UNREADABLE)),
+        },
+        None => Bound::Unbounded,
+    };
+    let lower = super::history_pruning::checkpoint(snapshot, parent)?
+        .map_or(Bound::Unbounded, |checkpoint| {
+            Bound::Excluded(checkpoint.through)
+        });
+    if super::history::all_readable(snapshot, parent.as_lossless(), lower, upper)? {
+        return Ok(());
+    }
+    Err(Error::Rejected(UNREADABLE))
 }
 
 fn title(value: &LosslessString) -> LosslessString {

@@ -498,10 +498,9 @@ fn body(
                 ));
                 if folio.compacted {
                     let mut fold = Row::text("┄ ", SEPARATOR);
+                    fold.spans.push(("compacted ".into(), SUBDUED, false));
                     fold.spans
-                        .push(("Conversation compacted ".into(), SUBDUED, false));
-                    fold.spans
-                        .push(("┄".repeat(width.saturating_sub(25)), SEPARATOR, false));
+                        .push(("┄".repeat(width.saturating_sub(12)), SEPARATOR, false));
                     rows.push(fold);
                 }
             }
@@ -2131,55 +2130,70 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn compactions_keep_the_last_real_turn_on_screen_and_say_so() {
-        let turn = |n: u64| {
-            [
-                json!({"id": format!("u{n}"), "type": "user", "text": format!("prompt-{n}"), "time": {"created": n}}),
-                json!({"id": format!("a{n}"), "type": "assistant", "content": [{"type": "text", "text": format!("answer-{n}")}], "time": {"created": n, "completed": n}}),
-            ]
-        };
-        let compaction = |n: u64| json!({"id": format!("c{n}"), "type": "compaction", "status": "completed", "boundary": {"messageID": format!("a{n}")}, "time": {"created": n}});
-        for compactions in 0..3 {
-            let mut messages = turn(1).to_vec();
-            if compactions > 0 {
-                messages.push(compaction(1));
-                messages.extend(turn(2));
-            }
-            if compactions > 1 {
-                messages.push(compaction(2));
-            }
-            let mut app = App::new(
-                ycoding_client::Location {
-                    directory: "/sample/atelier".into(),
-                    workspace_id: None,
-                },
-                crate::launch::Selection::Exact("ses_root".into()),
+    fn server_shaped(compacted: bool, next_turn: bool) -> App {
+        let mut messages = Vec::new();
+        if compacted {
+            messages.push(json!({"id": "s1", "type": "synthetic", "description": "Compaction checkpoint", "metadata": {"compactionCheckpoint": {}}, "time": {"created": 2}}));
+            messages.push(json!({"id": "c1", "type": "compaction", "jobID": "cmp_1", "trigger": "manual", "status": "completed", "boundary": {"messageID": "a2"}, "time": {"created": 3}}));
+            messages.push(json!({"id": "y1", "type": "system", "text": "Authoritative current Session state", "time": {"created": 3}}));
+        }
+        if next_turn {
+            messages.push(
+                json!({"id": "u3", "type": "user", "text": "third-turn", "time": {"created": 4}}),
             );
-            app.transcript
-                .latest(
-                    "ses_root",
-                    "epoch",
-                    json!({"sourceEpoch": "epoch", "session": {"id": "ses_root"}, "messages": messages,
-                        "watermark": {"aggregateID": "ses_root", "seq": 1}}),
-                )
-                .unwrap();
-            app.sheets.view = View::Board;
+            messages.push(json!({"id": "a3", "type": "assistant", "content": [{"type": "text", "text": "answer"}], "time": {"created": 5, "completed": 6}}));
+        }
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/sample/atelier".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_root".into()),
+        );
+        app.transcript
+            .latest(
+                "ses_root",
+                "epoch",
+                json!({"sourceEpoch": "epoch", "session": {"id": "ses_root"}, "messages": messages,
+                    "watermark": {"aggregateID": "ses_root", "seq": 1}}),
+            )
+            .unwrap();
+        app
+    }
 
-            let (lines, _) = region(&app, 140, 42, 0);
-            let screen = lines
-                .iter()
-                .map(|line| line.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let last = if compactions == 0 { 1 } else { 2 };
-            assert!(screen.contains(&format!("prompt-{last}")), "{screen}");
-            assert!(screen.contains(&format!("answer-{last}")), "{screen}");
+    fn screen(app: &App) -> String {
+        let (lines, _) = region(app, 140, 42, 0);
+        lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_timeline_says_the_context_was_compacted_with_and_without_a_newer_turn() {
+        for (compacted, next_turn) in [(true, false), (true, true), (false, true)] {
+            let mut app = server_shaped(compacted, next_turn);
+            app.sheets.classic = true;
+            app.sheets.view = View::Timeline;
+            let screen = screen(&app);
             assert_eq!(
-                screen.contains("Conversation compacted"),
-                compactions > 0,
+                screen.to_lowercase().matches("context compacted").count(),
+                usize::from(compacted),
                 "{screen}"
             );
+            assert_eq!(screen.contains("1 unit"), next_turn, "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_compaction_reads_as_compacted_and_never_as_a_turn_without_a_reply() {
+        for next_turn in [false, true] {
+            let mut app = server_shaped(true, next_turn);
+            app.sheets.view = View::Board;
+            let screen = screen(&app);
+            assert!(screen.contains("Conversation compacted"), "{screen}");
+            assert_eq!(screen.contains("third-turn"), next_turn, "{screen}");
             for missing in ["Earlier prompt", "no reply", "No answer yet"] {
                 assert!(!screen.contains(missing), "{missing}: {screen}");
             }

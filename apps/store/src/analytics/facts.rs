@@ -145,10 +145,10 @@ fn seed_source<T: TableSpec>(tx: &mut Write<'_>, cursor: &mut Backfill) -> Resul
     } else {
         Bound::Excluded(cursor.after.as_slice())
     };
-    let rows = tx.scan::<T>(after, Bound::Unbounded, super::BATCH_SIZE)?;
+    let rows = tx.scan_each::<T>(after, Bound::Unbounded, super::BATCH_SIZE)?;
     let count = rows.len();
-    for row in rows {
-        cursor.after = T::primary_key(&row);
+    for (key, _) in rows {
+        cursor.after = key;
         append(tx, T::NAME, cursor.after.clone(), Change::Put)?;
     }
     Ok(count)
@@ -536,11 +536,18 @@ pub fn read_event_batch(
             return Err(Error::Incompatible("usage fact journal gap"));
         }
         last_sequence = fact.sequence;
-        if fact.change == Change::Put
-            && fact.kind.as_str() == Some(session::EventTable::NAME)
-            && let Some(event) = snapshot.get::<session::EventTable>(&fact.identity)?
-        {
-            events.push((fact.sequence, event));
+        if fact.change == Change::Put && fact.kind.as_str() == Some(session::EventTable::NAME) {
+            match snapshot.get::<session::EventTable>(&fact.identity) {
+                Ok(Some(event)) => events.push((fact.sequence, event)),
+                Ok(None) => {}
+                Err(error) if error.stops_start() => return Err(error),
+                Err(_) => tracing::warn!(
+                    stage = "usage fact events",
+                    sequence = fact.sequence,
+                    reason = "a stored record cannot be read",
+                    "stored item skipped; it is kept unchanged"
+                ),
+            }
         }
     }
     if exhausted && last_sequence != position.high_water {

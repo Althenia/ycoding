@@ -363,10 +363,17 @@ async fn duplicate_pending_forms_for_one_owner_do_not_block_other_sessions() {
 enum CheckpointDamage {
     Definition,
     Duplicate,
+    Unowned,
+}
+
+#[compio::test]
+async fn a_form_checkpoint_row_that_cannot_be_read_stops_no_start_and_is_kept() {
+    restart_session_forms(Some(CheckpointDamage::Unowned)).await;
 }
 
 async fn restart_session_forms(damage: Option<CheckpointDamage>) {
-    bounded(async {
+    let unowned = matches!(damage, Some(CheckpointDamage::Unowned));
+    bounded(async move {
         let fixture = launcher::Directory::new();
         let project = fixture.0.join("project");
         std::fs::create_dir(&project).unwrap();
@@ -488,6 +495,9 @@ async fn restart_session_forms(damage: Option<CheckpointDamage>) {
                 panic!()
             };
             match damage {
+                CheckpointDamage::Unowned => {
+                    rows.insert(0, ObjectEncoder::new().field("id", "frm_cut").finish())
+                }
                 CheckpointDamage::Definition => rows.insert(0, synthetic),
                 CheckpointDamage::Duplicate => {
                     let mut duplicate = rows[0].clone();
@@ -547,7 +557,7 @@ async fn restart_session_forms(damage: Option<CheckpointDamage>) {
         let reopened: v5::SessionFormListResult =
             ask(&mut client, "session.form.list", scope, list()).await;
         assert!(reopened.data.items.is_empty());
-        if let Some(owner) = damaged {
+        if let Some(owner) = damaged.filter(|_| !unowned) {
             let failure: v5::InvalidRequestError = refuse(
                 &mut client,
                 "session.form.list",
@@ -568,6 +578,31 @@ async fn restart_session_forms(damage: Option<CheckpointDamage>) {
         drop(client);
         drop(runtime.child.stdin.take());
         assert!(runtime.wait().success());
+        if unowned {
+            use ycoding_core::ycoding_store::{Options, Store, native, resources};
+            let store = Store::open(
+                &database,
+                Options::core(),
+                native::catalog(native::DatabaseKind::Core),
+            )
+            .unwrap();
+            let kept = resources::get_kv(
+                &store.snapshot().unwrap(),
+                &"session/forms/clean-restart".into(),
+            )
+            .unwrap()
+            .expect("the unreadable row is still stored");
+            let ycoding_core::ycoding_schema::JsonValue::Array(rows) = kept.value() else {
+                panic!()
+            };
+            assert!(rows.iter().any(|row| matches!(
+                row,
+                ycoding_core::ycoding_schema::JsonValue::Object(form)
+                    if form.get(&"id".into())
+                        == Some(&ycoding_core::ycoding_schema::JsonValue::String("frm_cut".into()))
+            )));
+            store.shutdown().unwrap();
+        }
     })
     .await;
 }

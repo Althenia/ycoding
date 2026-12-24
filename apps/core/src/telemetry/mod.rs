@@ -178,7 +178,7 @@ impl Service {
                 Ok(())
             })?
             .await?;
-        purge_pending(&self.store).await?;
+        purge_pending(&self.store, Purge::Complete).await?;
         Ok(consent)
     }
     pub async fn append(&self, samples: Vec<telemetry::Sample>) -> Result<usize, Error> {
@@ -296,9 +296,12 @@ impl Service {
         Ok(page)
     }
     pub async fn prune(&self) -> Result<(), PruningError> {
+        self.prune_with(Purge::Complete).await
+    }
+    async fn prune_with(&self, purge: Purge) -> Result<(), PruningError> {
         let cutoff = self.cutoff((self.clock)());
         self.store.submit(move |tx| prune(tx, cutoff))?.await?;
-        purge_pending(&self.store).await
+        purge_pending(&self.store, purge).await
     }
     pub async fn housekeeping(
         &self,
@@ -308,7 +311,7 @@ impl Service {
         if *shutdown.borrow() {
             return Ok(crate::exec::spawn(async {}));
         }
-        let run_now = match self.prune().await {
+        let run_now = match self.prune_with(Purge::Brief).await {
             Ok(()) => false,
             Err(error @ PruningError::Analytics(AnalyticsError::Deadline)) => {
                 on_error(error);
@@ -348,7 +351,10 @@ impl Service {
                     }
                 };
                 if ticked {
-                    if let Err(error) = service.prune().await {
+                    let purge = Purge::Until(shutdown.clone());
+                    if let Err(error) = service.prune_with(purge).await
+                        && !*shutdown.borrow()
+                    {
                         on_error(error);
                     }
                 } else if *shutdown.borrow_and_update() {
@@ -400,7 +406,38 @@ fn prune(tx: &mut Write<'_>, cutoff: i64) -> Result<(), ycoding_store::Error> {
     Ok(())
 }
 
-async fn purge_pending(store: &Client) -> Result<(), PruningError> {
+pub(crate) enum Purge {
+    Complete,
+    Brief,
+    Until(see::sync::Receiver<bool>),
+}
+
+impl Purge {
+    pub(crate) async fn run(
+        self,
+        handle: ycoding_store::analytics::Handle,
+    ) -> Result<Result<(), AnalyticsError>, crate::exec::TaskError> {
+        let stop = match self {
+            Self::Complete => {
+                return crate::exec::spawn_blocking(move || handle.purge()).await;
+            }
+            Self::Brief => {
+                return crate::exec::spawn_blocking(move || handle.purge_briefly()).await;
+            }
+            Self::Until(stop) => stop,
+        };
+        let stopped = stop.clone();
+        let purge = crate::exec::spawn_blocking(move || {
+            handle.purge_unless(|| *stopped.borrow() || stopped.has_changed().is_err())
+        });
+        futures_util::select_biased! {
+            result = purge.fuse() => result,
+            _ = stop.changed().fuse() => Ok(Err(AnalyticsError::Cancelled)),
+        }
+    }
+}
+
+async fn purge_pending(store: &Client, purge: Purge) -> Result<(), PruningError> {
     let pending = store
         .snapshot()?
         .get::<ycoding_store::analytics::DeliveryTable>(&[])?
@@ -409,7 +446,8 @@ async fn purge_pending(store: &Client) -> Result<(), PruningError> {
         return Ok(());
     }
     let handle = store.analytics().map_err(PruningError::Analytics)?;
-    crate::exec::spawn_blocking(move || handle.purge())
+    purge
+        .run(handle)
         .await
         .map_err(PruningError::Worker)?
         .map_err(PruningError::Analytics)

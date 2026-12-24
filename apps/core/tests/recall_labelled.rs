@@ -13,6 +13,7 @@ struct Fixture {
     root: filesystem_fixture::Fixture,
     recall: Context,
     session: ycoding_schema::session_id::SessionId,
+    _policy: policy_fixture::Fixture,
 }
 
 async fn fixture(memories: &[serde_json::Value]) -> Fixture {
@@ -63,6 +64,7 @@ async fn fixture(memories: &[serde_json::Value]) -> Fixture {
         root,
         recall,
         session,
+        _policy: policy,
     }
 }
 
@@ -91,7 +93,7 @@ impl Fixture {
         self.recall
             .append(
                 &self.session,
-                &"build".into(),
+                &"test".into(),
                 &[user],
                 &mut request,
                 ycoding_core::session::recall::Window {

@@ -2774,6 +2774,39 @@ fn maintenance_yields_before_slow_pages_exhaust_the_deadline() {
 }
 
 #[test]
+fn a_brief_purge_leaves_a_long_rebuild_pending_and_a_stopped_one_ends_at_the_next_slice() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = root.store();
+    allow(&store);
+    seed_facts(&store, (analytics::BATCH_SIZE * 12) as u64);
+    let engine = root.engine(&store);
+    maintain_to_completion(&engine);
+    store
+        .submit(|tx| analytics::privacy_changed(tx, b"scope".to_vec(), true))
+        .unwrap()
+        .wait()
+        .unwrap();
+    SOURCE_DELAY_MS.store(1_000, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    let brief = engine.purge_briefly();
+    let brief_took = started.elapsed();
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let started = std::time::Instant::now();
+    let stopped = engine.purge_unless(|| checks.fetch_add(1, Ordering::SeqCst) > 0);
+    let stopped_took = started.elapsed();
+    SOURCE_DELAY_MS.store(0, Ordering::Relaxed);
+    assert!(matches!(brief, Err(analytics::Error::Deadline)));
+    assert!(brief_took < analytics::REPORT_DEADLINE + Duration::from_secs(1));
+    assert!(matches!(stopped, Err(analytics::Error::Cancelled)));
+    assert!(stopped_took < Duration::from_secs(5));
+    assert!(!delivery(&store).purges.is_empty());
+    engine.purge().unwrap();
+    assert!(delivery(&store).purges.is_empty());
+    engine.shutdown().unwrap();
+}
+
+#[test]
 fn a_purge_whose_rebuild_outlasts_the_report_deadline_still_completes() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let root = Root::new();

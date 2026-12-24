@@ -45,7 +45,7 @@ use ycoding_schema::{
     session_pending, stringify_json,
 };
 use ycoding_store::{
-    IndexCursor, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot,
+    IndexCursor, IndexOrder, IndexQuery, KeyPart, Snapshot,
     coordination::MemberTable,
     project::ProjectTable,
     resources::{Kv, KvTable},
@@ -1658,23 +1658,42 @@ impl Runtime {
         }
         self.publish_change(id, Change::Supervising, None).await
     }
+    fn isolate(result: Result<(), Error>, stage: &'static str, item: &str) -> Result<(), Error> {
+        match result {
+            Err(Error::Store(error)) if !error.stops_start() => {
+                crate::skip::report(stage, item, crate::skip::UNUSABLE);
+                Ok(())
+            }
+            Err(Error::InvalidInput(_) | Error::Refused(_)) => {
+                crate::skip::report(stage, item, crate::skip::UNUSABLE);
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     async fn complete_unowned_supervisors(&self) -> Result<(), Error> {
         let mut after: Option<Vec<u8>> = None;
         loop {
-            let rows = self.0.coordination.client().snapshot()?.scan::<TaskTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
+            let page = crate::skip::page::<TaskTable>(
+                &self.0.coordination.client().snapshot()?,
+                after.as_deref(),
                 100,
+                "Project supervisors",
             )?;
-            let Some(last) = rows.last() else {
-                return Ok(());
-            };
-            after = Some(key(&last.session_id));
-            for row in rows {
+            for row in page.records {
                 if row.state.as_str() == Some("supervising") {
-                    self.complete_supervisor(&row.session_id).await?;
+                    Self::isolate(
+                        self.complete_supervisor(&row.session_id).await,
+                        "Project supervisors",
+                        &readable(&row.session_id),
+                    )?;
                 }
             }
+            let Some(next) = page.next else {
+                return Ok(());
+            };
+            after = Some(next);
         }
     }
 
@@ -1686,7 +1705,8 @@ impl Runtime {
         ]);
         let mut after = None;
         loop {
-            let page = snapshot.index_range::<TaskTable>(
+            let page = crate::skip::index_page::<TaskTable>(
+                &snapshot,
                 "session_task_parent_state_updated_idx",
                 IndexQuery {
                     lower: Bound::Unbounded,
@@ -1696,14 +1716,19 @@ impl Runtime {
                     after: after.as_ref(),
                     limit: 100,
                 },
+                "Project supervisors",
             )?;
-            let Some(last) = page.last() else {
+            for record in page.records {
+                Self::isolate(
+                    self.complete_supervisor(&record.session_id).await,
+                    "Project supervisors",
+                    &readable(&record.session_id),
+                )?;
+            }
+            let Some(next) = page.next else {
                 return Ok(());
             };
-            after = Some(last.cursor.clone());
-            for entry in page {
-                self.complete_supervisor(&entry.record.session_id).await?;
-            }
+            after = Some(next);
         }
     }
 
@@ -1984,10 +2009,13 @@ impl Runtime {
                 c::MemberState::Waiting
             } else if activity.running.contains(id.as_lossless()) {
                 c::MemberState::Running
-            } else if Self::last_failed(&runtime.client().snapshot()?, id)? {
-                c::MemberState::Failed
             } else {
-                c::MemberState::Idle
+                match latest_lifecycle(&runtime.client().snapshot()?, id.as_lossless())? {
+                    Lifecycle::Known(event) if !event.as_ref().is_some_and(run_failed) => {
+                        c::MemberState::Idle
+                    }
+                    _ => c::MemberState::Failed,
+                }
             };
             let sender = runtime
                 .0
@@ -2017,24 +2045,22 @@ impl Runtime {
                 }
                 _ => None,
             };
-            let newest = runtime
-                .0
-                .coordination
-                .client()
-                .snapshot()?
-                .index_range::<EventTable>(
-                    "event_aggregate_seq_idx",
-                    IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&key(id.as_lossless())),
-                        order: IndexOrder::Descending,
-                        after: None,
-                        limit: 1,
-                    },
-                )?
-                .pop()
-                .map_or(0, |entry| entry.record.created);
+            let newest = crate::skip::index_page::<EventTable>(
+                &runtime.0.coordination.client().snapshot()?,
+                "event_aggregate_seq_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&key(id.as_lossless())),
+                    order: IndexOrder::Descending,
+                    after: None,
+                    limit: 1,
+                },
+                "Project members",
+            )?
+            .records
+            .pop()
+            .map_or(0, |event| event.created);
             let (title, location, last_activity) = match row {
                 Some(row) => (
                     row.title,
@@ -2106,28 +2132,6 @@ impl Runtime {
             .get(id)?
             .map(|row| row.title)
             .unwrap_or_default())
-    }
-    fn last_failed(snapshot: &Snapshot, id: &session::Id) -> Result<bool, Error> {
-        let mut latest = None::<Event>;
-        for kind in execution::interrupted::LIFECYCLE_TYPES {
-            let event = event_page(
-                snapshot,
-                &event_prefix(id.as_lossless(), kind),
-                IndexOrder::Descending,
-                None,
-                None,
-                1,
-            )?
-            .pop();
-            if let Some(entry) = event
-                && latest
-                    .as_ref()
-                    .is_none_or(|latest| entry.record.seq > latest.seq)
-            {
-                latest = Some(entry.record);
-            }
-        }
-        Ok(latest.is_some_and(|event| event.type_.as_str() == Some("session.execution.failed.1")))
     }
     fn lookup(&self, target: &session::Id, id: &session_message::Id) -> Result<Lookup, Error> {
         let snapshot = self.0.coordination.client().snapshot()?;
@@ -3149,15 +3153,22 @@ impl Runtime {
     }
     pub async fn resume_admitted(&self) -> Result<(), Error> {
         for group in self.0.coordination.list()? {
-            self.0
+            let advanced = self
+                .0
                 .coordination
                 .with_ownership(
                     &group.id,
                     self.advance_tasks(&group.id, board::Trigger::Reconcile),
                 )
-                .await?;
+                .await;
+            Self::isolate(
+                advanced.map(|_| ()),
+                "Project assignments",
+                &readable(group.id.as_lossless()),
+            )?;
             for member in &group.member_session_ids {
-                self.0
+                let resumed = self
+                    .0
                     .coordination
                     .with_ownership(&group.id, async {
                         let Some(scope) = self
@@ -3176,7 +3187,12 @@ impl Runtime {
                         }
                         Ok(())
                     })
-                    .await?;
+                    .await;
+                Self::isolate(
+                    resumed,
+                    "Project admitted input",
+                    &readable(member.as_lossless()),
+                )?;
             }
         }
         Ok(())
@@ -3339,25 +3355,34 @@ impl Runtime {
         for group in self.0.coordination.list()? {
             let snapshot = self.0.coordination.client().snapshot()?;
             let mut joined = BTreeMap::new();
-            let mut membership = IndexedEvents::new(
-                &snapshot,
-                group.id.as_lossless(),
-                &MEMBERSHIP_EVENTS,
-                IndexOrder::Ascending,
-                |_| None,
-            );
-            while let Some(change) = membership.next()? {
-                let state = c::Snapshot::decode(&change.data)?;
-                joined.retain(|member, _| state.member_session_ids.contains(member));
-                for member in state.member_session_ids {
-                    joined.entry(member).or_insert(change.created);
+            let replayed = (|| -> Result<(), Error> {
+                let mut membership = IndexedEvents::new(
+                    &snapshot,
+                    group.id.as_lossless(),
+                    &MEMBERSHIP_EVENTS,
+                    IndexOrder::Ascending,
+                    |_| None,
+                );
+                while let Some(change) = membership.next()? {
+                    let state = c::Snapshot::decode(&change.data)?;
+                    joined.retain(|member, _| state.member_session_ids.contains(member));
+                    for member in state.member_session_ids {
+                        joined.entry(member).or_insert(change.created);
+                    }
                 }
-            }
+                Ok(())
+            })();
+            Self::isolate(
+                replayed,
+                "Project membership",
+                &readable(group.id.as_lossless()),
+            )?;
             for member in group.member_session_ids {
                 let Some(&since) = joined.get(&member) else {
                     continue;
                 };
-                self.0
+                let recovered = self
+                    .0
                     .coordination
                     .with_ownership(&group.id, async {
                         let Some(scope) = self.0.coordination.member_of(&member)? else {
@@ -3456,7 +3481,12 @@ impl Runtime {
                         }
                         Ok(())
                     })
-                    .await?;
+                    .await;
+                Self::isolate(
+                    recovered,
+                    "Project notification recovery",
+                    &readable(member.as_lossless()),
+                )?;
             }
         }
         Ok(())
@@ -3612,6 +3642,65 @@ fn event_prefix(aggregate: &LosslessString, kind: &str) -> Vec<u8> {
     tuple_key(&[KeyPart::String(aggregate), KeyPart::String(&kind.into())])
 }
 
+const LIFECYCLE_LOOK_BACK: usize = 32;
+
+enum Lifecycle {
+    Known(Option<Event>),
+    Unknown,
+}
+
+fn run_failed(event: &Event) -> bool {
+    event.type_.as_str() == Some("session.execution.failed.1")
+}
+
+fn latest_lifecycle(
+    snapshot: &Snapshot,
+    id: &LosslessString,
+) -> Result<Lifecycle, ycoding_store::Error> {
+    let mut latest = None::<Event>;
+    let mut hidden = None::<i64>;
+    let mut skipped = false;
+    for kind in execution::interrupted::LIFECYCLE_TYPES {
+        let prefix = event_prefix(id, kind);
+        let rows = snapshot.index_range_each::<EventTable>(
+            "event_aggregate_type_seq_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Descending,
+                after: None,
+                limit: LIFECYCLE_LOOK_BACK,
+            },
+        )?;
+        skipped |= rows.iter().any(|(_, row)| row.is_err());
+        let newest = rows
+            .first()
+            .and_then(|(cursor, _)| cursor.logical_key.last_chunk::<8>())
+            .map(|bytes| i64::from_be_bytes(*bytes) ^ i64::MIN);
+        match rows.into_iter().find_map(|(_, row)| row.ok()) {
+            Some(event) => {
+                if latest.as_ref().is_none_or(|latest| event.seq > latest.seq) {
+                    latest = Some(event);
+                }
+            }
+            None => hidden = hidden.max(newest),
+        }
+    }
+    if skipped {
+        crate::skip::report(
+            "Project status",
+            &id.to_utf8().unwrap_or_default(),
+            crate::skip::UNREADABLE,
+        );
+    }
+    Ok(if hidden > latest.as_ref().map(|event| event.seq) {
+        Lifecycle::Unknown
+    } else {
+        Lifecycle::Known(latest)
+    })
+}
+
 fn event_page(
     snapshot: &Snapshot,
     prefix: &[u8],
@@ -3619,8 +3708,9 @@ fn event_page(
     after: Option<&IndexCursor>,
     min: Option<&[u8]>,
     limit: usize,
-) -> Result<Vec<IndexEntry<Event>>, ycoding_store::Error> {
-    snapshot.index_range::<EventTable>(
+) -> Result<(Vec<Event>, Option<IndexCursor>), ycoding_store::Error> {
+    let page = crate::skip::index_page::<EventTable>(
+        snapshot,
         "event_aggregate_type_seq_idx",
         IndexQuery {
             lower: min.map_or(Bound::Unbounded, Bound::Excluded),
@@ -3630,14 +3720,16 @@ fn event_page(
             after,
             limit,
         },
-    )
+        "Project events",
+    )?;
+    Ok((page.records, page.next))
 }
 
 struct EventStream {
     prefix: Vec<u8>,
     min: Option<Vec<u8>>,
     after: Option<IndexCursor>,
-    page: std::iter::Peekable<std::vec::IntoIter<IndexEntry<Event>>>,
+    page: std::iter::Peekable<std::vec::IntoIter<Event>>,
     exhausted: bool,
 }
 
@@ -3682,8 +3774,8 @@ impl<'a> IndexedEvents<'a> {
         const PAGE: usize = 32;
         let mut head = None::<(usize, i64)>;
         for (index, stream) in self.streams.iter_mut().enumerate() {
-            if stream.page.peek().is_none() && !stream.exhausted {
-                let page = event_page(
+            while stream.page.peek().is_none() && !stream.exhausted {
+                let (page, next) = event_page(
                     self.snapshot,
                     &stream.prefix,
                     self.order,
@@ -3691,12 +3783,12 @@ impl<'a> IndexedEvents<'a> {
                     stream.min.as_deref(),
                     PAGE,
                 )?;
-                stream.exhausted = page.len() < PAGE;
-                stream.after = page.last().map(|entry| entry.cursor.clone());
+                stream.exhausted = next.is_none();
+                stream.after = next;
                 stream.page = page.into_iter().peekable();
             }
-            if let Some(entry) = stream.page.peek() {
-                let seq = entry.record.seq;
+            if let Some(event) = stream.page.peek() {
+                let seq = event.seq;
                 if head.is_none_or(|(_, selected)| match self.order {
                     IndexOrder::Ascending => seq < selected,
                     IndexOrder::Descending => seq > selected,
@@ -3705,6 +3797,6 @@ impl<'a> IndexedEvents<'a> {
                 }
             }
         }
-        Ok(head.and_then(|(index, _)| self.streams[index].page.next().map(|entry| entry.record)))
+        Ok(head.and_then(|(index, _)| self.streams[index].page.next()))
     }
 }

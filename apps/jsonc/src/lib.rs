@@ -646,7 +646,9 @@ pub fn modify(text: &str, path: &[String], value: &JsonValue) -> Result<String, 
 pub fn edit_file(file: &Path, edits: &[(Vec<String>, JsonValue)]) -> Result<JsonValue, String> {
     let text = match fs::read_to_string(file) {
         Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => "{}".to_owned(),
+        Err(error) if error.kind() == ErrorKind::NotFound && file.symlink_metadata().is_err() => {
+            "{}".to_owned()
+        }
         Err(error) => return Err(error.to_string()),
     };
     let updated = edits

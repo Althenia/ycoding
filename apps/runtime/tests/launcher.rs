@@ -1,5 +1,9 @@
 #[path = "launcher/clean_store.rs"]
 mod clean_store;
+#[path = "launcher/config_update.rs"]
+mod config_update;
+#[path = "launcher/damaged_records.rs"]
+mod damaged_records;
 #[path = "../../store/tests/common/historical.rs"]
 mod historical_store;
 #[path = "support/launcher_service.rs"]
@@ -11,6 +15,8 @@ mod stable_sources;
 #[path = "launcher/store_recovery.rs"]
 mod store_recovery;
 mod support;
+#[path = "launcher/unknown_event.rs"]
+mod unknown_event;
 
 use launcher::{Directory, Runtime, read, string};
 use stable_sources::source_fixture;
@@ -3240,9 +3246,7 @@ async fn damaged_prepared_histogram_serves_session_inventory_and_recovers_dashbo
             let mut body = body.into_owned();
             let n = body.len();
             body[n - 8..].fill(0);
-            Ok(ycoding_core::ycoding_store::compression::encode_framed(
-                version, &body,
-            ))
+            ycoding_core::ycoding_store::compression::encode_framed(version, &body)
         }
         fn decode(bytes: &[u8]) -> Result<Sample, Error> {
             SampleTable::decode(bytes)

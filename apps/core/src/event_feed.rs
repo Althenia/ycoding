@@ -1616,18 +1616,8 @@ impl DurableRecovery {
         let prefix = tuple_key(&[KeyPart::String(aggregate)]);
         let lower = tuple_key(&[KeyPart::String(aggregate), KeyPart::I64(after)]);
         let upper = tuple_key(&[KeyPart::String(aggregate), KeyPart::I64(self.sequence)]);
-        let rows = snapshot.index_range::<EventTable>(
-            "event_aggregate_seq_idx",
-            IndexQuery {
-                lower: Bound::Excluded(&lower),
-                upper: Bound::Included(&upper),
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: None,
-                limit,
-            },
-        )?;
-        let mut events = Vec::with_capacity(rows.len());
+        let session = String::from_utf16_lossy(&aggregate.code_units().collect::<Vec<_>>());
+        let mut events = Vec::new();
         let next_sequence = |after: i64| {
             let next = after.checked_add(1)?;
             if (1..=self.reserved_through).contains(&next) {
@@ -1637,14 +1627,36 @@ impl DurableRecovery {
             }
         };
         let mut expected = next_sequence(after);
-        for row in rows {
-            if Some(row.record.seq) != expected {
-                return Err(DurableResumeError::Gap {
-                    expected: expected.unwrap_or(self.sequence),
-                });
+        let mut cursor = None;
+        while events.len() < limit {
+            let rows = snapshot.index_range_each::<EventTable>(
+                "event_aggregate_seq_idx",
+                IndexQuery {
+                    lower: Bound::Excluded(&lower),
+                    upper: Bound::Included(&upper),
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Ascending,
+                    after: cursor.as_ref(),
+                    limit: limit - events.len(),
+                },
+            )?;
+            let Some((last, _)) = rows.last() else { break };
+            let last = last.clone();
+            for (_, row) in rows {
+                let Ok(event) = row else {
+                    crate::skip::report("event feed", &session, crate::skip::UNREADABLE);
+                    expected = expected.and_then(next_sequence);
+                    continue;
+                };
+                if Some(event.seq) != expected {
+                    return Err(DurableResumeError::Gap {
+                        expected: expected.unwrap_or(self.sequence),
+                    });
+                }
+                expected = next_sequence(event.seq);
+                events.push(event);
             }
-            expected = next_sequence(row.record.seq);
-            events.push(row.record);
+            cursor = Some(last);
         }
         if events.len() < limit
             && let Some(expected) = expected

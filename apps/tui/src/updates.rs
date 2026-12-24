@@ -37,7 +37,12 @@ fn automatic(directory: &Path) -> bool {
     for file in ["ycoding.jsonc", "ycoding.json"] {
         let text = match std::fs::read_to_string(directory.join(file)) {
             Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && directory.join(file).symlink_metadata().is_err() =>
+            {
+                continue;
+            }
             Err(_) => return false,
         };
         let Ok(JsonValue::Object(settings)) =
@@ -246,5 +251,21 @@ mod tests {
             assert_eq!(automatic(&directory), expected);
         }
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_link_that_leads_nowhere_turns_automatic_checks_off() {
+        let directory =
+            std::env::temp_dir().join(format!("ycoding-updates-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::os::unix::fs::symlink(directory.join("gone"), directory.join("ycoding.jsonc"))
+            .unwrap();
+
+        let automatic = super::checks(&directory);
+
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(!automatic);
     }
 }

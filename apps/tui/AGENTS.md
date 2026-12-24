@@ -14,7 +14,7 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.rs`, `src/launch.rs`, `src/launch/` | Argument parsing, `VERSION`, subcommand dispatch, managed or private runtime startup, `service` and `update` (`launch/unix/update.rs` embeds `script/install.sh`) |
+| `src/main.rs`, `src/launch.rs`, `src/launch/` | Argument parsing, `VERSION`, subcommand dispatch, managed, private or repair runtime startup, `config`, `service` and `update` (`launch/unix/update.rs` embeds `script/install.sh`) |
 | `src/updates.rs` | App-scoped terminal release checks, update notice, explicit install confirmation and completion; the embedded installer in `launch/unix/update.rs` owns selection and verification |
 | `src/session.rs` | The `App` state, the event loop, reconnect and prompt submission |
 | `src/projects.rs`, `src/project_home.rs`, `src/project_views.rs`, `src/project_members.rs`, `src/project_form.rs` | Projects list, selected Project’s outcome brief, Master conversation navigation, roster, settings and creation forms |
@@ -75,6 +75,7 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 - `assets/cli-surface.json` maps `ycoding api` names to operations; `api.rs` resolves each against `OPERATIONS` and accepts only operations whose roles include `LocalClient`. Keep `coordination.memberExecution` out of the generic CLI, including its canonical-name fallback. Only an explicit local Master TUI command may submit it, using the revision and member count from a fresh `coordination.list`. Never retry the mutation automatically or route its arguments to model admission.
 - Do not add a keybinding without an entry in `keymap.rs`; `docs/configuration.md` names that file as the authority for `keybinds`.
 - `ycoding update` runs only the installer embedded from `script/install.sh`; never add a second archive, checksum or signature check here or execute a downloaded script. It and `/update` pass an installed Desktop (`YCODING_DESKTOP_APP`, else `~/Applications`) to the installer so Desktop, terminal and runtime move together; only without one do they use `--cli-only`. For a non-migrating same-version update on macOS without `--force`, use its registration-only repair, not a reinstall or service restart. Keep interactive and automatic checks read-only. Restart the service through the newly installed `ycoding service restart`, never in-process, because this process carries the previous `VERSION`.
+- `ycoding config <update|restore>` passes its arguments to the bundled sibling `ycoding-runtime config` and keeps its exit code; `ycoding-tui` reads and writes no config file for it. `ycoding update` runs the installed `config update --check` and prints one line when shipped texts differ.
 - `ycoding service compact` stops the managed runtime if running, invokes the bundled sibling `ycoding-runtime compact` binary to compact the closed store offline (`CompactionMode::Maximum`), and restarts the service if it was running; `ycoding-tui` never opens or depends on `ycoding-store`.
 - `main` installs the `ycoding-crash` panic hook first (component `tui`). It records only a fatal main-thread panic, once, and keeps the original panic report and exit behavior; never add panic text, paths or payloads to it ([crash records](../../docs/runtime.md#crash-records)).
 
@@ -82,7 +83,7 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 
 1. Read [`DESIGN.md`](./DESIGN.md) and its `extends` chain before any visual change. Change the rule first, then the code.
 2. Write the failing test beside the module you change. For a displayed result, assert a rendered `Frame` (`testing::encode`, `testing::compare`, or the iocraft canvas through `testing::grid`) at the widths the surrounding tests use, for example 110x50 and 80x24.
-3. For new subcommand behavior add a case to `tests/operator_cli.rs` or `tests/decision_cli.rs`; for process lifecycle use `tests/private_startup.rs`. `tests/operator_peer.rs` covers `api` and `update` against a fake runtime, fake `curl`/`uname` and release archives signed through `script/macos-signing.sh`; the signed cases need the pinned identity and print a skip notice without it.
+3. For new subcommand behavior add a case to `tests/operator_cli.rs` or `tests/decision_cli.rs`; for process lifecycle use `tests/private_startup.rs`, and for the repair Session that replaces a failed local start `tests/repair_session.rs` (its command-environment cases run the built `ycoding-runtime` beside the test binary). `tests/operator_peer.rs` covers `api` and `update` against a fake runtime, fake `curl`/`uname` and release archives signed through `script/macos-signing.sh`; the signed cases need the pinned identity and print a skip notice without it.
 4. Update the page that owns the behavior in the same change: `docs/runtime.md` for Session and transcript behavior, `docs/configuration.md` for flags, settings and keybinds, `docs/architecture.md` for the command table.
 5. Adding a crate dependency or a test file means running the workspace check below and `bun run check:rust-notices` when a third-party crate changes.
 
@@ -100,6 +101,7 @@ cargo test --locked -p ycoding-tui --test operator_cli
 cargo test --locked -p ycoding-tui --test operator_peer
 cargo test --locked -p ycoding-tui --test decision_cli
 cargo test --locked -p ycoding-tui --test private_startup
+cargo build -p ycoding-runtime && cargo test --locked -p ycoding-tui --test repair_session
 cargo fmt --all -- --check
 cargo clippy --locked -p ycoding-tui --all-targets -- -D warnings
 ```

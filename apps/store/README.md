@@ -173,6 +173,14 @@ Implement `TableSpec` with a record type, primary key, record encode/decode, nam
 
 `put` replaces the primary record and its old/new index memberships in the same transaction. Unique indexes map the logical key to one primary identity and reject a different owner with `Error::UniqueViolation { index }`. Nonunique index keys are the tuple `(Bytes(logical_key), Bytes(primary_identity))`, with the primary identity as value and ordering tiebreak. `delete` removes primary and index entries atomically. Index reads reject dangling, stale or inconsistent memberships instead of returning false matches. Domain owners implement their foreign-reference/cascade/refcount rules through these operations within the same closure.
 
+## Record limits
+
+A framed record is saved only up to 128 MiB before compression (`compression::encode_framed` returns an error above that), and read up to 1 GiB, because earlier versions saved larger records than they could read. 0.4.5 reads everything saved under this limit.
+
+Event, message and pending-input records above 128 MiB are shortened instead of refused, by `session/shorten.rs`, when they are saved and when they are read. The longest text is cut first until the record is below 64 MiB. A cut text keeps its first 1 MiB and ends with `[YCoding left out N MB here: this message was too large to keep]`; only when cutting every long text that far is not enough does each keep its first 64 KiB, and then 4 KiB. An inline image or file is replaced as a whole by that line, never cut. IDs, types, names, states, order, counts and tokens stay, so every index key is unchanged. Reading rewrites nothing: the stored original stays until the record is next saved.
+
+`Error::stops_start` separates failures of the store itself from failures of one record. `Snapshot::scan_each` and `Snapshot::index_range_each` return each record's own result beside its key or cursor, so a walk passes an unreadable record and reports it; their outer error is reserved for the store.
+
 ## Ordered key codec version 1
 
 `tuple_key(&[KeyPart, ...])` uses lexicographic tuple ordering. Type ranks are `Null < U64 < I64 < Bytes < String`; compare integers numerically within their type and strings lexicographically by unsigned UTF-16 code units. Null sorts first. A shorter equal-prefix tuple sorts first.

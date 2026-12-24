@@ -133,9 +133,9 @@ fn empty_retention_preserves_analytics_but_deletions_and_pending_purges_require_
         client.analytics(),
         Err(ycoding_core::ycoding_store::analytics::Error::Unavailable)
     ));
-    assert!(reconcile_retention_analytics(&client, 0).is_ok());
+    assert!(reconcile_retention_analytics(&client, 0, || false).is_ok());
     assert!(matches!(
-        reconcile_retention_analytics(&client, 1),
+        reconcile_retention_analytics(&client, 1, || false),
         Err(ycoding_core::ycoding_store::analytics::Error::Unavailable)
     ));
     for all in [false, true] {
@@ -156,7 +156,7 @@ fn empty_retention_preserves_analytics_but_deletions_and_pending_purges_require_
             .wait()
             .unwrap();
         assert!(matches!(
-            reconcile_retention_analytics(&client, 0),
+            reconcile_retention_analytics(&client, 0, || false),
             Err(ycoding_core::ycoding_store::analytics::Error::Unavailable)
         ));
     }

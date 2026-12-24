@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, includesDesktopArchive, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout, usesSplitLayout } from "./release-layout"
+import { firstLinuxVersion, includesLinuxArchive, predatesLinuxRelease, interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, includesDesktopArchive, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout, usesSplitLayout } from "./release-layout"
 
 const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "windows-x64"] as const
 type Target = typeof targets[number]
@@ -326,7 +326,10 @@ async function main() {
   if ((args[0] === "create" && args.length === 5) || (args[0] === "executable" && args.length === 3)) {
     const target = targets.find((target) => target === args[1])
     if (!target) throw new Error("Invalid release target")
-    if (!releaseTargets(version).includes(target)) throw new Error(`YCoding ${version} release archives are Apple Silicon only`)
+    if (target === "linux-x64" && predatesLinuxRelease(version))
+      throw new Error(`YCoding ${version} has no Linux build. Linux x64 releases start at ${firstLinuxVersion}`)
+    if (!releaseTargets(version).includes(target) && !(target === "linux-x64" && includesLinuxArchive(version)))
+      throw new Error(`YCoding ${version} release archives are Apple Silicon only`)
     if (args[0] === "executable") console.log(archiveExecutable(target, version))
     else await create(target, version, path.resolve(args[3]!), path.resolve(args[4]!))
     return

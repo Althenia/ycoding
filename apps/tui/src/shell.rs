@@ -1,8 +1,10 @@
-use crate::wire::{field, read};
+use crate::wire::{Backoff, field, read};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 use ycoding_client::{Client, Location, Scope};
 
@@ -11,7 +13,7 @@ pub(crate) struct Shell {
     pub id: String,
     pub owner: String,
     pub label: String,
-    pub location: Location,
+    pub location: Option<Location>,
     pub info: Value,
 }
 
@@ -24,11 +26,27 @@ impl Shell {
     }
 }
 
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Clone)]
+pub(crate) struct Family {
+    view: String,
+    root: String,
+    standalone: bool,
+}
+
+pub(crate) type Known = Arc<Mutex<Option<Family>>>;
+
 #[derive(Default)]
 pub(crate) struct ShellSync {
     generation: u64,
     loading: Option<u64>,
     dirty: bool,
+    next: Option<Instant>,
+    retry: Backoff,
+    asked: bool,
+    reading_asked: bool,
+    pub known: Known,
 }
 
 impl ShellSync {
@@ -36,19 +54,37 @@ impl ShellSync {
         self.dirty = true;
     }
 
-    pub fn invalidate(&mut self) {
-        self.mark();
-        self.loading = None;
+    pub fn ask(&mut self) {
+        self.invalidate();
+        self.asked = true;
     }
 
-    pub fn due(&mut self) -> Option<u64> {
-        if !self.dirty || self.loading.is_some() {
+    pub fn reading_asked(&self) -> bool {
+        self.reading_asked
+    }
+
+    pub fn invalidate(&mut self) {
+        self.asked |= self.loading.is_some() && self.reading_asked;
+        self.mark();
+        self.loading = None;
+        self.next = None;
+        self.retry.succeeded();
+    }
+
+    pub fn due(&mut self, now: Instant) -> Option<u64> {
+        if !self.dirty || self.loading.is_some() || self.next.is_some_and(|at| now < at) {
             return None;
         }
         self.dirty = false;
+        self.reading_asked = std::mem::take(&mut self.asked);
+        self.next = Some(now + REFRESH_INTERVAL);
         self.generation = self.generation.wrapping_add(1);
         self.loading = Some(self.generation);
         Some(self.generation)
+    }
+
+    pub fn wake_at(&self) -> Option<Instant> {
+        self.next.filter(|_| self.dirty && self.loading.is_none())
     }
 
     pub fn settle(&mut self, generation: u64) -> bool {
@@ -57,6 +93,16 @@ impl ShellSync {
         }
         self.loading = None;
         true
+    }
+
+    pub fn failed(&mut self, now: Instant) {
+        self.retry.failed(now);
+        self.next = self.retry.at();
+        self.dirty = true;
+    }
+
+    pub fn succeeded(&mut self) {
+        self.retry.succeeded();
     }
 }
 
@@ -115,8 +161,74 @@ fn location(info: &Value) -> io::Result<Location> {
     })
 }
 
-pub(crate) async fn list(client: &Client, id: &str) -> io::Result<Vec<Shell>> {
-    let root = root(client, session(client, id).await?).await?;
+fn member_label(agent: Option<&str>, title: Option<&str>) -> String {
+    let agent = match agent {
+        Some("btw") => "BTW",
+        Some(agent) => agent,
+        None => "Subagent",
+    };
+    format!("{agent} · {}", title.unwrap_or_default())
+}
+
+pub(crate) async fn list(client: &Client, id: &str, known: &Known) -> io::Result<Vec<Shell>> {
+    let cached = known
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .filter(|family| family.view == id);
+    let family = match cached {
+        Some(family) => family,
+        None => {
+            let info = root(client, session(client, id).await?).await?;
+            let family = Family {
+                view: id.to_owned(),
+                root: field(&info, "id").ok_or_else(invalid)?.to_owned(),
+                standalone: field(&info, "scope") == Some("standalone"),
+            };
+            *known.lock().unwrap_or_else(PoisonError::into_inner) = Some(family.clone());
+            family
+        }
+    };
+    if family.standalone {
+        return walk(client, session(client, &family.root).await?).await;
+    }
+    let reply = read(
+        client,
+        "session.team.shell.list",
+        Scope::Session(family.root.clone()),
+        json!({}),
+    )
+    .await?;
+    Ok(crate::wire::rows(&reply)
+        .filter_map(|item| {
+            let id = field(item, "id")?;
+            let owner = field(item, "ownerID")?;
+            let status = field(item, "status")?;
+            Some(Shell {
+                id: id.into(),
+                owner: owner.into(),
+                label: if owner == family.root {
+                    "Main chat".into()
+                } else {
+                    member_label(field(item, "ownerAgent"), field(item, "ownerTitle"))
+                },
+                location: None,
+                info: json!({
+                    "id": id,
+                    "status": status,
+                    "command": item["command"],
+                    "cwd": item["cwd"],
+                    "pid": item["pid"],
+                    "exit": item["exit"],
+                    "metadata": {"sessionID": owner},
+                    "time": {"started": item["startedAt"], "completed": item["completedAt"]},
+                }),
+            })
+        })
+        .collect())
+}
+
+async fn walk(client: &Client, root: Value) -> io::Result<Vec<Shell>> {
     let family = field(&root, "id").ok_or_else(invalid)?.to_owned();
     let mut places = BTreeMap::new();
     let mut members = VecDeque::from([root]);
@@ -131,12 +243,7 @@ pub(crate) async fn list(client: &Client, id: &str) -> io::Result<Vec<Shell>> {
         let label = if field(&parent, "parentID").is_none() {
             "Main chat".into()
         } else {
-            let agent = match field(&parent, "agent") {
-                Some("btw") => "BTW",
-                Some(agent) => agent,
-                None => "Subagent",
-            };
-            format!("{agent} · {}", field(&parent, "title").unwrap_or_default())
+            member_label(field(&parent, "agent"), field(&parent, "title"))
         };
         places.insert(parent_id.to_owned(), (place.clone(), label.clone()));
         at.entry((place.directory, place.workspace_id))
@@ -198,7 +305,7 @@ pub(crate) async fn list(client: &Client, id: &str) -> io::Result<Vec<Shell>> {
                     id: id.into(),
                     owner: owner.into(),
                     label: label.clone(),
-                    location: location.clone(),
+                    location: Some(location.clone()),
                     info: info.clone(),
                 });
             }
@@ -230,7 +337,7 @@ pub(crate) async fn list(client: &Client, id: &str) -> io::Result<Vec<Shell>> {
                 id: id.into(),
                 owner: owner.into(),
                 label: label.clone(),
-                location: location.clone(),
+                location: Some(location.clone()),
                 info: json!({
                     "id": id,
                     "status": status,
@@ -247,9 +354,14 @@ pub(crate) async fn list(client: &Client, id: &str) -> io::Result<Vec<Shell>> {
     Ok(shells)
 }
 
-pub(crate) async fn verify(client: &Client, view: &str, shell: &Shell) -> io::Result<Value> {
+pub(crate) async fn verify(
+    client: &Client,
+    view: &str,
+    shell: &Shell,
+) -> io::Result<(Value, Location)> {
     let owner = session(client, &shell.owner).await?;
-    if location(&owner)? != shell.location {
+    let place = location(&owner)?;
+    if shell.location.as_ref().is_some_and(|known| *known != place) {
         return Err(invalid());
     }
     let view = root(client, session(client, view).await?).await?;
@@ -259,7 +371,7 @@ pub(crate) async fn verify(client: &Client, view: &str, shell: &Shell) -> io::Re
     let mut result = read(
         client,
         "shell.get",
-        Scope::Location(shell.location.clone()),
+        Scope::Location(place.clone()),
         json!({"params":{"id":shell.id},"query":{}}),
     )
     .await?;
@@ -269,7 +381,7 @@ pub(crate) async fn verify(client: &Client, view: &str, shell: &Shell) -> io::Re
     {
         return Err(invalid());
     }
-    Ok(info)
+    Ok((info, place))
 }
 
 pub(crate) struct Output {
@@ -285,15 +397,15 @@ pub(crate) async fn output(
     shell: &Shell,
     cursor: u64,
 ) -> io::Result<Output> {
-    let info = verify(client, view, shell).await?;
-    let mut place = json!({"directory":shell.location.directory});
-    if let Some(workspace) = &shell.location.workspace_id {
+    let (info, location) = verify(client, view, shell).await?;
+    let mut place = json!({"directory":location.directory});
+    if let Some(workspace) = &location.workspace_id {
         place["workspace"] = json!(workspace);
     }
     let page = read(
         client,
         "shell.output",
-        Scope::Location(shell.location.clone()),
+        Scope::Location(location),
         json!({"params":{"id":shell.id},"query":{"location":place,"cursor":cursor,"limit":65536}}),
     )
     .await?;

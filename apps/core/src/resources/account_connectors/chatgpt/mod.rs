@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod client;
+pub mod instructions;
 pub mod tools;
 
 #[cfg(test)]
@@ -15,11 +16,10 @@ pub const DEFAULT_PRODUCT_SKU_APPS: &str = "codex";
 pub const DEFAULT_PRODUCT_SKU_PLUGINS: &str = "ps";
 pub const CODEX_APPS_SERVER_NAME: &str = "codex_apps";
 
-pub use catalog::{CatalogSnapshot, ConnectorToolSpec, PluginSummary, Service};
+pub use catalog::{CatalogSnapshot, ConnectorToolSpec, PluginSummary, Service, SourceFailure};
 pub use client::{
-    BatchApp, BatchAppToolSummary, ChatGptBackendClient, DirectoryApp, RemoteAppTemplate,
-    RemotePlugin, RemotePluginListResponse, RemotePluginMcpServer, RemotePluginRelease,
-    RemotePluginSkill,
+    BatchApp, BatchAppToolSummary, ChatGptBackendClient, RemoteAppTemplate, RemotePlugin,
+    RemotePluginListResponse, RemotePluginMcpServer, RemotePluginRelease, RemotePluginSkill,
 };
 pub use tools::ChatGptTools;
 
@@ -50,12 +50,7 @@ impl Endpoints {
 }
 
 pub fn codex_apps_mcp_url(backend_base: &str) -> String {
-    let trimmed = backend_base.trim_end_matches('/');
-    if trimmed.ends_with("/backend-api/api/codex") || trimmed.ends_with("/api/codex") {
-        format!("{trimmed}/ps/mcp")
-    } else {
-        format!("{trimmed}/api/codex/ps/mcp")
-    }
+    format!("{}/ps/mcp", backend_base.trim_end_matches('/'))
 }
 
 #[derive(Clone)]
@@ -131,6 +126,18 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    pub fn unauthorized(&self) -> bool {
+        match self {
+            Self::HttpStatus(status) => *status == 401,
+            Self::Mcp(message) => ["401", "Auth required", "requires authentication"]
+                .iter()
+                .any(|marker| message.contains(marker)),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AccountResolver {
     configuration: Arc<config::Configuration>,
@@ -149,6 +156,11 @@ impl AccountResolver {
     }
 
     pub async fn resolve(&self) -> Result<PreparedAccount, Error> {
+        self.resolve_rejected(None).await
+    }
+
+    pub async fn resolve_rejected(&self, rejected: Option<&str>) -> Result<PreparedAccount, Error> {
+        let rejected = rejected.map(LosslessString::from);
         let snapshot = self.configuration.snapshot().map_err(|_| {
             Error::Configuration("ChatGPT connector configuration is unavailable".into())
         })?;
@@ -196,9 +208,10 @@ impl AccountResolver {
         let (expected_id, label) = (info.id.0.clone(), info.label.clone());
         let credential_snapshot = self
             .integration
-            .snapshot(
+            .snapshot_with_rejected(
                 connection::Info::Credential(info),
                 chrono::Utc::now().timestamp_millis(),
+                rejected.as_ref(),
             )
             .await
             .map_err(|_| {

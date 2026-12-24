@@ -347,7 +347,16 @@ pub(super) fn guardrails(configuration: &config::Configuration) -> CustomLayers 
             .iter()
             .map(|directory| {
                 let mut layer = CustomLayer::default();
-                let mut files = std::fs::read_dir(directory)
+                let listed = std::fs::read_dir(directory);
+                if listed
+                    .as_ref()
+                    .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+                {
+                    layer
+                        .invalid_files
+                        .push(directory.to_string_lossy().as_ref().into());
+                }
+                let mut files = listed
                     .into_iter()
                     .flatten()
                     .filter_map(Result::ok)

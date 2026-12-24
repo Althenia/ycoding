@@ -8,6 +8,8 @@ use super::{
 use crate::{
     platform::git,
     resources::{config::Roots, tool_output_store},
+    skip,
+    telemetry::Purge,
 };
 use futures_util::FutureExt;
 use std::{
@@ -27,15 +29,16 @@ use ycoding_store::{
     backup::Status,
     model_incident,
     session::{
-        CLEANUP_BATCH, CLEANUP_ROWS, CLEANUP_SCAN_BUDGET, CleanupCursor, Projection, cleanup_batch,
-        cleanup_sessions, delete_expired_external_invocations_batch, delete_expired_facts,
-        delete_expired_quota_samples, has_cleanup_rows, has_expired_external_invocations,
-        has_expired_facts, has_expired_quota_samples,
+        CLEANUP_BATCH, CLEANUP_ROWS, CLEANUP_SCAN_BUDGET, CleanupCursor, CleanupSession,
+        Projection, SessionTable, cleanup_batch, delete_expired_external_invocations_batch,
+        delete_expired_facts, delete_expired_quota_samples, has_cleanup_rows,
+        has_expired_external_invocations, has_expired_facts, has_expired_quota_samples,
     },
 };
 
 const DAY_MS: i64 = 86_400_000;
 pub const INTERVAL_MS: u64 = 3_600_000;
+const STAGE: &str = "session cleanup";
 static OWNER: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
@@ -152,6 +155,7 @@ pub struct Cleanups {
     snapshot_references: data_housekeeping::ReferenceScanner,
     worktrees: data_housekeeping::Worktrees,
     pass_time: Duration,
+    stop: Option<see::sync::Receiver<bool>>,
 }
 impl Cleanups {
     pub fn new(
@@ -173,6 +177,7 @@ impl Cleanups {
             snapshot_references: data_housekeeping::ReferenceScanner::default(),
             worktrees: data_housekeeping::Worktrees::default(),
             pass_time: data_housekeeping::PASS_TIME,
+            stop: None,
         }
     }
     pub fn process(
@@ -339,22 +344,27 @@ impl Cleanups {
     }
     async fn purge_pending(&self) -> Result<(), Error> {
         let client = self.client.clone();
-        crate::exec::spawn_blocking(move || {
+        let handle = crate::exec::spawn_blocking(move || -> Result<_, Error> {
             let pending = client
                 .snapshot()?
                 .get::<analytics::DeliveryTable>(&[])?
                 .is_some_and(|state| state.purge_all || !state.purges.is_empty());
-            if pending {
-                client
-                    .analytics()
-                    .map_err(Error::Analytics)?
-                    .purge()
-                    .map_err(Error::Analytics)?;
-            }
-            Ok::<_, Error>(())
+            pending
+                .then(|| client.analytics().map_err(Error::Analytics))
+                .transpose()
         })
         .await
-        .map_err(Error::Worker)?
+        .map_err(Error::Worker)??;
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+        self.stop
+            .clone()
+            .map_or(Purge::Brief, Purge::Until)
+            .run(handle)
+            .await
+            .map_err(Error::Worker)?
+            .map_err(Error::Analytics)
     }
     pub async fn tool_outputs(&self) -> Result<usize, Error> {
         self.outputs
@@ -514,13 +524,15 @@ impl Cleanups {
             let client = self.client.clone();
             let (len, last, candidates) = crate::exec::spawn_blocking(move || {
                 let snapshot = client.snapshot()?;
-                let sessions = cleanup_sessions(&snapshot, cutoff, after.as_ref())?;
+                let sessions = readable_sessions(&snapshot, cutoff, after.as_ref())?;
                 let len = sessions.len();
                 let last = sessions.last().cloned();
                 let mut candidates = Vec::new();
                 for session in sessions {
-                    if has_cleanup_rows(&snapshot, &session, projection)? {
-                        candidates.push(session);
+                    match has_cleanup_rows(&snapshot, &session, projection) {
+                        Ok(true) => candidates.push(session),
+                        Ok(false) => {}
+                        Err(error) => unreadable(&session, error)?,
                     }
                 }
                 Ok::<_, ycoding_store::Error>((len, last, candidates))
@@ -543,7 +555,7 @@ impl Cleanups {
                     let initial = initial.clone();
                     let active = self.active.clone();
                     let target = session.clone();
-                    let (batch, next) = self
+                    let settled = self
                         .client
                         .submit_reclaim(move |tx| {
                             let mut exempt = initial;
@@ -560,7 +572,14 @@ impl Cleanups {
                             drop(snapshot);
                             Ok((batch, cursor))
                         })?
-                        .await?;
+                        .await;
+                    let (batch, next) = match settled {
+                        Ok(settled) => settled,
+                        Err(error) => {
+                            unreadable(session, error)?;
+                            break;
+                        }
+                    };
                     deleted += match projection {
                         Projection::Exclusions => batch.deleted.exclusions,
                         Projection::Files => batch.deleted.files,
@@ -601,6 +620,9 @@ impl Cleanups {
                     Kind::Snapshots => sweep.snapshots = count,
                     Kind::ComputerHistory => sweep.computer_history = count,
                 },
+                Err(Error::Store(error)) if !error.stops_start() => {
+                    skip::report(STAGE, kind.name(), skip::UNREADABLE);
+                }
                 Err(error) => {
                     eprintln!("Session maintenance {kind:?} failed: {error}");
                     sweep.failures.push((kind, error));
@@ -630,7 +652,50 @@ impl Cleanups {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+fn unreadable(
+    session: &CleanupSession,
+    error: ycoding_store::Error,
+) -> Result<(), ycoding_store::Error> {
+    if error.stops_start() {
+        return Err(error);
+    }
+    skip::report(
+        STAGE,
+        session.id.as_str().unwrap_or("unknown"),
+        skip::UNREADABLE,
+    );
+    Ok(())
+}
+
+fn readable_sessions(
+    snapshot: &ycoding_store::Snapshot,
+    cutoff: i64,
+    after: Option<&CleanupSession>,
+) -> Result<Vec<CleanupSession>, ycoding_store::Error> {
+    let mut candidates = Vec::new();
+    let mut key = None;
+    loop {
+        let page = skip::page::<SessionTable>(snapshot, key.as_deref(), CLEANUP_BATCH, STAGE)?;
+        candidates.extend(
+            page.records
+                .into_iter()
+                .filter(|row| row.time_updated < cutoff)
+                .map(|row| CleanupSession {
+                    updated: row.time_updated,
+                    id: row.id,
+                })
+                .filter(|candidate| after.is_none_or(|after| candidate > after)),
+        );
+        candidates.sort();
+        candidates.truncate(CLEANUP_BATCH);
+        let Some(next) = page.next else {
+            return Ok(candidates);
+        };
+        key = Some(next);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     ContextExclusions,
     FileChanges,
@@ -649,6 +714,25 @@ pub enum Kind {
     ComputerHistory,
 }
 impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::ContextExclusions => "context exclusions",
+            Self::FileChanges => "file changes",
+            Self::Usage => "usage",
+            Self::UsageFacts => "usage facts",
+            Self::QuotaSamples => "quota samples",
+            Self::Incidents => "incidents",
+            Self::ExternalInvocations => "external invocations",
+            Self::ToolOutputs => "tool outputs",
+            Self::HarnessComparisons => "harness comparisons",
+            Self::Tasks => "tasks",
+            Self::DecisionFollow => "decision follow",
+            Self::ShellOutputs => "shell outputs",
+            Self::Worktrees => "worktrees",
+            Self::Snapshots => "snapshots",
+            Self::ComputerHistory => "computer history",
+        }
+    }
     pub const ALL: [Self; 15] = [
         Self::ContextExclusions,
         Self::FileChanges,
@@ -709,26 +793,38 @@ impl Maintenance {
         let worker = crate::exec::spawn(async move {
             let _lease = lease;
             let sweep = cleanups.sweep().await;
+            let deferred = sweep
+                .failures
+                .iter()
+                .filter(|(_, error)| matches!(error, Error::Analytics(analytics::Error::Deadline)))
+                .map(|(kind, _)| *kind)
+                .collect::<Vec<_>>();
             if ready.send(sweep).is_err() {
                 return Ok(());
             }
             let mut tasks = crate::exec::JoinSet::new();
             for kind in Kind::ALL {
-                let cleanups = cleanups.clone();
+                let mut cleanups = cleanups.clone();
+                cleanups.stop = Some(stopped.clone());
                 let stopped = stopped.clone();
+                let mut due = deferred.contains(&kind);
                 tasks.spawn(async move {
                     loop {
                         if *stopped.borrow() || stopped.has_changed().is_err() {
                             return;
                         }
-                        futures_util::select_biased! {
-                            _ = stopped.changed().fuse() => return,
-                            () = cleanups.clock.sleep(INTERVAL_MS).fuse() => {},
+                        if !std::mem::take(&mut due) {
+                            futures_util::select_biased! {
+                                _ = stopped.changed().fuse() => return,
+                                () = cleanups.clock.sleep(INTERVAL_MS).fuse() => {},
+                            }
                         }
                         if *stopped.borrow() {
                             return;
                         }
-                        if let Err(error) = cleanups.run(kind).await {
+                        if let Err(error) = cleanups.run(kind).await
+                            && !*stopped.borrow()
+                        {
                             eprintln!("Session maintenance {kind:?} failed: {error}");
                         }
                     }

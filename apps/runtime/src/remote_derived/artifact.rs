@@ -1970,6 +1970,10 @@ fn match_session_path(
     } else {
         candidate
     };
+    let relative: PathBuf = relative
+        .components()
+        .skip_while(|part| matches!(part, Component::CurDir))
+        .collect();
     if relative.as_os_str().is_empty()
         || relative
             .components()
@@ -3177,6 +3181,29 @@ mod tests {
             assert!(list_for_test(context, Some(path), None, None, None, 100).is_err());
         }
         assert!(resolve_blocking(&owner, None, Some("task-path:ses_child:"), None).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opens_session_files_written_with_a_leading_dot_segment() {
+        let root = temp_root("leading-dot");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("release-note.md"), b"alpha").unwrap();
+        std::fs::write(workspace.join("x"), b"inside").unwrap();
+        std::fs::write(root.join("x"), b"outside").unwrap();
+        let ctx = make_context("ses_owner", workspace, root.join("tasks"), &[], &[]);
+
+        for (path, expected) in [("./release-note.md", "alpha"), ("././x", "inside")] {
+            let read = read_blocking(&ctx, path, None, None, None, 0, 64).unwrap();
+            assert_eq!(read.data, expected.as_bytes(), "{path}");
+        }
+        for path in ["./../x", "./"] {
+            assert!(
+                resolve_blocking(&ctx, Some(path), None, None).is_err(),
+                "{path}"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

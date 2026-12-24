@@ -9,6 +9,21 @@ mod harness_report;
 mod provider_mcp_stdio;
 mod resources_stdio;
 
+fn restore_launch_environment() {
+    let Ok(restore) = std::env::var("YCODING_LAUNCH_RESTORE") else {
+        return;
+    };
+    unsafe {
+        std::env::remove_var("YCODING_LAUNCH_RESTORE");
+        for entry in restore.split('\x1f') {
+            match entry.split_once('=') {
+                Some((name, value)) => std::env::set_var(name, value),
+                None => std::env::remove_var(entry),
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     #[cfg(unix)]
@@ -70,13 +85,14 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_OK)
         }
         Parsed::Run(config) => {
-            ycoding_core::ycoding_crash::install("runtime", &config.version, &config.channel);
             if config.mode == Mode::Stdio {
                 unsafe {
                     std::env::remove_var("YCODING_PASSWORD");
                     std::env::remove_var("YCODING_SERVER_PASSWORD");
                 }
+                restore_launch_environment();
             }
+            ycoding_core::ycoding_crash::install("runtime", &config.version, &config.channel);
             let runtime = match ycoding_core::exec::build_runtime() {
                 Ok(runtime) => runtime,
                 Err(error) => {
@@ -138,6 +154,19 @@ fn main() -> ExitCode {
             println!("{paths}");
             ExitCode::from(EXIT_OK)
         }
+        Parsed::Config {
+            directory,
+            operation,
+        } => match ycoding_runtime::launch::configure(&directory, operation) {
+            Ok((summary, code)) => {
+                println!("{summary}");
+                ExitCode::from(code)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(EXIT_FAILURE)
+            }
+        },
         Parsed::Compact(storage) => match ycoding_runtime::launch::compact_storage(&storage) {
             Ok(summary) => {
                 println!("{summary}");

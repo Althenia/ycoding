@@ -41,6 +41,8 @@ pub const EXIT_USAGE: u8 = 2;
 pub const USAGE: &str = "\
 Usage: ycoding-runtime [serve] [--hostname <host>] [--port <port>] [--service | --stdio] [--cors <origin>] [--meeting]
        ycoding-runtime compact
+       ycoding-runtime config update [--check]
+       ycoding-runtime config restore
        ycoding-runtime harness status
        ycoding-runtime harness restore
        ycoding-runtime harness report <paired-json-file>
@@ -86,6 +88,14 @@ pub struct LaunchConfig {
     pub storage: Storage,
     pub environment: BTreeMap<String, String>,
     pub startup_error_file: Option<PathBuf>,
+    pub repair: Option<Repair>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Repair {
+    pub builtin_settings: bool,
+    pub sign_ins: PathBuf,
+    pub scratch: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +125,8 @@ impl Storage {
 pub enum LaunchError {
     Usage(String),
     Message(String),
+    Owned,
+    Starting(String),
     Io(io::Error),
     Production(crate::Failure),
     CoreShutdown(crate::Failure),
@@ -125,29 +137,69 @@ pub enum LaunchError {
     },
 }
 
+impl LaunchError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Owned => "owned",
+            Self::Starting(_) => "starting",
+            Self::Shutdown { first, .. } => first.code(),
+            _ => "failed",
+        }
+    }
+
+    pub fn startup_report(&self) -> String {
+        format!("{}\t{}", self.code(), one_line(&self.to_string()))
+    }
+}
+
+pub(crate) fn one_line(text: &str) -> String {
+    text.split(['\r', '\n', '\t'])
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(600)
+        .collect()
+}
+
 impl fmt::Display for LaunchError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage(message) | Self::Message(message) => formatter.write_str(message),
+            Self::Usage(message) | Self::Message(message) | Self::Starting(message) => {
+                formatter.write_str(message)
+            }
+            Self::Owned => formatter.write_str(STORE_OWNED),
             Self::Io(error) => write!(formatter, "{error}"),
-            Self::Owner(_) => formatter.write_str("production owner shutdown failed"),
-            Self::Production(failure) => {
-                write!(
-                    formatter,
-                    "production composition failed: {}",
-                    production_stage(failure)
-                )?;
-                if let crate::Failure::ServiceUnavailable {
-                    service:
-                        crate::production::GLOBAL_CONFIGURATION | crate::production::TELEMETRY_PRUNING,
-                    message,
-                } = failure
-                {
-                    write!(formatter, ": {message}")?;
+            Self::Owner(report) => {
+                formatter.write_str("production owner shutdown failed")?;
+                for failure in &report.failures {
+                    match failure {
+                        crate::production::owner::OwnerFailure::Runtime(failure) => write!(
+                            formatter,
+                            ": {}",
+                            crate::production::shutdown_reason(failure)
+                        )?,
+                        crate::production::owner::OwnerFailure::Library(error) => {
+                            write!(formatter, ": library executor error {}", error.code)?
+                        }
+                        crate::production::owner::OwnerFailure::Join(reason) => {
+                            write!(formatter, ": {reason}")?
+                        }
+                    }
                 }
                 Ok(())
             }
-            Self::CoreShutdown(_) => formatter.write_str("production shutdown failed"),
+            Self::Production(crate::Failure::ServiceUnavailable { service, message }) => {
+                write!(formatter, "{service}: {message}")
+            }
+            Self::Production(failure) => {
+                write!(formatter, "{}: unavailable", production_stage(failure))
+            }
+            Self::CoreShutdown(failure) => write!(
+                formatter,
+                "production shutdown failed: {}",
+                crate::production::shutdown_reason(failure)
+            ),
             Self::Shutdown { first, later } => {
                 write!(formatter, "{first}")?;
                 for error in later {
@@ -240,6 +292,13 @@ impl From<io::Error> for LaunchError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigOperation {
+    Update,
+    Check,
+    Restore,
+}
+
 #[derive(Debug)]
 pub enum Parsed {
     Run(Box<LaunchConfig>),
@@ -247,6 +306,10 @@ pub enum Parsed {
     Version(String),
     Paths(String),
     Compact(Storage),
+    Config {
+        directory: PathBuf,
+        operation: ConfigOperation,
+    },
     HarnessReport(PathBuf),
     HarnessLessons {
         roots: Box<config::Roots>,
@@ -347,12 +410,33 @@ pub fn parse_launch(
     if compact && args.len() > 1 {
         return Err(LaunchError::Usage(format!("Unknown argument: {}", args[1])));
     }
-    let mut position =
-        if lessons.is_some() || adoption.is_some() || plugin_init.is_some() || compact {
-            args.len()
-        } else {
-            usize::from(args.first().is_some_and(|arg| arg == "serve"))
-        };
+    let configure = if args.first().is_some_and(|arg| arg == "config") {
+        match args[1..].iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] | ["-h" | "--help"] | ["update" | "restore", "-h" | "--help"] => {
+                return Ok(Parsed::Help);
+            }
+            ["update"] => Some(ConfigOperation::Update),
+            ["update", "--check"] => Some(ConfigOperation::Check),
+            ["restore"] => Some(ConfigOperation::Restore),
+            _ => {
+                return Err(LaunchError::Usage(
+                    "invalid config operation or arguments".into(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let mut position = if lessons.is_some()
+        || adoption.is_some()
+        || plugin_init.is_some()
+        || configure.is_some()
+        || compact
+    {
+        args.len()
+    } else {
+        usize::from(args.first().is_some_and(|arg| arg == "serve"))
+    };
     let mut hostname = None::<String>;
     let mut port = None::<u16>;
     let mut cors = Vec::new();
@@ -471,7 +555,12 @@ pub fn parse_launch(
         .unwrap_or_else(std::env::temp_dir);
     let mut roots = config::Roots::runtime(&home, &temp, &environment).map_err(message)?;
     roots.apply_channel(&channel, &environment);
-    if !paths && lessons.is_none() {
+    let repair_settings = env("YCODING_REPAIR_SETTINGS").filter(|value| !value.is_empty());
+    if !paths
+        && lessons.is_none()
+        && configure != Some(ConfigOperation::Check)
+        && repair_settings.is_none()
+    {
         roots
             .migrate_legacy(&channel, &environment)
             .map_err(message)?;
@@ -497,6 +586,40 @@ pub fn parse_launch(
             after: PathBuf::from(after),
         });
     }
+    if let Some(operation) = configure {
+        return Ok(Parsed::Config {
+            directory: roots.config,
+            operation,
+        });
+    }
+    let repair = match repair_settings.as_deref() {
+        None => None,
+        Some(settings @ ("user" | "builtin")) => {
+            if mode == Mode::Service || database.as_deref() != Some(":memory:") {
+                return Err(LaunchError::Message(
+                    "YCODING_REPAIR_SETTINGS needs a private runtime with YCODING_DB=:memory:"
+                        .into(),
+                ));
+            }
+            let repair = Repair {
+                builtin_settings: settings == "builtin",
+                sign_ins: roots.data.clone(),
+                scratch: roots.tmp.join(format!("repair-{}", source_epoch()?)),
+            };
+            roots.data = repair.scratch.join("data");
+            roots.state = repair.scratch.join("state");
+            roots.log = repair.scratch.join("log");
+            if repair.builtin_settings {
+                roots.config = repair.scratch.join("config");
+            }
+            Some(repair)
+        }
+        Some(_) => {
+            return Err(LaunchError::Message(
+                "YCODING_REPAIR_SETTINGS must be user or builtin".into(),
+            ));
+        }
+    };
     let config_dir = roots.config.clone();
     let state_dir = roots.state.clone();
     if compact {
@@ -574,12 +697,19 @@ pub fn parse_launch(
         password,
         password_generated,
         version,
-        storage: select_storage(
-            &channel,
-            &roots,
-            database.as_deref(),
-            env("YCODING_DISABLE_CHANNEL_DB").is_some_and(|value| value == "1" || value == "true"),
-        )?,
+        storage: match &repair {
+            Some(repair) => Storage::Memory {
+                analytics: repair.scratch.join("analytics"),
+            },
+            None => select_storage(
+                &channel,
+                &roots,
+                database.as_deref(),
+                env("YCODING_DISABLE_CHANNEL_DB")
+                    .is_some_and(|value| value == "1" || value == "true"),
+            )?,
+        },
+        repair,
         channel,
         config_dir,
         state_dir,
@@ -589,6 +719,80 @@ pub fn parse_launch(
             .filter(|value| !value.is_empty())
             .map(PathBuf::from),
     })))
+}
+
+pub fn configure(
+    directory: &std::path::Path,
+    operation: ConfigOperation,
+) -> Result<(String, u8), LaunchError> {
+    use ycoding_core::resources::config::shipped::{self, Action};
+
+    let check = operation == ConfigOperation::Check;
+    let report = match operation {
+        ConfigOperation::Restore => shipped::restore(directory),
+        ConfigOperation::Update | ConfigOperation::Check => shipped::update(directory, check),
+    }
+    .map_err(message)?;
+    let mut lines = report
+        .changes
+        .iter()
+        .map(|(action, path)| match action {
+            Action::Added => format!("added     {path}"),
+            Action::Updated => format!("updated   {path}"),
+            Action::Restored => format!("restored  {path}"),
+            Action::Removed => format!("removed   {path}"),
+            Action::Kept(reason) => format!("kept      {path} ({reason})"),
+        })
+        .collect::<Vec<_>>();
+    let count = |matches: fn(&Action) -> bool| {
+        report
+            .changes
+            .iter()
+            .filter(|(action, _)| matches(action))
+            .count()
+    };
+    let kept = count(|action| matches!(action, Action::Kept(_)));
+    let changed = report.changes.len() - kept;
+    let directory = directory.display();
+    if operation == ConfigOperation::Restore {
+        let restored = count(|action| matches!(action, Action::Restored));
+        let removed = count(|action| matches!(action, Action::Removed));
+        let backup = report.backup.as_deref().unwrap_or(std::path::Path::new(""));
+        lines.push(if changed == 0 {
+            format!("Already restored from {}", backup.display())
+        } else {
+            format!(
+                "{restored} restored, {removed} removed, {kept} kept from {}",
+                backup.display()
+            )
+        });
+        if let Some(edits) = &report.saved_edits {
+            lines.push(format!(
+                "Your edited files were saved in {}",
+                edits.display()
+            ));
+        }
+        return Ok((lines.join("\n"), EXIT_OK));
+    }
+    if changed == 0 {
+        lines.push(format!("Already up to date: {directory}"));
+        return Ok((lines.join("\n"), EXIT_OK));
+    }
+    let added = count(|action| matches!(action, Action::Added));
+    let updated = count(|action| matches!(action, Action::Updated));
+    lines.push(format!(
+        "{added} added, {updated} updated, {kept} kept, {} current in {directory}",
+        report.current
+    ));
+    if check {
+        lines.push("Nothing was written. Apply with: ycoding config update".into());
+        return Ok((lines.join("\n"), EXIT_FAILURE));
+    }
+    if let Some(backup) = &report.backup {
+        lines.push(format!("Previous files: {}", backup.display()));
+        lines.push("Undo with: ycoding config restore".into());
+    }
+    Ok((lines.join("\n"), EXIT_OK))
 }
 
 pub fn compact_storage(storage: &Storage) -> Result<String, LaunchError> {
@@ -655,6 +859,10 @@ async fn build_services(
     identity: Identity,
     ready: Option<see::sync::Receiver<bool>>,
 ) -> Result<Services, LaunchError> {
+    let builtin_settings = config
+        .repair
+        .as_ref()
+        .is_some_and(|repair| repair.builtin_settings);
     let mut core = crate::Core::production_with_recovery(
         owner,
         client,
@@ -666,14 +874,23 @@ async fn build_services(
                     std::env::current_dir()?
                 },
                 roots: config.roots.clone(),
-                project: !truthy(
-                    config
-                        .environment
-                        .get("YCODING_CONFIG_PROJECT_DISABLE")
-                        .or_else(|| config.environment.get("YCODING_DISABLE_PROJECT_CONFIG")),
-                ),
-                file: config.environment.get("YCODING_CONFIG").map(PathBuf::from),
-                content: config.environment.get("YCODING_CONFIG_CONTENT").cloned(),
+                project: !builtin_settings
+                    && !truthy(
+                        config
+                            .environment
+                            .get("YCODING_CONFIG_PROJECT_DISABLE")
+                            .or_else(|| config.environment.get("YCODING_DISABLE_PROJECT_CONFIG")),
+                    ),
+                file: config
+                    .environment
+                    .get("YCODING_CONFIG")
+                    .filter(|_| !builtin_settings)
+                    .map(PathBuf::from),
+                content: config
+                    .environment
+                    .get("YCODING_CONFIG_CONTENT")
+                    .filter(|_| !builtin_settings)
+                    .cloned(),
                 env: production_environment(config, std::env::vars()),
             },
             catalog: models_dev::Options {
@@ -702,11 +919,13 @@ async fn build_services(
             bundled_models_raw: Some(BUNDLED_MODELS),
             roots_initialized: true,
             operational_version: Some(config.version.clone()),
+            sign_ins: config.repair.as_ref().map(|repair| repair.sign_ins.clone()),
         },
     )
     .await
     .map_err(LaunchError::Production)?;
     core.launch_mode = config.mode;
+    core.repair = config.repair.is_some();
     Ok(Services {
         identity,
         auth: LocalAuth::with_password(config.password.clone()),
@@ -791,6 +1010,11 @@ pub fn default_service_port(channel: &str) -> u16 {
 
 pub fn record_startup_error(config: &LaunchConfig, error: &LaunchError) {
     if config.mode != Mode::Service {
+        if let Some(file) = &config.startup_error_file
+            && !file.exists()
+        {
+            let _ = write_private(file, error.startup_report().as_bytes());
+        }
         return;
     }
     if let Some(file) = &config.startup_error_file {
@@ -809,7 +1033,7 @@ pub fn record_startup_error(config: &LaunchConfig, error: &LaunchError) {
         {
             return;
         }
-        let _ = write_private(file, error.to_string().as_bytes());
+        let _ = write_private(file, error.startup_report().as_bytes());
     }
 }
 
@@ -886,7 +1110,7 @@ fn run_started(
         && !lease_held(&service_lease_path(&config))
     {
         if let Some(file) = &config.startup_error_file {
-            write_private(file, STORE_OWNED.as_bytes())?;
+            write_private(file, LaunchError::Owned.startup_report().as_bytes())?;
         }
         return Ok(());
     }
@@ -926,15 +1150,16 @@ fn run_bootstrap(
             BootFailure::Retained(error),
         ));
     }
-    let _analytics = MemoryAnalytics(match &config.storage {
-        Storage::Memory { analytics } => Some(analytics.clone()),
-        Storage::File(_) => None,
+    let _scratch = Scratch(match (&config.repair, &config.storage) {
+        (Some(repair), _) => Some(repair.scratch.clone()),
+        (None, Storage::Memory { analytics }) => Some(analytics.clone()),
+        (None, Storage::File(_)) => None,
     });
-    if let Err(error) = config.roots.initialize() {
+    if let Err(error) = initialize_roots(config) {
         return runtime.block_on(boot_failure(
             config,
             managed.as_mut(),
-            BootFailure::Retained(message(error)),
+            BootFailure::Retained(error),
         ));
     }
     let lease = match &config.storage {
@@ -963,7 +1188,7 @@ fn run_bootstrap(
             Err(std::fs::TryLockError::WouldBlock) if managed.is_some() => {
                 return match managed.as_mut() {
                     Some(managed) => {
-                        let recorded = managed.record_failure(config, &message(STORE_OWNED));
+                        let recorded = managed.record_failure(config, &LaunchError::Owned);
                         let closed = runtime.block_on(managed.close_http());
                         launch_results([recorded, closed])
                     }
@@ -972,7 +1197,7 @@ fn run_bootstrap(
             }
             Err(error) => {
                 let error = match error {
-                    std::fs::TryLockError::WouldBlock => message(STORE_OWNED),
+                    std::fs::TryLockError::WouldBlock => LaunchError::Owned,
                     error => message(error),
                 };
                 return runtime.block_on(boot_failure(
@@ -1367,7 +1592,7 @@ impl ManagedLaunch {
             Ok(Ok(false)) => return Ok(None),
             Ok(Err(error)) => return Err(error),
             Err(_) if retiring => {
-                return Err(LaunchError::Message(format!(
+                return Err(LaunchError::Starting(format!(
                     "The previous managed service did not release ownership within {} seconds",
                     retirement.as_secs()
                 )));
@@ -1486,7 +1711,7 @@ impl ManagedLaunch {
         if self.registration.owns()
             && let Some(file) = &config.startup_error_file
         {
-            write_private(file, error.to_string().as_bytes())?;
+            write_private(file, error.startup_report().as_bytes())?;
         }
         Ok(())
     }
@@ -2390,6 +2615,28 @@ impl HostedStore {
     }
 }
 
+fn initialize_roots(config: &LaunchConfig) -> Result<(), LaunchError> {
+    let roots = &config.roots;
+    if config.repair.is_none() {
+        return roots.initialize().map_err(message);
+    }
+    for directory in [
+        &roots.data,
+        &roots.state,
+        &roots.log,
+        &roots.cache,
+        &roots.config,
+        &roots.tmp,
+    ] {
+        std::fs::create_dir_all(directory)?;
+    }
+    Ok(())
+}
+
+fn store_refusal(error: &ycoding_core::ycoding_store::Error) -> LaunchError {
+    LaunchError::Message(format!("Session store: {}", error.startup_guidance()))
+}
+
 fn prepare_store(config: &LaunchConfig) -> Result<bool, BootFailure> {
     let Storage::File(storage) = &config.storage else {
         return Ok(false);
@@ -2403,7 +2650,7 @@ fn prepare_store(config: &LaunchConfig) -> Result<bool, BootFailure> {
         )
         .map_err(|error| {
             tracing::error!(%error, "Store upgrade failed");
-            BootFailure::Refused(message(error.startup_guidance()))
+            BootFailure::Refused(store_refusal(&error))
         })?;
     }
     Ok(existing)
@@ -2541,15 +2788,15 @@ fn open_store(config: &LaunchConfig, existing: bool) -> Result<Store, BootFailur
     if existing {
         return Store::open(&storage.file, Options::core(), catalog).map_err(|error| {
             tracing::error!(%error, "Store open failed");
-            BootFailure::Refused(message(error.startup_guidance()))
+            BootFailure::Refused(store_refusal(&error))
         });
     }
     let store = Store::initialize(&storage.file, Options::core(), catalog, metadata()?).map_err(
         |error| match error {
             ycoding_core::ycoding_store::Error::Rejected(_) => {
-                BootFailure::Refused(message(error.startup_guidance()))
+                BootFailure::Refused(store_refusal(&error))
             }
-            _ => BootFailure::Retained(message(error.startup_guidance())),
+            _ => BootFailure::Retained(store_refusal(&error)),
         },
     )?;
     #[cfg(unix)]
@@ -2567,9 +2814,9 @@ fn open_store(config: &LaunchConfig, existing: bool) -> Result<Store, BootFailur
     Ok(store)
 }
 
-struct MemoryAnalytics(Option<PathBuf>);
+struct Scratch(Option<PathBuf>);
 
-impl Drop for MemoryAnalytics {
+impl Drop for Scratch {
     fn drop(&mut self) {
         let Some(directory) = self.0.take() else {
             return;
@@ -2577,7 +2824,7 @@ impl Drop for MemoryAnalytics {
         if let Err(error) = std::fs::remove_dir_all(&directory)
             && error.kind() != io::ErrorKind::NotFound
         {
-            tracing::error!(%error, "Disposable analytics cleanup failed");
+            tracing::error!(%error, "Disposable runtime files could not be removed");
         }
     }
 }
@@ -2842,12 +3089,12 @@ mod frontend_launch_tests {
         );
         assert_eq!(
             LaunchError::Production(failure).to_string(),
-            "production composition failed: shell ledger"
+            "shell ledger: unavailable"
         );
         let failure = crate::Failure::Unavailable("synthetic private contents unavailable".into());
         assert_eq!(
             LaunchError::Production(failure).to_string(),
-            "production composition failed: production"
+            "production: unavailable"
         );
         let failure = crate::production::bootstrap_failure(
             crate::Failure::ServiceUnavailable {
@@ -2860,7 +3107,7 @@ mod frontend_launch_tests {
         );
         assert_eq!(
             LaunchError::Production(failure).to_string(),
-            "production composition failed: telemetry pruning: storage request queue full"
+            "telemetry pruning: storage request queue full"
         );
     }
 
@@ -2882,7 +3129,17 @@ mod frontend_launch_tests {
         assert_eq!(first.to_string(), "first host failure");
         assert!(matches!(&later[0], LaunchError::Owner(actual) if actual == &report));
         assert_eq!(later[1].to_string(), "last host failure");
-        assert_eq!(later[0].to_string(), "production owner shutdown failed");
+        assert_eq!(
+            later[0].to_string(),
+            "production owner shutdown failed: library executor error -32603"
+        );
+        let stopped = LaunchError::CoreShutdown(crate::Failure::Unavailable(
+            "analytics maintainer did not stop in time".into(),
+        ));
+        assert_eq!(
+            stopped.to_string(),
+            "production shutdown failed: analytics maintainer did not stop in time"
+        );
     }
 
     #[test]

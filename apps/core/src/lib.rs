@@ -24,6 +24,7 @@ pub mod regexp;
 pub mod remote;
 pub mod resources;
 pub mod session;
+pub mod skip;
 pub mod telemetry;
 pub mod tools;
 pub mod usage_dashboard;

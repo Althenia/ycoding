@@ -17,6 +17,7 @@ use std::time::Instant;
 struct Facts;
 struct Consent;
 static FAIL_ID: AtomicU64 = AtomicU64::new(0);
+static UNREADABLE_ID: AtomicU64 = AtomicU64::new(0);
 static SOURCE_ROWS: AtomicU64 = AtomicU64::new(0);
 static SERIAL: Mutex<()> = Mutex::new(());
 static PAGE_BARRIER: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> =
@@ -74,6 +75,9 @@ fn normalized(row: (u64, i64)) -> SourceRow {
 }
 fn load(snapshot: &Snapshot, identity: &[u8]) -> Result<Option<SourceRow>, crate::Error> {
     if identity == FAIL_ID.load(Ordering::Acquire).to_be_bytes() {
+        return Err(crate::Error::QueueFull);
+    }
+    if identity == UNREADABLE_ID.load(Ordering::Acquire).to_be_bytes() {
         return Err(crate::Error::Rejected(
             "injected normalized-source decode failure",
         ));
@@ -224,6 +228,39 @@ fn update(
 }
 
 #[test]
+fn a_record_that_cannot_be_decoded_keeps_its_old_row_while_the_batch_and_checkpoint_move_on() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (_root, store, mut worker) = setup();
+    put(&store, 1, 10);
+    worker
+        .rebuild(&Cancellation::default(), Instant::now() + REPORT_DEADLINE)
+        .unwrap();
+    put(&store, 1, 20);
+    put(&store, 2, 30);
+    let snapshot = store.snapshot().unwrap();
+    let state = snapshot.get::<DeliveryTable>(&[]).unwrap().unwrap();
+    let intents = snapshot
+        .scan::<IntentTable>(Bound::Unbounded, Bound::Unbounded, BATCH_SIZE)
+        .unwrap();
+    UNREADABLE_ID.store(1, Ordering::Release);
+    let applied = update(&mut worker, &store, &intents, &state);
+    UNREADABLE_ID.store(0, Ordering::Release);
+    applied.unwrap();
+    let connection = worker.connection.as_ref().unwrap();
+    assert_eq!(checkpoint(connection).unwrap().order, state.order);
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*), sum(amount)::BIGINT FROM test_metrics",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            )
+            .unwrap(),
+        (2, 40)
+    );
+}
+
+#[test]
 fn native_rows_and_checkpoint_rollback_together_then_lost_ack_reconciles_on_reopen() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let (_root, store, mut worker) = setup();
@@ -244,10 +281,7 @@ fn native_rows_and_checkpoint_rollback_together_then_lost_ack_reconciles_on_reop
     FAIL_ID.store(2, Ordering::Release);
     let failed = update(&mut worker, &store, &intents, &state);
     FAIL_ID.store(0, Ordering::Release);
-    assert!(matches!(
-        failed,
-        Err(Error::Store(crate::Error::Rejected(_)))
-    ));
+    assert!(matches!(failed, Err(Error::Store(crate::Error::QueueFull))));
     let connection = worker.connection.as_ref().unwrap();
     assert_eq!(checkpoint(connection).unwrap().order, prior);
     assert_eq!(

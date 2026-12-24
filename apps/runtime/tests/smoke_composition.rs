@@ -91,10 +91,12 @@ async fn cold_start(host: &production_owner::Host) {
 }
 
 #[test]
-fn composition_failure_diagnostics_preserve_the_stdio_protocol() {
+fn start_failure_diagnostics_preserve_the_stdio_protocol() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("smoke-diagnostics-{}", std::process::id()));
+    let database = root.join("invalid-store");
     std::fs::create_dir_all(root.join("home")).unwrap();
+    std::fs::create_dir_all(&database).unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ycoding-runtime"))
         .args(["--stdio", "--port", "0"])
         .current_dir(&root)
@@ -105,13 +107,7 @@ fn composition_failure_diagnostics_preserve_the_stdio_protocol() {
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env("XDG_STATE_HOME", root.join("state"))
         .env("YCODING_CONFIG_PROJECT_DISABLE", "1")
-        .env(
-            "YCODING_CONFIG_CONTENT",
-            format!(
-                "{{\"model\":\"{{file:{}}}\"}}",
-                root.join("missing-model.txt").display()
-            ),
-        )
+        .env("YCODING_DB", &database)
         .env("YCODING_DISABLE_MODELS_FETCH", "1")
         .output()
         .unwrap();
@@ -119,15 +115,10 @@ fn composition_failure_diagnostics_preserve_the_stdio_protocol() {
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
     let diagnostic = String::from_utf8(output.stderr).unwrap();
     assert!(
-        diagnostic.contains("production composition failed"),
-        "{diagnostic}"
-    );
-    assert!(
-        diagnostic.contains(
-            "production composition diagnostic: stage=global configuration; category=unavailable"
-        ),
+        diagnostic.contains("YCODING_DB: the target is not a regular file; nothing was changed"),
         "{diagnostic}"
     );
     assert!(!diagnostic.contains(&root.display().to_string()));
+    assert!(database.is_dir());
     std::fs::remove_dir_all(root).unwrap();
 }

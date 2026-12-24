@@ -4,6 +4,20 @@ use ycoding_client::{Client, Domain, JsonValue, Scope, from_json, to_json};
 
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(8);
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_READ_LIMIT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn read_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = TEST_READ_LIMIT.get() {
+        return limit;
+    }
+    READ_TIMEOUT
+}
+
 pub(crate) fn encode(value: Value) -> Domain {
     fn convert(value: Value) -> JsonValue {
         match value {
@@ -24,6 +38,78 @@ pub(crate) fn encode(value: Value) -> Domain {
         }
     }
     from_json(convert(value))
+}
+
+#[derive(Default)]
+pub(crate) struct Backoff {
+    failures: u32,
+    at: Option<std::time::Instant>,
+}
+
+impl Backoff {
+    pub fn failed(&mut self, now: std::time::Instant) {
+        self.failures = self.failures.saturating_add(1);
+        let seconds = (1 << self.failures.min(5)).min(30);
+        self.at = Some(now + std::time::Duration::from_secs(seconds));
+    }
+
+    pub fn succeeded(&mut self) {
+        self.failures = 0;
+        self.at = None;
+    }
+
+    pub fn at(&self) -> Option<std::time::Instant> {
+        self.at
+    }
+
+    pub fn take_due(&mut self, now: std::time::Instant) -> bool {
+        self.at.take_if(|at| *at <= now).is_some()
+    }
+}
+
+pub(crate) async fn logged<T>(
+    operation: &str,
+    read: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let started = std::time::Instant::now();
+    let result = read.await;
+    if let Err(error) = &result {
+        log_refresh_failure(operation, started.elapsed(), error);
+    }
+    result
+}
+
+fn log_refresh_failure(operation: &str, elapsed: std::time::Duration, error: &io::Error) {
+    use std::io::Write as _;
+    let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let channel = option_env!("YCODING_CHANNEL")
+        .filter(|channel| !channel.is_empty())
+        .unwrap_or("latest");
+    let Some(directory) = ycoding_crash::log_directory(
+        channel,
+        variable("XDG_DATA_HOME").as_deref(),
+        variable("HOME")
+            .or_else(|| variable("USERPROFILE"))
+            .as_deref(),
+    ) else {
+        return;
+    };
+    if ycoding_crash::ensure_private_directory(&directory).is_err() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(directory.join("tui.log"))
+    {
+        let _ = writeln!(
+            file,
+            "{} refresh failed operation={operation} duration_ms={} error={}",
+            ycoding_crash::timestamp(std::time::SystemTime::now()),
+            elapsed.as_millis(),
+            crate::terminal::safe(&error.to_string()),
+        );
+    }
 }
 
 pub(crate) fn rows(reply: &Value) -> impl Iterator<Item = &Value> {
@@ -77,7 +163,7 @@ pub(crate) async fn read_domain(
     scope: Scope,
     request: Domain,
 ) -> io::Result<Domain> {
-    compio::time::timeout(READ_TIMEOUT, client.call(operation, scope, request))
+    compio::time::timeout(read_limit(), client.call(operation, scope, request))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{operation} timed out")))?
         .map_err(|error| read_error(operation, error))

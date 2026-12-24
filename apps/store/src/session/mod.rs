@@ -5,6 +5,7 @@ pub mod collection;
 pub mod diagnostics;
 mod operations;
 pub mod prepared;
+pub(crate) mod shorten;
 mod tables;
 pub mod transcript;
 pub use cleanup::*;

@@ -1,6 +1,7 @@
 use crate::{
     exec::CancellationToken,
     platform::{filesystem, git, worktree},
+    skip,
 };
 use std::{
     cell::Cell,
@@ -22,6 +23,7 @@ use ycoding_store::{
 };
 
 const PAGE: usize = 64;
+const STAGE: &str = "session housekeeping";
 const TASKS_LIMIT: usize = 32;
 const DECISION_FOLLOW_LIMIT: usize = 128;
 const SHELL_OUTPUTS_LIMIT: usize = 256;
@@ -301,12 +303,20 @@ fn session_orders(
 ) -> io::Result<Option<Arc<super::index::OrdersPartition>>> {
     let index = super::index::SessionIndex::for_client(client);
     let reader = index.clone();
-    client
-        .submit_background(move |_| Ok(reader.snapshot()?.orders.clone()))
+    let read = client
+        .submit_background(move |tx| {
+            let indexed = reader.snapshot()?;
+            let complete = tx.table_len::<SessionTable>()? == indexed.len() as u64;
+            Ok(complete.then(|| indexed.orders.clone()))
+        })
         .map_err(io::Error::other)?
         .wait_timeout(pass.deadline.saturating_duration_since(Instant::now()))
         .transpose()
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    if matches!(read, Some(None)) {
+        skip::report(STAGE, "session", skip::UNREADABLE);
+    }
+    Ok(read.flatten())
 }
 
 enum Reference {
@@ -488,7 +498,7 @@ impl TableCursor {
             let page = client
                 .snapshot()
                 .map_err(io::Error::other)?
-                .scan::<T>(
+                .scan_each::<T>(
                     self.after
                         .as_deref()
                         .map_or(Bound::Unbounded, Bound::Excluded),
@@ -496,11 +506,15 @@ impl TableCursor {
                     limit,
                 )
                 .map_err(io::Error::other)?;
-            for row in &page {
+            for (key, row) in &page {
+                let Ok(row) = row else {
+                    skip::report(STAGE, &skip::item(key), skip::UNREADABLE);
+                    return Ok(false);
+                };
                 if !record(row)? {
                     return Ok(false);
                 }
-                self.after = Some(T::primary_key(row));
+                self.after = Some(key.clone());
             }
             if page.len() < limit {
                 self.complete = true;
@@ -671,12 +685,14 @@ impl ReferenceScanner {
 
 fn exists<T: TableSpec>(client: &Client, id: &str) -> io::Result<bool> {
     let key = tuple_key(&[KeyPart::String(&id.into())]);
-    Ok(client
-        .snapshot()
-        .map_err(io::Error::other)?
-        .get::<T>(&key)
-        .map_err(io::Error::other)?
-        .is_some())
+    match client.snapshot().map_err(io::Error::other)?.get::<T>(&key) {
+        Ok(record) => Ok(record.is_some()),
+        Err(error) if error.stops_start() => Err(io::Error::other(error)),
+        Err(_) => {
+            skip::report(STAGE, id, skip::UNREADABLE);
+            Ok(true)
+        }
+    }
 }
 
 fn live_session(client: &Client, active: &[session::Id], id: &str) -> io::Result<bool> {

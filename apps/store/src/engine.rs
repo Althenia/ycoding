@@ -2701,6 +2701,68 @@ impl Write<'_> {
         result
     }
 
+    #[allow(clippy::type_complexity)]
+    pub fn index_range_each<T: TableSpec>(
+        &mut self,
+        name: &str,
+        query: IndexQuery<'_>,
+    ) -> Result<Vec<(IndexCursor, Result<T::Record, Error>)>, Error> {
+        self.work(1)?;
+        let result: Result<Vec<_>, Error> = (|| {
+            self.catalog.require::<T>()?;
+            let index = index_definition::<T>(self.catalog, name)?;
+            let limit = query.limit.min(self.remaining_work + 1);
+            let mut found = Vec::new();
+            if let Some((lower, upper)) = index_range_bounds(index, &query) {
+                let records = self.transaction.open_table(definition(T::NAME))?;
+                let table = self.transaction.open_table(definition(index.name))?;
+                let mut range = table.range((
+                    lower.as_ref().map(Vec::as_slice),
+                    upper.as_ref().map(Vec::as_slice),
+                ))?;
+                while found.len() < limit {
+                    let Some(entry) = (match query.order {
+                        IndexOrder::Ascending => range.next(),
+                        IndexOrder::Descending => range.next_back(),
+                    }) else {
+                        break;
+                    };
+                    let (storage_key, primary) = entry?;
+                    let cursor = index_cursor(index, storage_key.value(), primary.value())?;
+                    let value = records
+                        .get(primary.value())?
+                        .map(|value| value.value().to_vec());
+                    found.push((cursor, value));
+                }
+            }
+            self.work(found.len())?;
+            found
+                .into_iter()
+                .map(|(cursor, value)| {
+                    let record =
+                        indexed_record::<T>(index, &cursor, value.as_deref()).and_then(|record| {
+                            tool_result::read::<T>(self.catalog, record, |key| {
+                                self.catalog.require::<crate::resources::KvTable>()?;
+                                self.transaction
+                                    .open_table(definition(crate::resources::KvTable::NAME))?
+                                    .get(key)?
+                                    .map(|value| {
+                                        decode_record::<crate::resources::KvTable>(
+                                            key,
+                                            value.value(),
+                                        )
+                                    })
+                                    .transpose()
+                            })
+                        });
+                    Ok((cursor, one_item(record)?))
+                })
+                .collect()
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
     pub fn reject(&mut self, error: Error) -> Error {
         self.failed = true;
         if self.rejection.is_none() {
@@ -2765,6 +2827,34 @@ impl Write<'_> {
         self.failed |= result.is_err();
         result
     }
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scan_each<T: TableSpec>(
+        &mut self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Result<T::Record, Error>)>, Error> {
+        self.work(1)?;
+        let result = (|| {
+            self.catalog.require::<T>()?;
+            let rows = self
+                .transaction
+                .open_table(definition(T::NAME))?
+                .range((lower, upper))?
+                .take(limit.min(self.remaining_work + 1))
+                .map(|entry| {
+                    let (key, value) = entry?;
+                    let record = decode_record::<T>(key.value(), value.value())
+                        .and_then(|record| self.materialize::<T>(record));
+                    Ok((key.value().to_vec(), one_item(record)?))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            self.work(rows.len())?;
+            Ok(rows)
+        })();
+        self.failed |= result.is_err();
+        result
+    }
     pub fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error> {
         self.work(1)?;
         let result = (|| {
@@ -2773,6 +2863,29 @@ impl Write<'_> {
             table
                 .get(key)?
                 .map(|value| self.materialize::<T>(decode_record::<T>(key, value.value())?))
+                .transpose()
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn get_each<T: TableSpec>(
+        &mut self,
+        key: &[u8],
+    ) -> Result<Option<Result<T::Record, Error>>, Error> {
+        self.work(1)?;
+        let result = (|| {
+            self.catalog.require::<T>()?;
+            let table = self.transaction.open_table(definition(T::NAME))?;
+            table
+                .get(key)?
+                .map(|value| {
+                    one_item(
+                        decode_record::<T>(key, value.value())
+                            .and_then(|record| self.materialize::<T>(record)),
+                    )
+                })
                 .transpose()
         })();
         self.failed |= result.is_err();
@@ -3058,6 +3171,26 @@ pub(crate) fn index_storage_key(index: &IndexDefinition, key: &[u8], primary: &[
         return key.to_vec();
     }
     tuple_key(&[KeyPart::Bytes(key), KeyPart::Bytes(primary)])
+}
+
+fn indexed_record<T: TableSpec>(
+    index: &IndexDefinition,
+    cursor: &IndexCursor,
+    value: Option<&[u8]>,
+) -> Result<T::Record, Error> {
+    let value = value.ok_or(Error::Incompatible("dangling index entry"))?;
+    let record = decode_record::<T>(&cursor.primary_key, value)?;
+    if T::index_key(index, &record)?.as_deref() != Some(&cursor.logical_key[..]) {
+        return Err(Error::Incompatible("stale or inconsistent index entry"));
+    }
+    Ok(record)
+}
+
+fn one_item<R>(record: Result<R, Error>) -> Result<Result<R, Error>, Error> {
+    match record {
+        Err(error) if error.stops_start() => Err(error),
+        record => Ok(record),
+    }
 }
 
 fn decode_record<T: TableSpec>(key: &[u8], bytes: &[u8]) -> Result<T::Record, Error> {
@@ -3444,6 +3577,84 @@ impl Snapshot {
             self.materialize::<T>(decode_record::<T>(key.value(), value.value())?, budget)
         })
         .collect()
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn scan_each<T: TableSpec>(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Result<T::Record, Error>)>, Error> {
+        self.track::<T>();
+        self.catalog.require::<T>()?;
+        let budget = self.budget.as_deref();
+        let table = self.read.open_table(definition(T::NAME))?;
+        let mut range = table.range((lower, upper))?;
+        let mut rows = Vec::new();
+        while rows.len() < limit {
+            if let Some(budget) = budget {
+                budget.reserve()?;
+            }
+            let Some(entry) = range.next() else { break };
+            let (key, value) = entry?;
+            if let Some(budget) = budget {
+                budget.observe(T::NAME);
+            }
+            let record = decode_record::<T>(key.value(), value.value())
+                .and_then(|record| self.materialize::<T>(record, budget));
+            rows.push((key.value().to_vec(), one_item(record)?));
+        }
+        Ok(rows)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn index_range_each<T: TableSpec>(
+        &self,
+        name: &str,
+        query: IndexQuery<'_>,
+    ) -> Result<Vec<(IndexCursor, Result<T::Record, Error>)>, Error> {
+        self.track::<T>();
+        self.catalog.require::<T>()?;
+        let index = index_definition::<T>(self.catalog, name)?;
+        let budget = self.budget.as_deref();
+        let records = self.read.open_table(definition(T::NAME))?;
+        let table = self.read.open_table(definition(index.name))?;
+        let Some((lower, upper)) = index_range_bounds(index, &query) else {
+            return Ok(Vec::new());
+        };
+        let mut range = table.range((
+            lower.as_ref().map(Vec::as_slice),
+            upper.as_ref().map(Vec::as_slice),
+        ))?;
+        let mut rows = Vec::new();
+        while rows.len() < query.limit {
+            if let Some(budget) = budget {
+                budget.reserve()?;
+            }
+            let Some(entry) = (match query.order {
+                IndexOrder::Ascending => range.next(),
+                IndexOrder::Descending => range.next_back(),
+            }) else {
+                break;
+            };
+            let (storage_key, primary) = entry?;
+            if let Some(budget) = budget {
+                budget.observe(index.name);
+                budget.reserve()?;
+            }
+            let cursor = index_cursor(index, storage_key.value(), primary.value())?;
+            let value = records.get(primary.value())?;
+            if value.is_some()
+                && let Some(budget) = budget
+            {
+                budget.observe(T::NAME);
+            }
+            let record = indexed_record::<T>(index, &cursor, value.as_ref().map(|v| v.value()))
+                .and_then(|record| self.materialize::<T>(record, budget));
+            rows.push((cursor, one_item(record)?));
+        }
+        Ok(rows)
     }
 
     pub fn index<T: TableSpec>(

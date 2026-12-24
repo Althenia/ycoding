@@ -2,6 +2,7 @@ use super::{
     key,
     projector::{insert_message, record_error},
 };
+use crate::skip;
 use std::ops::Bound;
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonObject, JsonPath, JsonValue, ObjectDecoder, session_event,
@@ -366,7 +367,7 @@ fn current_assistant(tx: &mut Write<'_>, event: &Event) -> Result<Option<Message
         KeyPart::String(&"assistant".into()),
     ]);
     let row = tx
-        .index_range::<MessageTable>(
+        .index_range_each::<MessageTable>(
             "session_message_session_type_seq_idx",
             IndexQuery {
                 lower: Bound::Unbounded,
@@ -379,10 +380,23 @@ fn current_assistant(tx: &mut Write<'_>, event: &Event) -> Result<Option<Message
         )?
         .into_iter()
         .next()
-        .map(|row| row.record);
-    row.map(|row| {
-        Ok(matches!(row.info()?, session_message::Info::Assistant(ref assistant) if assistant.time.completed.is_none() || assistant.retry.is_some()).then_some(row))
-    }).transpose().map(Option::flatten)
+        .and_then(|(_, row)| {
+            row.and_then(|row| {
+                let info = row.info()?;
+                Ok((row, info))
+            })
+            .inspect_err(|_| {
+                skip::report(
+                    "message projection",
+                    &event.aggregate_id.to_utf8().unwrap_or_default(),
+                    skip::UNREADABLE,
+                )
+            })
+            .ok()
+        });
+    Ok(row.and_then(|(row, info)| {
+        matches!(info, session_message::Info::Assistant(ref assistant) if assistant.time.completed.is_none() || assistant.retry.is_some()).then_some(row)
+    }))
 }
 
 fn owned_assistant(

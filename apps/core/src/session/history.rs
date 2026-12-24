@@ -299,6 +299,127 @@ impl Service {
     }
 }
 
+const STAGE: &str = "session history";
+
+fn report(session: &LosslessString, primary: &[u8], reason: &'static str) {
+    let item = format!(
+        "{}/{}",
+        crate::skip::item(&key(session)),
+        crate::skip::item(primary)
+    );
+    crate::skip::report(STAGE, &item, reason);
+}
+
+fn readable_page(
+    snapshot: &Snapshot,
+    session: &LosslessString,
+    index: &str,
+    query: IndexQuery<'_>,
+) -> Result<Vec<IndexEntry<Message>>, Error> {
+    let mut after = query.after.cloned();
+    let mut rows = Vec::new();
+    while rows.len() < query.limit {
+        let page = snapshot.index_range_each::<MessageTable>(
+            index,
+            IndexQuery {
+                lower: query.lower,
+                upper: query.upper,
+                prefix: query.prefix,
+                order: query.order,
+                after: after.as_ref(),
+                limit: query.limit - rows.len(),
+            },
+        )?;
+        let Some((last, _)) = page.last() else { break };
+        after = Some(last.clone());
+        rows.extend(page.into_iter().filter_map(|(cursor, record)| {
+            record
+                .inspect_err(|_| report(session, &cursor.primary_key, crate::skip::UNREADABLE))
+                .ok()
+                .map(|record| IndexEntry { record, cursor })
+        }));
+    }
+    Ok(rows)
+}
+
+fn message_page(
+    snapshot: &Snapshot,
+    session: &LosslessString,
+    lower: Bound<i64>,
+    upper: Bound<i64>,
+    order: IndexOrder,
+    after: Option<&IndexCursor>,
+    limit: usize,
+) -> Result<Vec<IndexEntry<Message>>, Error> {
+    let bound = |bound: Bound<i64>| {
+        bound.map(|seq| tuple_key(&[KeyPart::String(session), KeyPart::I64(seq)]))
+    };
+    let (lower, upper) = (bound(lower), bound(upper));
+    readable_page(
+        snapshot,
+        session,
+        "session_message_session_seq_idx",
+        IndexQuery {
+            lower: lower.as_ref().map(Vec::as_slice),
+            upper: upper.as_ref().map(Vec::as_slice),
+            prefix: Some(&key(session)),
+            order,
+            after,
+            limit,
+        },
+    )
+}
+
+fn message_info(row: &Message) -> Option<session_message::Info> {
+    row.info()
+        .inspect_err(|_| report(&row.session_id, &key(&row.id), crate::skip::UNUSABLE))
+        .ok()
+}
+
+fn entry(row: Message) -> Option<Entry> {
+    message_info(&row).map(|message| Entry {
+        seq: row.seq,
+        message,
+    })
+}
+
+pub(super) fn all_readable(
+    snapshot: &Snapshot,
+    session: &LosslessString,
+    lower: Bound<i64>,
+    upper: Bound<i64>,
+) -> Result<bool, Error> {
+    let bound = |bound: Bound<i64>| {
+        bound.map(|seq| tuple_key(&[KeyPart::String(session), KeyPart::I64(seq)]))
+    };
+    let (lower, upper) = (bound(lower), bound(upper));
+    let prefix = key(session);
+    let mut after = None;
+    loop {
+        let page = snapshot.index_range_each::<MessageTable>(
+            "session_message_session_seq_idx",
+            IndexQuery {
+                lower: lower.as_ref().map(Vec::as_slice),
+                upper: upper.as_ref().map(Vec::as_slice),
+                prefix: Some(&prefix),
+                order: IndexOrder::Ascending,
+                after: after.as_ref(),
+                limit: 128,
+            },
+        )?;
+        if page
+            .iter()
+            .any(|(_, record)| !record.as_ref().is_ok_and(|row| row.info().is_ok()))
+        {
+            return Ok(false);
+        }
+        let Some((last, _)) = page.last() else {
+            return Ok(true);
+        };
+        after = Some(last.clone());
+    }
+}
+
 pub fn latest_compaction(snapshot: &Snapshot, id: &session::Id) -> Result<Option<i64>, Error> {
     Ok(snapshot
         .index_range::<tables::DiagnosticMessageTable>(
@@ -339,7 +460,7 @@ pub(crate) fn entries_after(
     let mut after = None;
     let mut messages = Vec::new();
     loop {
-        let rows = tables::messages(
+        let rows = message_page(
             snapshot,
             id.as_lossless(),
             lower,
@@ -352,16 +473,7 @@ pub(crate) fn entries_after(
             return Ok(messages);
         }
         after = rows.last().map(|row| row.cursor.clone());
-        messages.extend(
-            rows.iter()
-                .map(|row| {
-                    Ok(Entry {
-                        seq: row.record.seq,
-                        message: row.record.info()?,
-                    })
-                })
-                .collect::<Result<Vec<_>, Error>>()?,
-        );
+        messages.extend(rows.into_iter().filter_map(|row| entry(row.record)));
     }
 }
 
@@ -371,7 +483,7 @@ pub(crate) fn latest_user(
 ) -> Result<Option<session_message::User>, Error> {
     let mut after = None;
     loop {
-        let rows = tables::messages(
+        let rows = message_page(
             snapshot,
             id.as_lossless(),
             Bound::Unbounded,
@@ -384,7 +496,7 @@ pub(crate) fn latest_user(
             return Ok(None);
         }
         for row in &rows {
-            if let session_message::Info::User(user) = row.record.info()? {
+            if let Some(session_message::Info::User(user)) = message_info(&row.record) {
                 return Ok(Some(user));
             }
         }
@@ -393,7 +505,7 @@ pub(crate) fn latest_user(
 }
 
 pub(crate) fn latest_seq(snapshot: &Snapshot, id: &session::Id) -> Result<Option<i64>, Error> {
-    Ok(tables::messages(
+    Ok(message_page(
         snapshot,
         id.as_lossless(),
         Bound::Unbounded,
@@ -463,7 +575,7 @@ pub fn window(
     }
     let floor = retained_floor(snapshot, id)?;
     let upper = before.map_or(Bound::Unbounded, Bound::Excluded);
-    let rows = tables::messages(
+    let rows = message_page(
         snapshot,
         id.as_lossless(),
         floor.lower,
@@ -486,13 +598,8 @@ pub fn window(
     let entries = rows
         .into_iter()
         .rev()
-        .map(|row| {
-            Ok(Entry {
-                seq: row.record.seq,
-                message: row.record.info()?,
-            })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+        .filter_map(|row| entry(row.record))
+        .collect::<Vec<_>>();
     let window = finish_window(snapshot, id, limit, before, &floor, entries, has_older)?;
     Ok(Window {
         messages: window
@@ -671,7 +778,9 @@ pub(crate) fn type_rows(
         })
     };
     let (lower, upper) = (bound(lower), bound(upper));
-    snapshot.index_range::<MessageTable>(
+    readable_page(
+        snapshot,
+        id.as_lossless(),
         "session_message_session_type_seq_idx",
         IndexQuery {
             lower: lower.as_ref().map(Vec::as_slice),
@@ -690,7 +799,7 @@ pub fn latest(
     type_: &str,
 ) -> Result<Option<session_message::Info>, Error> {
     let lower = retained_floor(snapshot, id)?.lower;
-    type_rows(
+    Ok(type_rows(
         snapshot,
         id,
         type_,
@@ -701,8 +810,45 @@ pub fn latest(
         1,
     )?
     .first()
-    .map(|row| row.record.info())
-    .transpose()
+    .and_then(|row| message_info(&row.record)))
+}
+
+pub(crate) fn latest_is_unreadable(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    type_: &str,
+) -> Result<bool, Error> {
+    let type_ = LosslessString::from(type_);
+    let prefix = tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::String(&type_)]);
+    let lower = retained_floor(snapshot, id)?.lower.map(|seq| {
+        tuple_key(&[
+            KeyPart::String(id.as_lossless()),
+            KeyPart::String(&type_),
+            KeyPart::I64(seq),
+        ])
+    });
+    let newest = snapshot.index_range_each::<MessageTable>(
+        "session_message_session_type_seq_idx",
+        IndexQuery {
+            lower: lower.as_ref().map(Vec::as_slice),
+            upper: Bound::Unbounded,
+            prefix: Some(&prefix),
+            order: IndexOrder::Descending,
+            after: None,
+            limit: 1,
+        },
+    )?;
+    Ok(newest.first().is_some_and(|(cursor, record)| {
+        let unreadable = !record.as_ref().is_ok_and(|row| row.info().is_ok());
+        if unreadable {
+            report(
+                id.as_lossless(),
+                &cursor.primary_key,
+                crate::skip::UNREADABLE,
+            );
+        }
+        unreadable
+    }))
 }
 
 pub fn recent(
@@ -711,7 +857,7 @@ pub fn recent(
     limit: usize,
 ) -> Result<Vec<session_message::Info>, Error> {
     let lower = retained_floor(snapshot, id)?.lower;
-    tables::messages(
+    Ok(message_page(
         snapshot,
         id.as_lossless(),
         lower,
@@ -722,8 +868,8 @@ pub fn recent(
     )?
     .iter()
     .rev()
-    .map(|row| row.record.info())
-    .collect()
+    .filter_map(|row| message_info(&row.record))
+    .collect())
 }
 
 pub fn unsettled_tool_messages(
@@ -752,7 +898,7 @@ pub fn unsettled_tool_messages(
             .iter()
             .filter(|row| has_unsettled_tool(&row.record.data))
         {
-            unsettled.push(row.record.info()?);
+            unsettled.extend(message_info(&row.record));
         }
     }
 }
@@ -858,13 +1004,13 @@ pub fn observation_state(snapshot: &Snapshot, id: &session::Id) -> Result<Observ
         let selected = rows
             .iter()
             .filter(|row| observation_source(&row.data).is_some())
-            .map(|row| {
-                Ok(Entry {
+            .filter_map(|row| {
+                message_info(row).map(|message| Entry {
                     seq: row.seq,
-                    message: row.info()?,
+                    message,
                 })
             })
-            .collect::<Result<Vec<_>, Error>>()?;
+            .collect::<Vec<_>>();
         let mut visible = plan.visible(selected);
         visible.sort_by_key(|entry| std::cmp::Reverse(entry.seq));
         for entry in &visible {

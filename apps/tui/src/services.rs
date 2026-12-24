@@ -1385,6 +1385,7 @@ pub(crate) fn startup(app: &mut App) -> Vec<Request> {
     app.services.remote = RemoteState::default();
     let mut requests = app.services.remote.refresh();
     requests.push(Request::KeepAwakeGet);
+    requests.push(Request::Diagnostics);
     requests
 }
 
@@ -4534,6 +4535,24 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
         }
         Response::Diagnostics(result) => {
             if let Ok(Value::Array(list)) = result {
+                let left_out = list.iter().find(|diagnostic| {
+                    !app.services.diagnostics.contains(diagnostic)
+                        && wire::field(diagnostic, "reason") == Some("invalid-json")
+                });
+                if let Some(diagnostic) = left_out {
+                    let message = format!(
+                        "{}: {}",
+                        wire::field(diagnostic, "path").unwrap_or_default(),
+                        wire::field(diagnostic, "message").unwrap_or_default()
+                    );
+                    toast(
+                        app,
+                        Variant::Error,
+                        Some("Settings file left out"),
+                        crate::terminal::safe(&message),
+                        15000,
+                    );
+                }
                 app.services.diagnostics = list;
             }
         }
@@ -4643,7 +4662,7 @@ mod tests {
     use super::{
         App, BrowserOrigin, BrowserStatus, Command, Dialog, DotsOp, Duration, Info, Instant, Key,
         Location, Modal, Next, Request, Response, Value, decode_isolated_browser_status, dialog,
-        encode_qr, json, key, open, palette_status, panel, settle, wire,
+        encode_qr, json, key, open, palette_status, panel, settle, startup, wire,
     };
     use crate::{
         launch::Selection,
@@ -6822,6 +6841,29 @@ mod tests {
                 .unwrap();
             assert_eq!(entry.1, description, "/{name}");
         }
+    }
+
+    #[test]
+    fn a_left_out_settings_file_is_named_on_screen_once() {
+        let mut app = app();
+        let diagnostics = || {
+            Response::Diagnostics(Ok(json!([{
+                "path": "/work/ycoding.json",
+                "reason": "invalid-json",
+                "message": "every tool asks first"
+            }])))
+        };
+        assert!(
+            startup(&mut app)
+                .iter()
+                .any(|request| matches!(request, Request::Diagnostics))
+        );
+        settle(&mut app, diagnostics());
+        let shown = app.actions.toast.take().expect("the file is named");
+        assert!(shown.message.contains("/work/ycoding.json"));
+        assert!(shown.message.contains("every tool asks first"));
+        settle(&mut app, diagnostics());
+        assert!(app.actions.toast.is_none());
     }
 
     #[test]

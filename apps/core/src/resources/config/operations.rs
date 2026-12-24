@@ -391,7 +391,12 @@ impl Configuration {
         }
         let text = match fs::read_to_string(&target.path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}\n".into(),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && target.path.symlink_metadata().is_err() =>
+            {
+                "{}\n".into()
+            }
             Err(_) => return Err(WriteError::WriteFailed),
         };
         let updated = edit(&text)?;

@@ -1431,7 +1431,7 @@ mod tests {
             sample.count = 0;
             let mut body = Vec::new();
             sample.encode(&mut body).unwrap();
-            let malformed = crate::compression::encode_framed(cells::CODEC_V3, &body);
+            let malformed = crate::compression::encode_framed(cells::CODEC_V3, &body).unwrap();
             samples
                 .insert(key.as_slice(), malformed.as_slice())
                 .unwrap();

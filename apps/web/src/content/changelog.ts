@@ -22,6 +22,286 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.4.6",
+    date: "2026-12-24",
+    title: "Pre-release: starting after a very large message, ChatGPT connectors and config update",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "`ycoding config update` brings the prompts, agents and commands in `~/.ycoding/config` to the versions shipped with this release (macOS and Linux). `ycoding config update --check` only lists what would change, and `ycoding config restore` puts the previous files back.",
+      },
+      {
+        tag: "Added",
+        text: "21 commands now ship with YCoding: `/dev:…`, `/ui:…` and `/learn`. A new setup gets them; if you are upgrading, `ycoding config update` adds them.",
+      },
+      {
+        tag: "Changed",
+        text: "A message is now saved at no more than 128 MiB, about 64 million characters; a larger one is shortened when it is saved.",
+      },
+      {
+        tag: "Changed",
+        text: "A diff larger than 2 MiB is left out of an edit's stored result, as for a written file; the path and line counts stay. One `patch` call keeps at most 16 MiB of diffs. Undo still works for such a change.",
+      },
+      {
+        tag: "Changed",
+        text: "The shipped roles and prompts are updated. If you are upgrading, you don't get the new texts until you ask: run `ycoding config update --check` to see the list, then `ycoding config update`.",
+      },
+      {
+        tag: "Changed",
+        text: "`ycoding config update` replaces the text of shipped roles and prompts, including your edits to that text, and replaces shipped commands. It keeps the settings at the top of each role and prompt file, the `agent`, `model` and `subtask` of each command, and your own agent under a built-in name without `builtin_role: true`.",
+      },
+      {
+        tag: "Changed",
+        text: "It never touches `ycoding.jsonc`, `cli.json`, `tui.json`, guardrails, skills, plugins, `AGENTS.md`, credentials or files YCoding does not ship. It first backs up the files it changes to `~/.ycoding/config/.backups/`; the 10 newest backups are kept, and older ones only if they hold files you had edited.",
+      },
+      {
+        tag: "Changed",
+        text: "Starting YCoding no longer rewrites, moves or archives files in your config folder. It only adds mandatory files that are missing.",
+      },
+      {
+        tag: "Changed",
+        text: "From this release on, `ycoding update` tells you when the shipped texts differ from yours. The update from 0.4.5 does not.",
+      },
+      {
+        tag: "Changed",
+        text: "ChatGPT connector calls and Library uploads no longer ask for permission by default, like the tools of other MCP servers. Your own `ask` or `deny` rules still win, and guardrails still check every call.",
+      },
+      {
+        tag: "Changed",
+        text: "To be asked again, add `{ \"action\": \"chatgpt_*\", \"resource\": \"*\", \"effect\": \"ask\" }` to `permissions` in your configuration.",
+      },
+      {
+        tag: "Fixed",
+        text: "Every version before 0.4.6 can stop starting on one stored message of about 64 million characters or more: you saw `managed runtime startup failed`, with `interrupted steps` from the service. No data is lost. If you are stuck now, run exactly `ycoding update --version 0.4.6`. Then start `ycoding` again: 0.4.6 stops the failed old service by itself. If you still see the old failure, run `ycoding service restart`.",
+      },
+      {
+        tag: "Fixed",
+        text: "The terminal header no longer shows \"timed out\" for background refreshes or for the open Session's own refresh; it keeps the last data, retries quietly and asks for running commands with a single request.",
+      },
+      {
+        tag: "Fixed",
+        text: "When the installed service is slow to answer right at the start, for example the first time after an update, the terminal now waits up to 60 seconds; before, it gave up after 8 seconds with an error (\"the sibling runtime did not report its paths\").",
+      },
+      {
+        tag: "Fixed",
+        text: "YCoding now opens whatever is stored. A message that is too large appears shortened, with the note `[YCoding left out N MB here: this message was too large to keep]`: long text keeps its beginning, and an image or file is left out whole. Opening it rewrites nothing; the original stays stored until that message is next saved, and the shortened version then replaces it.",
+      },
+      {
+        tag: "Fixed",
+        text: "A message that can't be read is named, and the rest of its Session is shown. It is not deleted, and YCoding tries it again at the next start.",
+      },
+      {
+        tag: "Fixed",
+        text: "A settings file that can't be read, or that refers to a missing file, is left out and named instead of stopping the start. Until you fix it, YCoding asks before every action, reading files included, in every mode; deny rules from files that can be read stay. 0.4.5 dropped such a file together with its deny rules when the JSON was invalid.",
+      },
+      {
+        tag: "Fixed",
+        text: "If your saved Sessions can't be opened, `ycoding` opens a repair Session instead of ending with an error. It says why, changes nothing of yours and isn't kept. It tries your settings first, then built-in ones. It is sandboxed, so a command that changes your real YCoding, such as `ycoding update` or `ycoding service start`, needs your approval to run outside the sandbox, or you switch the sandbox off with `/sandbox`. With a named `--server` or a saved machine you get no repair Session; you see its error. If another YCoding is using them, you still get the error. `ycoding api`, `mcp`, `decision` and `remote`, and `ycoding service start`, `restart` and `status`, still end with the error and add \"Run ycoding in a terminal to repair it.\"; the Mac app still says that its backend couldn't start, so run `ycoding` in a terminal then.",
+      },
+      {
+        tag: "Fixed",
+        text: "Stopping, restarting or updating could take 60 seconds when a client had just disconnected, as in 0.4.4 and 0.4.5. It no longer waits for that.",
+      },
+      {
+        tag: "Fixed",
+        text: "A service that failed to start kept running, so every later start only repeated the old error, even after its cause was gone. `ycoding` now replaces it, once per start.",
+      },
+      {
+        tag: "Fixed",
+        text: "With a very large stored message, stopping YCoding could end with an error. It no longer does.",
+      },
+      {
+        tag: "Fixed",
+        text: "A settings file that is a dead link, a folder or not readable for you, and a global one that links to itself, no longer stops YCoding from starting: it is named and left out, and saving a setting never replaces it.",
+      },
+      {
+        tag: "Fixed",
+        text: "A subagent whose last reply can't be read is now reported as lost; before, nobody was told.",
+      },
+      {
+        tag: "Fixed",
+        text: "One unreadable record no longer stops the usage totals from updating.",
+      },
+      {
+        tag: "Fixed",
+        text: "When the stored sign-ins couldn't be read, Usage refreshed again and again without stopping. It now shows the failure and tries again after 60 seconds or when you refresh.",
+      },
+      {
+        tag: "Fixed",
+        text: "ChatGPT connectors work: their tools are found through the normal tool search, the assistant knows which are connected, one that fails no longer hides the rest, and plugin search answers in pages of 20.",
+      },
+      {
+        tag: "Fixed",
+        text: "In Chrome live control, Resume works again after you pause from the Web. After updating, select Reload for the YCoding extension in `chrome://extensions`.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal, the Timeline says when the context was compacted.",
+      },
+      {
+        tag: "Fixed",
+        text: "A file link written as `./name` opens the file instead of showing Access denied.",
+      },
+      {
+        tag: "Fixed",
+        text: "A memory search filtered by type or tag no longer returns entries outside the filter.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal's Usage report, a task's details show its duration.",
+      },
+      {
+        tag: "Fixed",
+        text: "Stopping or restarting the service shortly after a start no longer takes up to a minute while old usage data is cleared.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: `ycoding api session.log` ends before the last event on a Session with a very large message (3 MB in our test), as in 0.4.5.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: If the service doesn't answer for 5 seconds, the terminal reconnects. A stop you pressed at exactly that moment may then be refused: Esc until the current run ends, stopping that shell until you reopen the terminal. Reopening the terminal clears both. Your prompts, approvals and command output are kept. 0.4.5 does this too; the fix is planned for the next version.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, while a full disk holds a message back, it is still labelled `Steering the running turn`, although nothing is running.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, Ctrl+C doesn't quit the app although Help lists it, and `ctrl+x q` doesn't quit inside a Session.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, if joining a Google Meet from a link fails, the Meeting chat doesn't say so. `/meetings` shows only `Outcome unknown · check the room before acting again`, without the reason. Nothing claims you joined.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, if no answer to your choice on a permission request arrives within 5 seconds, it says `The earlier decision was not recorded. Choose again.` and the request stays open. Nothing is allowed by it.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In Desktop, `Manage` on a Session that isn't selected opens with an empty title box. Select the Session first.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: The redesign isn't finished: on Web, Mac and in the terminal most pages still look different from the planned design (of those compared, 84 of 94 on the Web, 58 of 69 on the Mac and 49 of 49 in the terminal).",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: On one Mac running 0.4.3, the service stopped at 14:53, 16:50 and 20:17 local time on 23 December. The causes are not known. One way to stop 0.4.3 was found: a Git worktree folder is deleted but still listed while another project is slow to open. That stopped 0.4.3 in 2 of 2 tries and 0.4.4 in none of 2. It is not proven that the three stops had this cause.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: MCP servers can't ask you for input. YCoding answers such a request with an error.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: A local MCP server that exits right after starting can stay `Connecting` for about 28 seconds and then report a timeout, instead of failing at once. Wait for the timeout, then check the server's command. A related fix is included, but it is not shown to cure this.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: If saving goes on without a break for 2 seconds, the incident list on Usage can still say `timed out`. Retry loads it.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: If you run `git init` during a Session, changes made before the service next restarts can't be undone.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Mac app, a refused form answer does not say which field is wrong.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Mac app, a link to a bare file name such as `release-note.md` shows as plain text. Written as `./release-note.md` or with a folder, such as `docs/release-note.md`, it works.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Mac app, quitting loses a message that is still waiting to be sent.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: `ycoding-runtime harness restore` counts the files it kept as restored.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, clicking a part in a 3D drawing does nothing; the part list beside it works.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: A prompt sent to a Session whose agent no longer exists stays pending without an error, as in 0.4.4.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: After `/compact`, the turns it summarised are no longer shown and you can't scroll back to them, as in 0.4.4. If the summary was made on your computer, a later cleanup also deletes them from YCoding's store.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the Mac app, opening the More tools page from the screen index while another page is open shows no menu, as in 0.4.3; pressing More tools works.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: Known limit: models with a small context need more room than in 0.4.5, because the shipped instructions are longer. A first short prompt needs about 31,000 tokens of model context in 0.4.5 and about 45,000 in 0.4.6 (both estimates). This affects new installs, and existing ones after `ycoding config update`, because an upgraded install keeps its instruction files until then. A model that is too small gets a clear error.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: While a turn with 34 pictures of 3.6 MB runs, YCoding can stop answering again and again, for up to 21 seconds at a time (105 seconds in all, within about 7 minutes, in our worst run, on an earlier 0.4.6 build; on a free computer the same test ran without this). It comes back by itself, and the Session opens again after a restart, which it doesn't on 0.4.5. The fix comes in the next version.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: The terminal lists the running commands of the main chat and its direct subagents, but not those of subagents started by other subagents; 0.4.5 listed them. This only happens with `experimental.subagent_depth` above 1. It will be fixed in the next version.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Changing, sending or sharing anything through ChatGPT connectors: only reading was tried.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Most core tests were not run again; the last full run was on 0.4.5.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: The terminal, Mac and Web pages were not gone through one by one again; that was done on 0.4.5.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Live meetings and meeting translation: they need meeting capture turned on (`meeting.enable`), a Google or OpenAI API key (translation: Google) and a real call with audio.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Live voice and voice input, including listening, speech, mute, persona and sounds: they need a cloud voice account or a Gemini Live or OpenAI Realtime API key, a microphone and someone listening.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Mac Live Control where it needs permissions granted or removed in System Settings, overlays on your own screen, or taking over a session that you start with Work with me.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Signed-in accounts and devices: provider accounts, Dots with a ChatGPT account, and remote pairing and invitations with an enrolled device.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: macOS notification permission, file panels, system dialogs, and installing a newer published build from inside the app.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: A second machine, files of a remote runtime, and a model list that fails to load in the terminal.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Keep awake with the lid closed: only closing a real lid proves it.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Typing a goal into the Goal field and a name for a new project in the Mac app: the offscreen test app can't enter text there.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Agreement with the installed MCP SDK wasn't compared, because that test reads no output.",
+      },
+    ],
+  },
+  {
     version: "0.4.5",
     date: "2026-12-24",
     title: "Pre-release: fixes for Undo, a full disk and other 0.4.4 faults",

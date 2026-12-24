@@ -227,9 +227,8 @@ fn installed_system_prompt_and_canonical_agents_file_feed_the_same_prefix() {
     );
     fs::remove_file(repo.join("prompts/gpt.md")).unwrap();
     assert_eq!(texts(build(update).unwrap())[0], GPT);
-    assert!(config_prompt.is_file());
-    assert!(!roots.config.join("prompts/kimi.md").exists());
+    assert!(!config_prompt.exists());
     roots.initialize().unwrap();
-    assert!(config_prompt.is_file());
+    assert!(!config_prompt.exists());
     fs::remove_dir_all(directory).unwrap();
 }

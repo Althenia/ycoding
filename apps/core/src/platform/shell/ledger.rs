@@ -4,6 +4,7 @@ use super::super::process::macos;
 use super::super::process::{self, GroupSystem, NativeGroupSystem, tree};
 #[cfg(not(target_os = "macos"))]
 use super::super::process::{Command, RunOptions};
+use crate::skip;
 #[cfg(not(target_os = "macos"))]
 use std::io::Read;
 use std::{
@@ -25,6 +26,7 @@ pub const TERMINATE_GRACE: Duration = Duration::from_secs(3);
 pub(crate) const OWNER_EXIT_WAIT: Duration = Duration::from_secs(60);
 const OWNER_EXIT_POLL: Duration = Duration::from_millis(100);
 const STARTED_TYPE: &str = "session.execution.started.1";
+const STAGE: &str = "shell ledger";
 const PAGE_SIZE: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -458,10 +460,8 @@ impl Ledger {
             if row.time_lost.is_none() {
                 continue;
             }
-            if let Some(id) = row.session_id
-                && snapshot.get::<SessionTable>(&key(&id))?.is_some()
-                && !terminal(snapshot.get::<TaskTable>(&key(&id))?)
-                && latest_start_in_snapshot(&snapshot, &id)? <= row.start_seq
+            if matches!(inspect(&snapshot, &row), Ok(Inspected::Unacknowledged))
+                && let Some(id) = row.session_id
             {
                 sessions.insert(id);
             }
@@ -472,9 +472,7 @@ impl Ledger {
     pub(crate) async fn claim_owners(&self) -> Result<Vec<OwnerClaim>, Error> {
         let client = self.0.clone();
         crate::exec::spawn_blocking(move || -> Result<Vec<OwnerClaim>, Error> {
-            Ok(client
-                .snapshot()?
-                .scan::<ShellTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
+            Ok(skip::all::<ShellTable>(&client.snapshot()?, STAGE)?
                 .into_iter()
                 .filter(|row| row.time_lost.is_none())
                 .map(|row| (row.owner_pid, row.owner_started))
@@ -510,39 +508,28 @@ impl Ledger {
             let mut pending = Vec::new();
             let mut stale_keys = Vec::new();
             loop {
-                let page = snapshot.scan::<ShellTable>(
-                    cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                    Bound::Unbounded,
-                    PAGE_SIZE,
-                )?;
-                let next = (page.len() == PAGE_SIZE)
-                    .then(|| ShellTable::primary_key(page.last().unwrap()));
-                for row in page {
-                    if row.time_lost.is_none() {
-                        let start_seq = match &row.session_id {
-                            Some(id) if row.notice_pending != 0 => {
-                                latest_start_in_snapshot(&snapshot, id)?
-                            }
-                            _ => -1,
-                        };
-                        pending.push(Pending {
+                let page =
+                    skip::page::<ShellTable>(&snapshot, cursor.as_deref(), PAGE_SIZE, STAGE)?;
+                let next = page.next;
+                for row in page.records {
+                    match inspect(&snapshot, &row) {
+                        Ok(Inspected::Pending(start_seq)) => pending.push(Pending {
                             row,
                             start_seq,
                             #[cfg(unix)]
                             witnesses: None,
-                        });
-                        continue;
-                    }
-                    let unacknowledged = match &row.session_id {
-                        Some(id) => {
-                            snapshot.get::<SessionTable>(&key(id))?.is_some()
-                                && !terminal(snapshot.get::<TaskTable>(&key(id))?)
-                                && latest_start_in_snapshot(&snapshot, id)? <= row.start_seq
-                        }
-                        None => false,
-                    };
-                    if !unacknowledged {
-                        stale_keys.push(ShellTable::primary_key(&row));
+                        }),
+                        Ok(Inspected::Stale) => stale_keys.push(ShellTable::primary_key(&row)),
+                        Ok(Inspected::Unacknowledged) => {}
+                        Err(error) if error.stops_start() => return Err(error),
+                        Err(_) => skip::report(
+                            STAGE,
+                            &row.session_id
+                                .as_ref()
+                                .and_then(|id| id.to_utf8().ok())
+                                .unwrap_or_default(),
+                            skip::UNREADABLE,
+                        ),
                     }
                 }
                 if next.is_none() {
@@ -612,14 +599,11 @@ impl Ledger {
                 let mut protected = BTreeSet::new();
                 let mut after = None;
                 loop {
-                    let page = snapshot.scan::<ShellTable>(
-                        after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                        Bound::Unbounded,
-                        PAGE_SIZE,
-                    )?;
-                    let done = page.len() < PAGE_SIZE;
-                    after = page.last().map(ShellTable::primary_key);
-                    for row in page {
+                    let page =
+                        skip::page::<ShellTable>(&snapshot, after.as_deref(), PAGE_SIZE, STAGE)?;
+                    let done = page.next.is_none();
+                    after = page.next;
+                    for row in page.records {
                         if row.time_lost.is_some() {
                             continue;
                         }
@@ -827,6 +811,41 @@ impl Ledger {
     }
 }
 
+enum Inspected {
+    Pending(i64),
+    Stale,
+    Unacknowledged,
+}
+
+fn inspect(snapshot: &Snapshot, row: &Shell) -> Result<Inspected, Error> {
+    let Some(id) = &row.session_id else {
+        return Ok(if row.time_lost.is_none() {
+            Inspected::Pending(-1)
+        } else {
+            Inspected::Stale
+        });
+    };
+    let session = snapshot.get::<SessionTable>(&key(id))?;
+    let task = snapshot.get::<TaskTable>(&key(id))?;
+    if row.time_lost.is_none() {
+        return Ok(Inspected::Pending(if row.notice_pending != 0 {
+            latest_start_in_snapshot(snapshot, id)?
+        } else {
+            -1
+        }));
+    }
+    Ok(
+        if session.is_some()
+            && !terminal(task)
+            && latest_start_in_snapshot(snapshot, id)? <= row.start_seq
+        {
+            Inspected::Unacknowledged
+        } else {
+            Inspected::Stale
+        },
+    )
+}
+
 fn terminal(task: Option<Task>) -> bool {
     task.is_some_and(|task| {
         matches!(
@@ -881,20 +900,7 @@ pub fn survivors(row: &Shell, snapshot: &[Process]) -> bool {
 }
 
 fn rows<T: TableSpec>(snapshot: &Snapshot) -> Result<Vec<T::Record>, Error> {
-    let mut rows = Vec::new();
-    let mut cursor = None;
-    loop {
-        let page = snapshot.scan::<T>(
-            cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            Bound::Unbounded,
-            PAGE_SIZE,
-        )?;
-        cursor = page.last().map(T::primary_key);
-        rows.extend(page);
-        if cursor.is_none() {
-            return Ok(rows);
-        }
-    }
+    skip::all::<T>(snapshot, STAGE)
 }
 
 fn shell_id(id: &Id) -> LosslessString {

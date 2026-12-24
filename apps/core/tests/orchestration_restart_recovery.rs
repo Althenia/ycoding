@@ -23,13 +23,14 @@ use ycoding_schema::{
 };
 use ycoding_store::{
     KeyPart, Store,
-    session::{EventTable, NewEvent, NotificationTable, SessionTable, TaskTable},
+    session::{EventTable, MessageTable, NewEvent, NotificationTable, SessionTable, TaskTable},
     tuple_key,
 };
 
 #[path = "autonomy_support/mod.rs"]
 mod support;
 
+const UNREADABLE_REPLY: &str = "Its last reply can't be read, so it was not resumed";
 const NOT_RESUMED: &str =
     "The service restarted while the child task was active. Provider execution was not resumed.";
 const NOT_RESUMED_AGAIN: &str = "The service restarted again before the recovered child task completed a step. Provider execution was not resumed.";
@@ -1813,4 +1814,135 @@ async fn an_unidentifiable_step_is_isolated_without_replaying_the_child() {
         "cannot guess the assistant ID"
     );
     assert_eq!(harness.sessions.reconcile_interrupted(81).await.unwrap(), 0);
+}
+
+async fn newer_reply(harness: &Harness, child: &session::Id) -> String {
+    let first = assistant_id(child);
+    let newer = format!("{first}_newer");
+    let finished =
+        r#""cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#;
+    event(
+        harness,
+        child,
+        "session.step.ended",
+        "older_ended",
+        &format!(r#","assistantMessageID":"{first}","finish":"tool-calls",{finished}"#),
+    )
+    .await;
+    event(
+        harness,
+        child,
+        "session.step.started",
+        "newer_started",
+        &format!(
+            r#","assistantMessageID":"{newer}","agent":"explore","model":{{"providerID":"local","id":"test"}}"#
+        ),
+    )
+    .await;
+    for (type_, label, fields) in [
+        (
+            "session.tool.input.started",
+            "newer_input",
+            r#""name":"write""#,
+        ),
+        (
+            "session.tool.called",
+            "newer_called",
+            r#""input":{},"executed":true"#,
+        ),
+        (
+            "session.tool.success",
+            "newer_success",
+            r#""structured":{},"content":[],"executed":true"#,
+        ),
+    ] {
+        event(
+            harness,
+            child,
+            type_,
+            label,
+            &format!(r#","assistantMessageID":"{newer}","callID":"call_newer",{fields}"#),
+        )
+        .await;
+    }
+    newer
+}
+
+async fn make_unreadable(harness: &Harness, message: String) {
+    harness
+        .store
+        .submit(move |tx| {
+            let mut row = tx
+                .get::<MessageTable>(&tuple_key(&[KeyPart::String(&message.into())]))?
+                .unwrap();
+            row.data = parse_json("{}").unwrap();
+            MessageTable::put(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+#[compio::test]
+async fn a_child_whose_newest_reply_cannot_be_read_is_lost_instead_of_resumed() {
+    for (clean_stop, unreadable) in [(false, true), (true, true), (false, false), (true, false)] {
+        let harness = harness();
+        let child = running(&harness, "call_newest").await;
+        finished_tool(&harness, &child, "call_older").await;
+        let newer = newer_reply(&harness, &child).await;
+        if clean_stop {
+            event(
+                &harness,
+                &child,
+                "session.step.failed",
+                "shutdown_step",
+                &format!(
+                    r#","assistantMessageID":"{newer}","error":{{"type":"aborted","message":"stopped"}}"#
+                ),
+            )
+            .await;
+            event(
+                &harness,
+                &child,
+                "session.execution.interrupted",
+                "shutdown",
+                r#","reason":"shutdown""#,
+            )
+            .await;
+            harness
+                .sessions
+                .suspend(std::slice::from_ref(&child), 75)
+                .await
+                .unwrap();
+        }
+        dead_owner(&harness, &child).await;
+        if unreadable {
+            make_unreadable(&harness, newer).await;
+        }
+        if !clean_stop {
+            crash(&harness).await;
+        }
+        let steps = provider_starts(&harness.store, &child);
+
+        assert_eq!(recover(&harness).await, 1);
+
+        assert!(harness.recorder.woken().is_empty());
+        assert_eq!(provider_starts(&harness.store, &child), steps);
+        if !unreadable {
+            assert_eq!(state(&harness, &child), State::Running);
+            assert_eq!(harness.recorder.resumed(), [text(child.as_lossless())]);
+            continue;
+        }
+        assert_eq!(state(&harness, &child), State::Lost);
+        assert!(harness.recorder.resumed().is_empty());
+        let told = notices(&harness.store, &child)
+            .into_iter()
+            .filter(|notice| notice.type_.as_str() == Some("lost"))
+            .collect::<Vec<_>>();
+        assert_eq!(told.len(), 1);
+        assert_eq!(
+            told[0].excerpt.as_ref().map(text).as_deref(),
+            Some(UNREADABLE_REPLY)
+        );
+    }
 }

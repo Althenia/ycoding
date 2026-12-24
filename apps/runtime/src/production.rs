@@ -170,6 +170,7 @@ pub(crate) struct BootstrapOptions {
     pub bundled_models_raw: Option<&'static str>,
     pub roots_initialized: bool,
     pub operational_version: Option<String>,
+    pub sign_ins: Option<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -243,22 +244,20 @@ pub(crate) fn cleanup_results(
     )))
 }
 
+pub(crate) fn shutdown_reason(failure: &Failure) -> String {
+    match failure {
+        Failure::Unavailable(message) => message.clone(),
+        Failure::ServiceUnavailable { service, message } => format!("{service}: {message}"),
+        Failure::Coordination { reason, .. } => (*reason).to_owned(),
+        _ => "unclassified failure".to_owned(),
+    }
+}
+
 pub(crate) fn bootstrap_failure(primary: Failure, released: Result<(), Failure>) -> Failure {
     match released {
         Ok(()) => primary,
-        Err(_)
-            if matches!(
-                &primary,
-                Failure::ServiceUnavailable {
-                    service: TELEMETRY_PRUNING,
-                    ..
-                }
-            ) =>
-        {
-            tracing::error!(
-                stage = TELEMETRY_PRUNING,
-                "Cleanup after a failed production startup also failed"
-            );
+        Err(_) if matches!(&primary, Failure::ServiceUnavailable { .. }) => {
+            tracing::error!("Cleanup after a failed production startup also failed");
             primary
         }
         Err(released) => {
@@ -297,11 +296,11 @@ async fn sleep_holds(
     autonomy
         .migrate_stored_autonomy()
         .await
-        .map_err(|_| unavailable("stored autonomy"))?;
+        .map_err(|error| stage_failed("stored autonomy", error))?;
     autonomy
         .rehydrate()
         .await
-        .map_err(|_| unavailable("sleep keep-awake holds"))?;
+        .map_err(|error| stage_failed("sleep keep-awake holds", error))?;
     Ok(autonomy)
 }
 
@@ -349,9 +348,14 @@ impl Core {
             })
             .await
             .map_err(|_| unavailable("global configuration"))??;
-            let accounts = globals::Globals::claude_accounts(&production.configuration.roots.data)?
-                .with_cli_environment(&production.configuration.env)
-                .await;
+            let accounts = globals::Globals::claude_accounts(
+                options
+                    .sign_ins
+                    .as_ref()
+                    .unwrap_or(&production.configuration.roots.data),
+            )?
+            .with_cli_environment(&production.configuration.env)
+            .await;
             let composition = composition::Composition::start_reports_for_version(
                 client.clone(),
                 production.analytics.clone(),
@@ -493,14 +497,14 @@ impl Core {
             sessions
                 .backfill_admissions()
                 .await
-                .map_err(|_| unavailable("Session admission projection"))
+                .map_err(|error| stage_failed("Session admission projection", error))
         };
         let interrupted_fut = async {
             let started = Instant::now();
             sessions
                 .reconcile_interrupted(crate::ids::now_millis())
                 .await
-                .map_err(|_| unavailable("interrupted steps"))?;
+                .map_err(|error| stage_failed("interrupted steps", error))?;
             crate::launch::startup_stage("interrupted_steps", started);
             Ok::<(), Failure>(())
         };
@@ -509,7 +513,7 @@ impl Core {
             let (reconciled, processes) = ledger::Ledger::new(client.clone())
                 .reconcile_and_snapshot(ledger::TERMINATE_GRACE)
                 .await
-                .map_err(|_| unavailable("shell ledger"))?;
+                .map_err(|error| stage_failed("shell ledger", error))?;
             if reconciled.process_list_unavailable || !reconciled.signal_failures.is_empty() {
                 tracing::warn!(
                     observation_unavailable = reconciled.process_list_unavailable,
@@ -529,7 +533,7 @@ impl Core {
             let remote_started = Instant::now();
             let remote = crate::connector::Control::open(&remote_state_dir)
                 .await
-                .map_err(|_| unavailable("remote control"))?;
+                .map_err(|error| stage_failed("remote control", format!("{error:?}")))?;
             crate::launch::startup_stage("remote_state", remote_started);
             Ok::<_, Failure>(remote)
         };
@@ -989,30 +993,25 @@ impl Core {
         let tasks_fut = async {
             let tasks_started = Instant::now();
             if recover {
-                orchestration.recover_restart().await.map_err(|error| {
-                    tracing::error!(?error, "managed task recovery failed");
-                    unavailable("managed task recovery")
-                })?;
+                orchestration
+                    .recover_restart()
+                    .await
+                    .map_err(|error| stage_failed("managed task recovery", error))?;
             } else {
                 orchestration
                     .reconcile_stale_with_snapshot(process_snapshot.as_ref())
                     .await
-                    .map_err(|error| {
-                        tracing::error!(?error, "stale task reconciliation failed");
-                        unavailable("stale tasks")
-                    })?;
+                    .map_err(|error| stage_failed("stale tasks", error))?;
             }
-            orchestration
-                .dispatch_notifications()
-                .await
-                .map_err(|error| {
-                    tracing::error!(?error, "notification outbox startup dispatch failed");
-                    unavailable("notification outbox")
-                })?;
+            if let Err(error) = orchestration.dispatch_notifications().await
+                && error.stops_start()
+            {
+                return Err(stage_failed("notification outbox", error));
+            }
             reviews
                 .reconcile(crate::ids::now_millis())
                 .await
-                .map_err(|_| unavailable("review reconciliation"))?;
+                .map_err(|error| stage_failed("review reconciliation", error))?;
             crate::launch::startup_stage("managed_tasks", tasks_started);
             Ok::<(), Failure>(())
         };
@@ -1142,6 +1141,7 @@ impl Core {
             keep_awake,
             switches: factory.switches.clone(),
             launch_mode: crate::launch::Mode::Default,
+            repair: false,
             provider_usage: Some(provider_usage),
             refresh_quota_schedule: Some(Arc::new(move |global| {
                 if schedule.reload_configuration(global) {
@@ -1321,6 +1321,12 @@ async fn release(
             .map_err(|_| unavailable("credentials")),
         globals.composition.close(),
     ];
+    for failure in results.iter().filter_map(|result| result.as_ref().err()) {
+        tracing::error!(
+            reason = %shutdown_reason(failure),
+            "production shutdown stage failed"
+        );
+    }
     cleanup_results(results)
 }
 
@@ -1690,11 +1696,6 @@ impl Factory {
             .discover(&location_directory)
             .map_err(|_| unavailable("Location repository"))?;
         let repository_resources = repository_resource_path(roots, repository.as_ref())?;
-        if let Some(resources) = &repository_resources {
-            roots
-                .migrate_repository_prompts(resources)
-                .map_err(global_configuration_error)?;
-        }
         let builtin_agents = self.builtin_agents_at(repository_resources.as_deref())?;
         let configuration = self.configuration_with_agents(&disk, builtin_agents.clone())?;
         let skills = skill::Service::from_entries(
@@ -3573,6 +3574,8 @@ fn retention_settings_with_initial(
         }
         options.project = false;
         config::Configuration::load(options)
+            .ok()
+            .filter(|configuration| !configuration.left_out())
             .map(|configuration| retention::settings(&configuration))
     };
     let last = Arc::new(Mutex::new(retention::settings(initial)));
@@ -3582,8 +3585,8 @@ fn retention_settings_with_initial(
             let settings = load();
             let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
             match settings {
-                Ok(settings) => *last = settings,
-                Err(_) => tracing::error!(
+                Some(settings) => *last = settings,
+                None => tracing::error!(
                     "retention configuration reload failed; keeping the last loaded settings"
                 ),
             }
@@ -3653,6 +3656,7 @@ fn dots_catalogs(factory: Arc<Factory>) -> crate::dots::CatalogReader {
 fn reconcile_retention_analytics(
     client: &Client,
     deleted: usize,
+    stopped: impl Fn() -> bool,
 ) -> Result<(), ycoding_core::ycoding_store::analytics::Error> {
     let pending = client
         .snapshot()?
@@ -3661,7 +3665,7 @@ fn reconcile_retention_analytics(
     if deleted == 0 && !pending {
         return Ok(());
     }
-    client.analytics()?.purge()
+    client.analytics()?.purge_unless(stopped)
 }
 
 #[derive(Default)]
@@ -4058,11 +4062,17 @@ impl Maintenance {
                                 Ok(sweep) => {
                                     let client = factory.client.clone();
                                     let deleted = sweep.deleted;
-                                    match ycoding_core::exec::spawn_blocking(move || {
-                                        reconcile_retention_analytics(&client, deleted)
-                                    })
-                                    .await
-                                    {
+                                    let stopping = stopped.clone();
+                                    let reconcile = ycoding_core::exec::spawn_blocking(move || {
+                                        reconcile_retention_analytics(&client, deleted, || {
+                                            *stopping.borrow()
+                                        })
+                                    });
+                                    let reconciled = futures_util::select_biased! {
+                                        result = reconcile.fuse() => result,
+                                        _ = stopped.changed().fuse() => break,
+                                    };
+                                    match reconciled {
                                         Ok(Ok(())) => {}
                                         Ok(Err(error)) => tracing::error!(
                                             cause =
@@ -5047,6 +5057,15 @@ fn field<'a>(value: Option<&'a JsonValue>, key: &str) -> Option<&'a JsonValue> {
         _ => None,
     }
 }
+fn stage_failed(stage: &'static str, error: impl std::fmt::Display) -> Failure {
+    let message = crate::launch::one_line(&error.to_string());
+    tracing::error!(stage, reason = %message, "production startup stage failed");
+    Failure::ServiceUnavailable {
+        service: stage,
+        message,
+    }
+}
+
 fn unavailable(service: &'static str) -> Failure {
     Failure::Unavailable(format!("{service} unavailable"))
 }

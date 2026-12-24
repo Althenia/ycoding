@@ -777,3 +777,14 @@ if (process.platform === "darwin") test("native Desktop accepts the complete Int
     await fs.rm(root, { recursive: true, force: true })
   }
 })
+
+test.each(["0.4.6", "0.5.0"])("Linux x64 is a release target from v%s while the Mac release keeps its archive list", (release) => {
+  expect(execute(import.meta.dir, ["executable", "linux-x64", release]).stdout.toString()).toBe("ycoding-native\n")
+  expect(execute(import.meta.dir, ["executable", "darwin-x64", release]).stderr.toString()).toContain("Apple Silicon")
+})
+
+test.each(["0.1.0", "0.4.5"])("Linux x64 is refused for v%s and the first Linux version is named", (release) => {
+  const result = execute(import.meta.dir, ["executable", "linux-x64", release])
+  expect(result.exitCode).not.toBe(0)
+  expect(result.stderr.toString()).toContain(`YCoding ${release} has no Linux build. Linux x64 releases start at 0.4.6`)
+})

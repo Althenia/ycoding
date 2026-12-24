@@ -1,6 +1,8 @@
 use crate::{
     instructions::{self, Error, Observation, Source},
-    resources::{config, domain_state::DomainState, mcp, reference, skill},
+    resources::{
+        account_connectors::chatgpt, config, domain_state::DomainState, mcp, reference, skill,
+    },
     tools::{policy, registry::Registry},
 };
 use std::sync::{Arc, Weak};
@@ -161,6 +163,12 @@ impl Context {
             mcp::instructions::KEY,
             (!servers.is_empty()).then(|| mcp::instructions::render(&servers)),
             mcp::instructions::REMOVED,
+        ));
+        let connectors = self.registry.connectors(&permissions);
+        sources.push(catalog_source(
+            chatgpt::instructions::KEY,
+            (!connectors.is_empty()).then(|| chatgpt::instructions::render(&connectors).into()),
+            chatgpt::instructions::REMOVED,
         ));
         let coordination = match ceiling.project {
             Some(project) => {

@@ -14,13 +14,13 @@ metadata:
 
 ## Overview
 
-A YCoding Session can call tools from the connectors installed in a ChatGPT account and the account's ChatGPT Library. YCoding reads the account's hosted connector catalog for each model request and exposes the tools in Code Mode. Use them only for capabilities that native and local tools cannot supply.
+A YCoding Session can call tools from the connectors installed in a ChatGPT account and the account's ChatGPT Library. YCoding loads the account's hosted connector catalog in the background and exposes the tools in Code Mode. They are ordinary tools: when a request or a link belongs to a connected app (a docs.google.com link belongs to Google Drive), use that connector before webfetch or the browser, without being asked.
 
 ## Availability
 
 - The surface exists only when `account_connectors.chatgpt.enabled` is `true` and a ChatGPT OAuth profile is connected. `account_connectors.chatgpt.profile` names that profile; without it, an OpenAI Session uses its model profile and other Sessions use the active OpenAI profile. API keys are not supported.
 - `account_connectors.chatgpt.connectors` maps a stable connector ID to `allow` or `deny`. A denied connector has no tools, and its captured calls fail.
-- Only connectors the account has installed and consented to appear. YCoding never installs a connector or grants consent; the user does that in ChatGPT.
+- Only connectors the account has installed and consented to appear. `tools.chatgpt.plugins.list` names any source that failed to load under `failures`; `tools.chatgpt.plugins.refresh` loads again at once. YCoding never installs a connector or grants consent; the user does that in ChatGPT.
 - A failed catalog read leaves that provider's tools absent for the current model request; the Session continues and the next request retries discovery. Library tools remain available when the hosted catalog fails.
 
 ## Discovery
@@ -33,7 +33,7 @@ A YCoding Session can call tools from the connectors installed in a ChatGPT acco
 
 - Build arguments from the returned signature. YCoding validates arguments against the tool's input schema and results against its output schema.
 - If a connector declares no output schema and returns text without structured data, Code Mode returns that text.
-- Every connector call and every Library operation except `prepare` asks for permission by default through the `chatgpt_*` rule, then passes the Session guardrail as `mcp_execute`. Permission rules use the registered `chatgpt_<connector ID>_<tool>_<hash>` action, not the Code Mode path.
+- Connector calls and Library operations have the same default permission as configured MCP server tools: allowed unless a rule asks or denies. Each passes the Session guardrail as `mcp_execute`. Permission rules use the registered `chatgpt_<connector ID>_<tool>_<hash>` action, not the Code Mode path.
 - Tool descriptions and annotations come from the provider and grant no authority.
 - Run independent reads with `Promise.all`; run writes one at a time and inspect each result.
 

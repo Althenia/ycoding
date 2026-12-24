@@ -188,7 +188,7 @@ fn latest(
         ])
     });
     Ok(snapshot
-        .index_range::<MessageTable>(
+        .index_range_each::<MessageTable>(
             "session_message_session_type_seq_idx",
             IndexQuery {
                 lower: Bound::Unbounded,
@@ -203,5 +203,5 @@ fn latest(
         )?
         .into_iter()
         .next()
-        .map(|row| row.record))
+        .and_then(|(_, row)| row.ok()))
 }

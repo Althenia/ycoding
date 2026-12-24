@@ -383,10 +383,22 @@ impl Service {
     }
 
     pub async fn suspend(&self, ids: &[session::Id], now: i64) -> Result<(), Error> {
-        let ids = ids.to_vec();
+        let snapshot = self.client.snapshot()?;
+        let mut readable = Vec::with_capacity(ids.len());
+        for id in ids {
+            match snapshot.get::<SessionTable>(&key(id.as_lossless())) {
+                Ok(_) => readable.push(id.clone()),
+                Err(error) if error.stops_start() => return Err(error),
+                Err(_) => {
+                    let id = id.as_lossless().to_utf8().unwrap_or_default();
+                    crate::skip::report("Session suspension", &id, crate::skip::UNREADABLE);
+                }
+            }
+        }
+        drop(snapshot);
         self.client
             .submit_closing(move |tx| {
-                for id in ids {
+                for id in readable {
                     if let Some(mut row) = tx.get::<SessionTable>(&key(id.as_lossless()))?
                         && row.time_suspended.is_none()
                     {

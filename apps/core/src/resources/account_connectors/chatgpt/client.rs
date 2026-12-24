@@ -3,42 +3,11 @@ use super::{
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
 use url::Url;
 
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_PAGES: usize = 16;
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-pub struct DirectoryApp {
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub logo_url: Option<String>,
-    #[serde(default)]
-    pub logo_url_dark: Option<String>,
-    #[serde(default)]
-    pub distribution_channel: Option<String>,
-    #[serde(default)]
-    pub visibility: Option<String>,
-    #[serde(default)]
-    pub labels: Vec<String>,
-    #[serde(default)]
-    pub app_metadata: Option<Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-struct DirectoryListResponse {
-    #[serde(default)]
-    apps: Vec<DirectoryApp>,
-    #[serde(default)]
-    next_token: Option<String>,
-}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct BatchAppToolSummary {
@@ -338,42 +307,6 @@ impl ChatGptBackendClient {
         }
         serde_json::from_slice(&bytes)
             .map_err(|_| Error::InvalidResponse("ChatGPT backend returned malformed JSON".into()))
-    }
-
-    pub async fn list_directory(
-        &self,
-        account: &PreparedAccount,
-        workspace: bool,
-    ) -> Result<Vec<DirectoryApp>, Error> {
-        let path = if workspace {
-            "/connectors/directory/list_workspace"
-        } else {
-            "/connectors/directory/list"
-        };
-        let mut all = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_PAGES {
-            let mut url = Url::parse(&format!("{}{path}", self.base()))
-                .map_err(|_| Error::Transport("Invalid directory URL".into()))?;
-            {
-                let mut pairs = url.query_pairs_mut();
-                pairs.append_pair("external_logos", "true");
-                if let Some(token) = &cursor {
-                    pairs.append_pair("token", token);
-                }
-            }
-            let page: DirectoryListResponse = self
-                .get_json(account, url.as_str(), DEFAULT_PRODUCT_SKU_APPS)
-                .await?;
-            all.extend(page.apps);
-            match page.next_token {
-                Some(next) if !next.is_empty() && cursor.as_deref() != Some(next.as_str()) => {
-                    cursor = Some(next);
-                }
-                _ => break,
-            }
-        }
-        Ok(all)
     }
 
     pub async fn batch_apps(

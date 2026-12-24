@@ -184,22 +184,22 @@ impl projection::Index for Index {
         index.history.load(snapshot)?;
         let mut after: Option<Vec<u8>> = None;
         loop {
-            let page = match snapshot.scan::<RollupTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
+            let page = match crate::skip::page::<RollupTable>(
+                snapshot,
+                after.as_deref(),
                 PAGE_LIMIT,
+                "model incidents",
             ) {
                 Ok(page) => page,
                 Err(Error::UnregisteredTable(_)) => return Ok(index),
                 Err(error) => return Err(error),
             };
-            let done = page.len() < PAGE_LIMIT;
-            after = page.last().map(RollupTable::primary_key);
-            for row in page {
+            after = page.next;
+            for row in page.records {
                 let key = RollupTable::primary_key(&row);
                 index.upsert(key, row);
             }
-            if done {
+            if after.is_none() {
                 return Ok(index);
             }
         }
@@ -225,7 +225,7 @@ impl projection::Index for Index {
             };
             groups.ranked.remove(&rank);
         }
-        match snapshot.get::<RollupTable>(key) {
+        match crate::skip::get::<RollupTable>(snapshot, key, "model incidents") {
             Ok(Some(row)) => self.upsert(key.to_vec(), row),
             Ok(None) | Err(Error::UnregisteredTable(_)) => {}
             Err(error) => return Err(error),
@@ -387,10 +387,18 @@ impl Archive {
             let upper = upper_key
                 .as_deref()
                 .map_or(Bound::Unbounded, Bound::Excluded);
-            let page = self.snapshot.scan::<T>(lower, upper, PAGE_LIMIT)?;
+            let page = self.snapshot.scan_each::<T>(lower, upper, PAGE_LIMIT)?;
             let done = page.len() < PAGE_LIMIT;
-            after = page.last().map(T::primary_key);
-            for record in page {
+            after = page.last().map(|(key, _)| key.clone());
+            for (stored, record) in page {
+                let Ok(record) = record else {
+                    crate::skip::report(
+                        "model incidents",
+                        &crate::skip::item(&stored),
+                        crate::skip::UNREADABLE,
+                    );
+                    continue;
+                };
                 let (key, counts) = row(record, self.by_agent);
                 if !self.totals.contains_key(&key) {
                     self.bytes += group_bytes(&key) + size_of::<Counts>() + 64;

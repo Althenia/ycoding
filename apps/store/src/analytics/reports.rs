@@ -60,6 +60,14 @@ fn component(value: &LosslessString) -> String {
     text
 }
 
+pub(super) fn passed_over(source: &str) {
+    tracing::warn!(
+        source,
+        reason = "a stored record cannot be read",
+        "record left out of the analytics mirror; it is kept unchanged"
+    );
+}
+
 macro_rules! source {
     ($load:ident, $page:ident, $table:ty, $normalize:ident) => {
         fn $load(snapshot: &Snapshot, identity: &[u8]) -> Result<Option<SourceRow>, Error> {
@@ -73,15 +81,26 @@ macro_rules! source {
             after: Option<&[u8]>,
             limit: usize,
         ) -> Result<Vec<SourceRow>, Error> {
-            snapshot
-                .scan::<$table>(
-                    after.map_or(Bound::Unbounded, Bound::Excluded),
+            let mut after = after.map(<[u8]>::to_vec);
+            loop {
+                let records = snapshot.scan_each::<$table>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
                     limit,
-                )?
-                .into_iter()
-                .map($normalize)
-                .collect()
+                )?;
+                let Some((last, _)) = records.last() else {
+                    return Ok(Vec::new());
+                };
+                after = Some(last.clone());
+                let rows = records
+                    .into_iter()
+                    .filter_map(|(_, record)| record.map_err(|_| passed_over(<$table>::NAME)).ok())
+                    .map($normalize)
+                    .collect::<Result<Vec<_>, Error>>()?;
+                if !rows.is_empty() {
+                    return Ok(rows);
+                }
+            }
         }
     };
 }

@@ -336,7 +336,7 @@ impl Service {
                 let prefix = key(&id);
                 let mut after = None;
                 loop {
-                    let rows = tx.index_range::<PendingTable>(
+                    let rows = tx.index_range_each::<PendingTable>(
                         "session_pending_session_admitted_seq_idx",
                         IndexQuery {
                             lower: Bound::Unbounded,
@@ -347,16 +347,16 @@ impl Service {
                             limit: 128,
                         },
                     )?;
-                    if rows
-                        .iter()
-                        .any(|row| row.record.type_.as_str() == Some("compaction"))
-                    {
+                    if rows.iter().any(|(_, row)| {
+                        row.as_ref()
+                            .is_ok_and(|row| row.type_.as_str() == Some("compaction"))
+                    }) {
                         return Ok(Promotion::Missing);
                     }
-                    let Some(last) = rows.last() else {
+                    let Some((last, _)) = rows.last() else {
                         break;
                     };
-                    after = Some(last.cursor.clone());
+                    after = Some(last.clone());
                 }
                 let Some(pending) = tx.get::<PendingTable>(&key(&input_id))? else {
                     return Ok(match tx.get::<MessageTable>(&key(&input_id))? {

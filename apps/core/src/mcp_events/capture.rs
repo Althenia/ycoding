@@ -384,25 +384,27 @@ impl Service {
                 break;
             }
             chain.push(id.clone());
-            current = snapshot
-                .get::<SessionTable>(&tuple_key(&[KeyPart::String(&id)]))
-                .map_err(storage)?
-                .and_then(|row| row.parent_id);
+            current = crate::skip::get::<SessionTable>(
+                &snapshot,
+                &tuple_key(&[KeyPart::String(&id)]),
+                "MCP Events capture",
+            )
+            .map_err(storage)?
+            .and_then(|row| row.parent_id);
         }
         let root = chain.last().cloned().ok_or_else(unavailable)?;
         let mut after: Option<Vec<u8>> = None;
         loop {
-            let rows = snapshot
-                .scan::<SubscriptionTable>(
-                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                    Bound::Unbounded,
-                    100,
-                )
-                .map_err(storage)?;
-            let next = rows.last().map(SubscriptionTable::primary_key);
-            let total = rows.len();
+            let page = crate::skip::page::<SubscriptionTable>(
+                &snapshot,
+                after.as_deref(),
+                100,
+                "MCP Events capture",
+            )
+            .map_err(storage)?;
             let now = (self.deps.clock)();
-            let matched = rows
+            let matched = page
+                .records
                 .into_iter()
                 .filter(|sub| {
                     sub.name.as_str() == Some(notification.name.as_str())
@@ -447,32 +449,35 @@ impl Service {
                     let prefix = tuple_key(&[KeyPart::String(&sub.id)]);
                     let mut cursor = None;
                     loop {
-                        let entries = snapshot
-                            .index_range::<OutboxTable>(
-                                "mcp_event_outbox_subscription_seq_idx",
-                                IndexQuery {
-                                    lower: Bound::Unbounded,
-                                    upper: Bound::Unbounded,
-                                    prefix: Some(&prefix),
-                                    order: IndexOrder::Descending,
-                                    after: cursor.as_ref(),
-                                    limit: 100,
-                                },
-                            )
-                            .map_err(storage)?;
-                        if let Some(found) = entries.iter().find(|entry| {
-                            entry.record.name == row.name
-                                && entry.record.session_id == row.session_id
+                        let entries = crate::skip::index_page::<OutboxTable>(
+                            &snapshot,
+                            "mcp_event_outbox_subscription_seq_idx",
+                            IndexQuery {
+                                lower: Bound::Unbounded,
+                                upper: Bound::Unbounded,
+                                prefix: Some(&prefix),
+                                order: IndexOrder::Descending,
+                                after: cursor.as_ref(),
+                                limit: 100,
+                            },
+                            "MCP Events capture",
+                        )
+                        .map_err(storage)?;
+                        if let Some(found) = entries.records.iter().find(|record| {
+                            record.name == row.name && record.session_id == row.session_id
                         }) {
-                            recent = Some(found.record.clone());
+                            recent = Some(found.clone());
                             break;
                         }
-                        if entries.len() < 100 {
+                        if entries.next.is_none() {
                             break;
                         }
-                        cursor = entries.last().map(|entry| entry.cursor.clone());
+                        cursor = entries.next;
                         crate::exec::yield_now().await;
                     }
+                }
+                if self.recorded(&row.dedupe_key)? {
+                    continue;
                 }
                 self.deps
                     .store
@@ -515,10 +520,10 @@ impl Service {
                     .map_err(storage)?;
                 self.delivery_wake.wake();
             }
-            if total < 100 {
+            if page.next.is_none() {
                 break;
             }
-            after = next;
+            after = page.next;
             crate::exec::yield_now().await;
         }
         Ok(())

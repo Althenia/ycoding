@@ -258,32 +258,39 @@ macro_rules! table {
             const INDEXES: &'static [crate::IndexDefinition] = $indexes;
             fn primary_key($r: &Self::Record) -> Vec<u8> { $primary }
             fn encode($r: &Self::Record) -> Result<Vec<u8>, crate::Error> {
-                Self::validate($r)?;
-                let mut bytes = Vec::new();
-                $(crate::session::codec::Field::encode(&$r.$field, &mut bytes)?;)*
-                $(crate::session::codec::Field::encode(&$r.$added, &mut bytes)?;)*
-                Ok(crate::compression::encode_framed($version, &bytes))
+                crate::compression::encode_framed($version, &Self::body($r)?)
             }
             fn logical_size($r: &Self::Record) -> Result<usize, crate::Error> {
-                Self::validate($r)?;
-                let mut bytes = Vec::new();
-                $(crate::session::codec::Field::encode(&$r.$field, &mut bytes)?;)*
-                $(crate::session::codec::Field::encode(&$r.$added, &mut bytes)?;)*
-                Ok(1 + bytes.len())
+                Ok(1 + Self::body($r)?.len())
             }
             fn decode(input: &[u8]) -> Result<Self::Record, crate::Error> {
                 let (version, body) = crate::compression::decode_framed(input)
                     .map_err(|_| crate::Error::Incompatible("domain record version"))?;
                 if !matches!(version, $accepted) { return Err(crate::Error::Incompatible("domain record version")); }
                 let mut input: &[u8] = &body;
-                let record = $record { $($field: <$ty as crate::session::codec::Field>::decode(&mut input)?,)* $($added: if version < $since { None } else { <$added_ty as crate::session::codec::Field>::decode(&mut input)? }),* };
+                let mut record = $record { $($field: <$ty as crate::session::codec::Field>::decode(&mut input)?,)* $($added: if version < $since { None } else { <$added_ty as crate::session::codec::Field>::decode(&mut input)? }),* };
                 if !input.is_empty() { return Err(crate::Error::Incompatible("trailing domain record bytes")); }
+                crate::session::shorten::bound(&mut record, body.len());
                 Self::validate(&record)?;
                 Ok(record)
             }
             fn index_key($index: &crate::IndexDefinition, $r: &Self::Record) -> Result<Option<Vec<u8>>, crate::Error> { $index_key }
         }
         impl $table {
+            fn fields($r: &$record) -> Result<Vec<u8>, crate::Error> {
+                let mut bytes = Vec::new();
+                $(crate::session::codec::Field::encode(&$r.$field, &mut bytes)?;)*
+                $(crate::session::codec::Field::encode(&$r.$added, &mut bytes)?;)*
+                Ok(bytes)
+            }
+            fn body($r: &$record) -> Result<Vec<u8>, crate::Error> {
+                Self::validate($r)?;
+                let bytes = Self::fields($r)?;
+                match crate::session::shorten::oversized($r, bytes.len()) {
+                    Some(short) => Self::fields(&short),
+                    None => Ok(bytes),
+                }
+            }
             fn validate($r: &$record) -> Result<(), crate::Error> {
                 let _ = $r;
                 $validate

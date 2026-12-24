@@ -33,7 +33,7 @@ YCoding is for developers who want an agent that works in their own checkout wit
 
 ## Quick start
 
-The installer ships Apple Silicon builds. It needs `curl`, `tar`, and `shasum` or `sha256sum`.
+The installer ships Apple Silicon builds and, from 0.4.6, Linux x64 builds. It needs `curl`, `tar`, and `shasum` or `sha256sum`.
 
 ```sh
 curl -fsSL https://ycoding.althenia.app/install.sh | sh
@@ -54,8 +54,11 @@ Type `/connect` in the composer to add a provider profile, then describe your ta
 | Give the Session a goal to keep working toward | `/goal <objective>` |
 | See what is waiting for a decision, from any shell | `ycoding decision list` |
 | Start, stop or inspect the background runtime | `ycoding service status` |
+| Take the prompts, agents and commands of a new release | `ycoding config update --check`, then `ycoding config update` |
 
 `ycoding --help` lists every option. See [installation](https://ycoding.althenia.app/docs/installation) for version selection and signature checks.
+
+On Linux x64 the installer puts the terminal, the runtime and the Chrome host in `~/.ycoding/bin`; there is no Desktop app. It needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13); the installer stops on an older glibc and on musl. Sandboxed commands also need [bubblewrap](https://github.com/containers/bubblewrap): `sudo apt install bubblewrap`. Without it, or where the system forbids unprivileged user namespaces (the default on Ubuntu 23.10 and newer, `sysctl kernel.apparmor_restrict_unprivileged_userns`), a sandboxed command does not run and reports why. `ycoding update` updates a Linux installation. To remove it, run `ycoding service stop`, then delete `~/.ycoding/bin` and `~/.config/google-chrome/NativeMessagingHosts/com.ycoding.extension.json` (`chromium` in place of `google-chrome` for Chromium). Configuration and Sessions under `~/.ycoding` stay.
 
 If Chrome can’t find the native host after an update, open Chrome once and run `sh install.sh --repair-chrome-host` with the current downloaded installer. This restores missing registrations without reinstalling YCoding or restarting the service. Reload the unpacked extension and choose **Connect**.
 

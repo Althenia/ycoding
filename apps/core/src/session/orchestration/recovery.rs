@@ -12,6 +12,7 @@ use crate::{
         review_fold,
         usage_attribution::{self, Attribution},
     },
+    skip,
 };
 use std::ops::Bound;
 use ycoding_schema::{
@@ -26,10 +27,31 @@ use ycoding_store::{
     tuple_key,
 };
 
+const TASKS: &str = "managed task recovery";
+
+pub(super) fn skip_failed<T>(
+    session: &LosslessString,
+    result: Result<T, Error>,
+) -> Result<Option<T>, Error> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::Store(error)) if error.stops_start() => Err(Error::Store(error)),
+        Err(_) => {
+            skip::report(
+                TASKS,
+                &session.to_utf8().unwrap_or_default(),
+                skip::UNUSABLE,
+            );
+            Ok(None)
+        }
+    }
+}
+
 const IN_FLIGHT: &str =
     "The child process ended during an in-flight model attempt. The attempt was not replayed.";
 const NO_PENDING: &str =
     "The child process ended without durable pending work. Provider execution was not replayed.";
+const UNREADABLE_REPLY: &str = "Its last reply can't be read, so it was not resumed";
 const NOT_RESUMED: &str =
     "The service restarted while the child task was active. Provider execution was not resumed.";
 const NOT_RESUMED_AGAIN: &str = "The service restarted again before the recovered child task completed a step. Provider execution was not resumed.";
@@ -106,9 +128,7 @@ impl Service {
         let client = self.sessions.client.clone();
         Ok(
             crate::exec::spawn_blocking(move || -> Result<Vec<Task>, ycoding_store::Error> {
-                let mut rows = client
-                    .snapshot()?
-                    .scan::<TaskTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
+                let mut rows = skip::all::<TaskTable>(&client.snapshot()?, TASKS)?
                     .into_iter()
                     .filter(|row| {
                         matches!(
@@ -165,22 +185,28 @@ impl Service {
             if processes.task_owner(&row) != ledger::Owner::Absent {
                 continue;
             }
-            let child_id = session_id(&row.session_id)?;
-            let guard = self.lock(&row.session_id).await;
-            let Some(action) = self.restart_task(&row, &child_id).await? else {
-                continue;
-            };
-            recovered += 1;
-            drop(guard);
-            match action {
-                Restart::Settled => self.release_reservation(&child_id),
-                Restart::Held => {}
-                Restart::Wake => self.execution.wake(&child_id)?,
-                Restart::Resume => {
-                    if let Err(error) = self.execution.resume(&child_id).await {
-                        tracing::warn!(%error, "recovered child execution was not admitted");
+            let restarted = async {
+                let child_id = session_id(&row.session_id)?;
+                let guard = self.lock(&row.session_id).await;
+                let Some(action) = self.restart_task(&row, &child_id).await? else {
+                    return Ok(false);
+                };
+                drop(guard);
+                match action {
+                    Restart::Settled => self.release_reservation(&child_id),
+                    Restart::Held => {}
+                    Restart::Wake => self.execution.wake(&child_id)?,
+                    Restart::Resume => {
+                        if let Err(error) = self.execution.resume(&child_id).await {
+                            tracing::warn!(%error, "recovered child execution was not admitted");
+                        }
                     }
                 }
+                Ok::<_, Error>(true)
+            }
+            .await;
+            if skip_failed(&row.session_id, restarted)? == Some(true) {
+                recovered += 1;
             }
         }
         Ok(recovered)
@@ -240,6 +266,16 @@ impl Service {
                     row,
                     sequence,
                     vec![lost(crate::session::execution::interrupted::INVALID_STEP)],
+                    Restart::Settled,
+                )
+                .await;
+        }
+        if history::latest_is_unreadable(&snapshot, child_id, "assistant")? {
+            return self
+                .commit_restart(
+                    row,
+                    sequence,
+                    vec![lost(UNREADABLE_REPLY)],
                     Restart::Settled,
                 )
                 .await;
@@ -624,11 +660,7 @@ impl Service {
         let client = self.sessions.client.clone();
         let rows =
             crate::exec::spawn_blocking(move || -> Result<Vec<Task>, ycoding_store::Error> {
-                let mut rows = client.snapshot()?.scan::<TaskTable>(
-                    Bound::Unbounded,
-                    Bound::Unbounded,
-                    usize::MAX,
-                )?;
+                let mut rows = skip::all::<TaskTable>(&client.snapshot()?, TASKS)?;
                 rows.sort_by(|left, right| {
                     (left.time_created, &left.session_id)
                         .cmp(&(right.time_created, &right.session_id))
@@ -639,15 +671,17 @@ impl Service {
             .map_err(|_| ycoding_store::Error::Rejected("task recovery scan failed"))??;
         let mut acted = 0;
         for row in rows {
-            let child_id = session_id(&row.session_id)?;
-            let _guard = self.lock(&row.session_id).await;
-            let Some(latest) = self.task(&child_id)? else {
-                continue;
-            };
-            if self
-                .recover_task(&child_id, &state_of(&latest), latest.attempt_started != 0)
-                .await?
-            {
+            let recovered = async {
+                let child_id = session_id(&row.session_id)?;
+                let _guard = self.lock(&row.session_id).await;
+                let Some(latest) = self.task(&child_id)? else {
+                    return Ok(false);
+                };
+                self.recover_task(&child_id, &state_of(&latest), latest.attempt_started != 0)
+                    .await
+            }
+            .await;
+            if skip_failed(&row.session_id, recovered)? == Some(true) {
                 acted += 1;
             }
         }

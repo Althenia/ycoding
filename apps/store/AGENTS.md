@@ -17,7 +17,7 @@ It does not own the events' meaning (`apps/schema`), projection, retention eligi
 | --- | --- |
 | `src/dispatch.rs` | Ordered per-observer mailboxes, lag notifications, callback isolation and the test drain fence. |
 | `src/engine.rs` | Writer thread, priority interactive (`submit`) and background (`submit_background`) queues with 8:1 fairness, group-commit `Durability::Immediate` flushing (aborting `!dirty` transactions), `RwLock` database handle, fast `Observers` + `observe_shutdown`, snapshot limits, `Database::close()`, offline `Store::compact`, index maintenance |
-| `src/compression.rs` | Transparent version-flagged (`0x80`) `flate2` raw-deflate framing (`>= 256 B`, bounded inflate) for domain tables and `usage_cells` |
+| `src/compression.rs` | Transparent version-flagged (`0x80`) `flate2` raw-deflate framing (`>= 256 B`; saves up to 128 MiB, inflates up to 1 GiB) for domain tables and `usage_cells` |
 | `src/catalog.rs`, `src/key.rs`, `src/metadata.rs` | Table and index declarations, key codec, `storage_metadata` verification |
 | `src/native/mod.rs` | `catalog(DatabaseKind)`: the exact table set of each database |
 | `src/upgrade.rs`, `src/upgrade/` | Pinned predecessor manifests, backed-up upgrade to the current catalog, row converters and `projections.rs` replay checks |

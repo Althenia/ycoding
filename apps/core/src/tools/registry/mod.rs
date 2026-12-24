@@ -52,6 +52,9 @@ pub trait Tool: Send + Sync {
     fn code_path(&self) -> Option<&LosslessString> {
         None
     }
+    fn connector(&self) -> Option<(&str, &str)> {
+        None
+    }
     fn mcp(&self) -> Option<&super::builtin::mcp::Call> {
         None
     }
@@ -493,26 +496,32 @@ impl Registry {
             codemode.retain(|_, entry| entry.tool.external_support() == ExternalSupport::Session);
         }
         if expose_code_tools {
-            let codemode_only_count = codemode
+            let exposed_empty = codemode.is_empty();
+            let exposable = codemode
+                .iter()
+                .filter(|(_, entry)| !execute_allowed || entry.tool.connector().is_none())
+                .map(|(name, entry)| (name.clone(), entry.clone()))
+                .collect::<BTreeMap<_, _>>();
+            let codemode_only_count = exposable
                 .keys()
                 .filter(|name| !direct.contains_key(*name))
                 .count();
-            let execute_slot = usize::from(execute_allowed && !codemode.is_empty());
+            let execute_slot = usize::from(execute_allowed && !exposed_empty);
             let remaining = MAX_EXPOSED_DIRECT_TOOLS.saturating_sub(direct.len() + execute_slot);
             if codemode_only_count <= remaining {
                 direct.extend(
-                    codemode
+                    exposable
                         .iter()
                         .map(|(name, entry)| (name.clone(), entry.clone())),
                 );
             } else if execute_allowed {
-                let non_app_count = codemode
+                let non_app_count = exposable
                     .keys()
                     .filter(|name| !direct.contains_key(*name))
                     .filter(|name| !name.starts_with("ycoding_app_"))
                     .count();
                 if non_app_count <= remaining {
-                    let extras: Vec<(String, Entry)> = codemode
+                    let extras: Vec<(String, Entry)> = exposable
                         .iter()
                         .filter(|(name, _)| !direct.contains_key(*name))
                         .filter(|(name, _)| !name.starts_with("ycoding_app_"))
@@ -521,12 +530,12 @@ impl Registry {
                     direct.extend(extras);
                 }
             } else {
-                let extras: Vec<(String, Entry)> = codemode
+                let extras: Vec<(String, Entry)> = exposable
                     .iter()
                     .filter(|(name, _)| !direct.contains_key(*name))
                     .filter(|(name, _)| !name.starts_with("ycoding_app_"))
                     .chain(
-                        codemode
+                        exposable
                             .iter()
                             .filter(|(name, _)| !direct.contains_key(*name))
                             .filter(|(name, _)| name.starts_with("ycoding_app_")),
@@ -588,6 +597,19 @@ impl Registry {
             codemode.clear();
         }
         (direct, codemode)
+    }
+    pub fn connectors(&self, permissions: &[permission::Rule]) -> Vec<(String, String)> {
+        let (_, codemode, execute_allowed) = self.select_entries(permissions);
+        if !execute_allowed {
+            return Vec::new();
+        }
+        codemode
+            .values()
+            .filter_map(|entry| entry.tool.connector())
+            .map(|(slug, name)| (slug.to_owned(), name.to_owned()))
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .collect()
     }
     fn select_entries(
         &self,

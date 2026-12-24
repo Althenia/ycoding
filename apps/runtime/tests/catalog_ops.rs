@@ -682,7 +682,7 @@ async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_
         assert_eq!(units(&god.name), "God");
         assert_eq!(god.mode, 2);
         assert!(units(god.system.as_ref().unwrap()).contains("You are god, the orchestrator"));
-        assert_eq!(god.permissions.items.len(), 21);
+        assert_eq!(god.permissions.items.len(), 20);
         for action in ["browser_script", "sandbox_escalation"] {
             let rule = god
                 .permissions

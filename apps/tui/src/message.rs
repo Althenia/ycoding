@@ -5404,11 +5404,11 @@ fn compaction_lifecycle(frame: &mut Frame, message: &Value, zone: Option<i64>) {
             format!("~ compacting · {trigger}")
         }),
         ("completed", Some((excluded, input, retained))) => format!(
-            "~ Conversation compacted · {excluded} items excluded · {} → {} tokens",
+            "~ compacted · {excluded} items excluded · {} → {} tokens",
             tokens(input),
             tokens(retained)
         ),
-        ("completed", None) => "~ Conversation compacted".to_owned(),
+        ("completed", None) => "~ compacted".to_owned(),
         _ => match field(message, "code") {
             Some("cancelled") => "~ compaction cancelled".to_owned(),
             Some("superseded") => "~ compaction superseded".to_owned(),
@@ -5765,7 +5765,7 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
             let cancelled = status == "failed" && message["error"]["type"] == "aborted";
             frame.blank();
             let mut label = if status == "completed" {
-                "~ Conversation compacted"
+                "~ compacted"
             } else {
                 "Compaction"
             }
@@ -7901,10 +7901,10 @@ width boundary|t14
             owner: "ses_palette_keyboard".into(),
             label: "Main chat".into(),
             id: "sh_wait".into(),
-            location: Location {
+            location: Some(Location {
                 directory: "/tmp/ycoding/palette-keyboard".into(),
                 workspace_id: None,
-            },
+            }),
             info: json!({"command": "sleep 60", "status": status, "time": {"started": 0}}),
         };
         let mut quiet = app(thought_and_tools(json!("stop")));

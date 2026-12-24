@@ -2,19 +2,19 @@ use super::{Error, ExecutionMode, Service, State};
 use crate::{
     platform::keep_awake,
     session::{family, key, pending, projector, store},
+    skip,
 };
 use maitake_sync::{OwnedMutexGuard, blocking::DefaultMutex};
 use std::{
     collections::BTreeMap,
     future::Future,
-    ops::Bound,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 use ycoding_schema::{
     JsonValue, LosslessString, ObjectEncoder, session, stringify_json, usage_anchor,
 };
 use ycoding_store::{
-    Client, Snapshot, TableSpec,
+    Client, Snapshot,
     session::{NewEvent, SessionTable},
 };
 
@@ -186,16 +186,13 @@ impl Service {
                 let mut after = None;
                 let mut collected = Vec::new();
                 loop {
-                    let page = snapshot.scan::<SessionTable>(
-                        after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                        Bound::Unbounded,
+                    let page = skip::page::<SessionTable>(
+                        &snapshot,
+                        after.as_deref(),
                         128,
+                        "sleep keep-awake holds",
                     )?;
-                    let Some(last) = page.last() else {
-                        return Ok(collected);
-                    };
-                    after = Some(SessionTable::primary_key(last));
-                    for row in page {
+                    for row in page.records {
                         let state = State::read(row.autonomy.as_ref());
                         let in_flight_goal = state
                             .goal_request
@@ -217,6 +214,10 @@ impl Service {
                             });
                         }
                     }
+                    let Some(next) = page.next else {
+                        return Ok(collected);
+                    };
+                    after = Some(next);
                 }
             },
         )

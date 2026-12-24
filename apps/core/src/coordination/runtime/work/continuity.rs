@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     coordination::{authority, service::pause_key},
-    session::{execution::interrupted, index::SessionIndexSnapshot},
+    session::index::SessionIndexSnapshot,
 };
 use ycoding_store::coordination::{Member, members};
 
@@ -258,8 +258,11 @@ impl<'a> Projection<'a> {
         let id = caller.as_lossless();
         if unavailable(self.snapshot, caller)?
             || self.index.activity.lost_roots.contains(id)
-            || latest_lifecycle(self.snapshot, id)?
-                .is_some_and(|e| e.type_.as_str() == Some("session.execution.interrupted.1"))
+            || match latest_lifecycle(self.snapshot, id)? {
+                Lifecycle::Known(event) => event
+                    .is_some_and(|e| e.type_.as_str() == Some("session.execution.interrupted.1")),
+                Lifecycle::Unknown => true,
+            }
             || recovery_held(self.index, caller)
         {
             return Ok(false);
@@ -445,7 +448,10 @@ impl<'a> Projection<'a> {
         } else {
             false
         };
-        let lifecycle = latest_lifecycle(self.snapshot, id)?;
+        let (lifecycle, unknown) = match latest_lifecycle(self.snapshot, id)? {
+            Lifecycle::Known(event) => (event, false),
+            Lifecycle::Unknown => (None, true),
+        };
         let interrupted = lifecycle
             .as_ref()
             .is_some_and(|e| e.type_.as_str() == Some("session.execution.interrupted.1"));
@@ -457,6 +463,7 @@ impl<'a> Projection<'a> {
                 (_, Some("session.execution.started.1")) => !active,
                 _ => false,
             });
+        let unknown = unknown && !active;
         let state = if stopped {
             "stopped"
         } else if uncertain {
@@ -467,6 +474,8 @@ impl<'a> Projection<'a> {
             "pending"
         } else if active {
             "running"
+        } else if unknown {
+            "unknown"
         } else if let Some((task, dispatched)) = assignment {
             if task.state == c::TaskState::Queued
                 && task.depends_on_task_ids.iter().any(|id| {
@@ -503,7 +512,7 @@ impl<'a> Projection<'a> {
             state: state.into(),
             task_id: task.map(|t| t.task_id.clone()),
             pending,
-            uncertain,
+            uncertain: uncertain || unknown,
             stopped,
             note,
         })
@@ -514,26 +523,4 @@ fn number(value: u64) -> Result<NonNegativeInt, Error> {
     Ok(NonNegativeInt::new(
         value.try_into().map_err(|_| invalid_book())?,
     )?)
-}
-
-fn latest_lifecycle(snapshot: &Snapshot, id: &LosslessString) -> Result<Option<Event>, Error> {
-    let mut latest = None;
-    for kind in interrupted::LIFECYCLE_TYPES {
-        if let Some(entry) = event_page(
-            snapshot,
-            &event_prefix(id, kind),
-            IndexOrder::Descending,
-            None,
-            None,
-            1,
-        )?
-        .pop()
-            && latest
-                .as_ref()
-                .is_none_or(|event: &Event| event.seq < entry.record.seq)
-        {
-            latest = Some(entry.record);
-        }
-    }
-    Ok(latest)
 }

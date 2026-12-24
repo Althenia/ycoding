@@ -239,7 +239,7 @@ pub(crate) enum Op {
         view: String,
         id: String,
         owner: String,
-        location: Location,
+        location: Option<Location>,
     },
 }
 
@@ -1903,7 +1903,7 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
                 info: Value::Null,
             };
             let result = async {
-                crate::shell::verify(client, &view, &shell)
+                let (_, location) = crate::shell::verify(client, &view, &shell)
                     .await
                     .map_err(|error| error.to_string())?;
                 let owner = read(
@@ -1916,7 +1916,7 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
                 let (operation, scope, request) = if owner["data"]["scope"] == "standalone" {
                     (
                         "shell.remove",
-                        Scope::Location(shell.location.clone()),
+                        Scope::Location(location),
                         json!({"query":{},"params":{"id":shell.id}}),
                     )
                 } else {
@@ -4078,7 +4078,7 @@ mod tests {
             id: id.into(),
             owner: "ses_palette_keyboard".into(),
             label: "Main chat".into(),
-            location: app.location.clone(),
+            location: Some(app.location.clone()),
             info: json!({"id": id, "status": status, "command": "sleep 5", "time": {"started": 1}}),
         };
         app.shells = vec![shell("sh_1", "running"), shell("sh_2", "exited")];
@@ -4089,7 +4089,7 @@ mod tests {
                 view: "ses_palette_keyboard".into(),
                 id: "sh_1".into(),
                 owner: "ses_palette_keyboard".into(),
-                location: app.location.clone(),
+                location: Some(app.location.clone()),
             })
         );
         app.drafting_key(Key::Down, SIZE);

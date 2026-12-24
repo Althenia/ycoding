@@ -1,5 +1,9 @@
 use super::ceiling;
-use crate::session::autonomy::{self, Effective, State};
+use super::wildcard;
+use crate::{
+    resources::config::UNKNOWN_RULES,
+    session::autonomy::{self, DecisionMode, Effective, State},
+};
 use futures_channel::oneshot;
 use std::{
     collections::BTreeSet,
@@ -35,6 +39,7 @@ pub struct SessionAuthority {
     pub configured: permission::Ruleset,
     pub autonomy: Effective,
     pub root_autonomy: Effective,
+    pub unknown_rules: bool,
 }
 
 #[derive(Debug)]
@@ -81,21 +86,64 @@ impl Authority {
                 effect: permission::Effect("deny".into()),
             }]
         });
+        let unknown = configured
+            .iter()
+            .any(|rule| rule.action.as_str() == Some(UNKNOWN_RULES));
+        if unknown {
+            configured = ask_everything(configured);
+        }
         if let Some(ceiling) = &session.permission {
             configured.extend(ceiling::read(ceiling.value()));
         }
+        let effective = |mut effective: Effective| {
+            if unknown {
+                effective.permissions = DecisionMode::Manual;
+                effective.guardrails = DecisionMode::Manual;
+            }
+            effective
+        };
         Ok(SessionAuthority {
+            unknown_rules: unknown,
             session_id: id.clone(),
             root_session_id: SessionId::new(root.id).map_err(|_| Error::InvalidSession)?,
             agent,
             configured,
-            autonomy: autonomy::effective_in(&snapshot, id).map_err(|error| match error {
-                autonomy::Error::NotFound(id) => Error::NotFound(id),
-                autonomy::Error::Store(error) => Error::Store(error),
-            })?,
-            root_autonomy: State::read(root.autonomy.as_ref()).effective(),
+            autonomy: effective(autonomy::effective_in(&snapshot, id).map_err(
+                |error| match error {
+                    autonomy::Error::NotFound(id) => Error::NotFound(id),
+                    autonomy::Error::Store(error) => Error::Store(error),
+                },
+            )?),
+            root_autonomy: effective(State::read(root.autonomy.as_ref()).effective()),
         })
     }
+}
+
+const SESSION_ONLY_ACTIONS: [&str; 4] = ["todowrite", "question", "goal", "task_complete"];
+
+fn ask_everything(rules: permission::Ruleset) -> permission::Ruleset {
+    rules
+        .into_iter()
+        .flat_map(|rule| {
+            if rule.effect.0.as_str() != Some("allow") {
+                return vec![rule];
+            }
+            let kept = SESSION_ONLY_ACTIONS
+                .iter()
+                .filter(|action| wildcard(&(**action).into(), &rule.action))
+                .map(|action| permission::Rule {
+                    action: (*action).into(),
+                    ..rule.clone()
+                })
+                .collect::<Vec<_>>();
+            std::iter::once(permission::Rule {
+                effect: permission::Effect("ask".into()),
+                ..rule
+            })
+            .chain(kept)
+            .collect()
+        })
+        .collect()
 }
 
 pub struct Wait<T> {

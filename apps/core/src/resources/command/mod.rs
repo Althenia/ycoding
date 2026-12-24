@@ -4,6 +4,40 @@ use super::{
 };
 use std::path::Path;
 use ycoding_schema::{DomainDecode, DomainEncode, JsonValue, LosslessString, command::Info};
+
+pub(crate) const SHIPPED: &[(&str, &str)] = &[
+    ("learn.md", include_str!("commands/learn.md")),
+    ("dev:analyze.md", include_str!("commands/dev/analyze.md")),
+    (
+        "dev:autonomous.md",
+        include_str!("commands/dev/autonomous.md"),
+    ),
+    (
+        "dev:brainstorm.md",
+        include_str!("commands/dev/brainstorm.md"),
+    ),
+    ("dev:debug.md", include_str!("commands/dev/debug.md")),
+    ("dev:design.md", include_str!("commands/dev/design.md")),
+    (
+        "dev:implement.md",
+        include_str!("commands/dev/implement.md"),
+    ),
+    ("dev:plan.md", include_str!("commands/dev/plan.md")),
+    ("dev:test.md", include_str!("commands/dev/test.md")),
+    ("dev:verify.md", include_str!("commands/dev/verify.md")),
+    ("ui:audit.md", include_str!("commands/ui/audit.md")),
+    ("ui:build.md", include_str!("commands/ui/build.md")),
+    ("ui:design.md", include_str!("commands/ui/design.md")),
+    ("ui:fix.md", include_str!("commands/ui/fix.md")),
+    ("ui:polish.md", include_str!("commands/ui/polish.md")),
+    ("ui:proposal.md", include_str!("commands/ui/proposal.md")),
+    ("ui:redesign.md", include_str!("commands/ui/redesign.md")),
+    ("ui:research.md", include_str!("commands/ui/research.md")),
+    ("ui:revamp.md", include_str!("commands/ui/revamp.md")),
+    ("ui:system.md", include_str!("commands/ui/system.md")),
+    ("ui:update.md", include_str!("commands/ui/update.md")),
+];
+
 #[derive(Clone, Default)]
 pub struct Service {
     pub event_source: crate::event_feed::EventSource,

@@ -83,10 +83,11 @@ impl Common {
                 });
             }
         }
-        let mut start = tuple_key(&[KeyPart::I64(hour - 30 * 24 - 1)]);
+        let start = tuple_key(&[KeyPart::I64(hour - 30 * 24 - 1)]);
+        let mut lower = Bound::Included(start);
         loop {
-            let page = match snapshot.scan::<BucketTable>(
-                Bound::Included(&start),
+            let page = match snapshot.scan_each::<BucketTable>(
+                lower.as_ref().map(Vec::as_slice),
                 Bound::Unbounded,
                 PAGE_LIMIT,
             ) {
@@ -94,9 +95,17 @@ impl Common {
                 result => result?,
             };
             let done = page.len() < PAGE_LIMIT;
-            for row in page {
-                start = BucketTable::primary_key(&row);
-                index.change(Arc::from(start.as_slice()), Arc::new(row), 1);
+            for (key, row) in page {
+                lower = Bound::Excluded(key.clone());
+                let Ok(row) = row else {
+                    crate::skip::report(
+                        "model incidents",
+                        &crate::skip::item(&key),
+                        crate::skip::UNREADABLE,
+                    );
+                    continue;
+                };
+                index.change(Arc::from(key.as_slice()), Arc::new(row), 1);
                 if index.frames.is_empty() {
                     return Ok(index);
                 }
@@ -104,7 +113,6 @@ impl Common {
             if done {
                 return Ok(index);
             }
-            start.push(0);
         }
     }
 
@@ -167,7 +175,7 @@ impl Common {
         if let Some(old) = self.rows.remove(key) {
             self.change(key.into(), old, -1);
         }
-        if let Some(row) = snapshot.get::<BucketTable>(key)?
+        if let Some(row) = crate::skip::get::<BucketTable>(snapshot, key, "model incidents")?
             && row.bucket >= self.hour - 30 * 24 - 1
         {
             self.change(key.into(), Arc::new(row), 1);

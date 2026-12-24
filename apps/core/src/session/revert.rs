@@ -365,12 +365,26 @@ fn history(
     session_id: &session::Id,
     message_id: &session_message::Id,
 ) -> Result<Vec<Step>, Error> {
-    let boundary = snapshot.get::<MessageTable>(&key(message_id.as_lossless()))?;
+    let boundary = snapshot
+        .get::<MessageTable>(&key(message_id.as_lossless()))
+        .map_err(|error| unreadable(error, message_id))?;
     super::history_pruning::validate_target(session_id, boundary.as_ref(), || {
         super::history_pruning::checkpoint(snapshot, session_id)
     })
     .map_err(|error| target_error(session_id, message_id, error))?;
     let boundary = boundary.expect("validated boundary");
+    if !super::history::all_readable(
+        snapshot,
+        session_id.as_lossless(),
+        Bound::Included(boundary.seq),
+        Bound::Unbounded,
+    )? {
+        return Err(Error::NoSnapshot {
+            reason:
+                "a later message can't be read, and undoing would remove it (it is still stored)"
+                    .into(),
+        });
+    }
     let assistant = LosslessString::from("assistant");
     let prefix = tuple_key(&[
         KeyPart::String(session_id.as_lossless()),
@@ -442,6 +456,18 @@ fn history(
                 writes,
             });
         }
+    }
+}
+
+fn unreadable(error: StoreError, message_id: &session_message::Id) -> Error {
+    if error.stops_start() {
+        return Error::Store(error);
+    }
+    Error::NoSnapshot {
+        reason: format!(
+            "message {} can't be read (it is still stored)",
+            String::from_utf16_lossy(&message_id.as_lossless().code_units().collect::<Vec<_>>())
+        ),
     }
 }
 

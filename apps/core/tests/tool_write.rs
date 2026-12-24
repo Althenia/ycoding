@@ -163,6 +163,33 @@ async fn creates_overwrites_preserves_bom_and_permission_denial_has_no_effect() 
         file.get(&"additions".into()),
         Some(&JsonValue::Number(200_000.0))
     );
+    let mut patches = Vec::new();
+    for letter in ["a", "b"] {
+        let content = format!(
+            r#"{{"path":"src/half.txt","content":"{}"}}"#,
+            letter.repeat(1_900_000)
+        );
+        let output = registry
+            .materialize(&[])
+            .invoke("write", parse_json(&content).unwrap(), context.clone())
+            .await
+            .unwrap();
+        let JsonValue::Object(structured) = output.output.unwrap().structured else {
+            panic!("expected structured output")
+        };
+        let Some(JsonValue::Array(files)) = structured.get(&"files".into()) else {
+            panic!("expected a file change")
+        };
+        let [JsonValue::Object(file)] = files.as_slice() else {
+            panic!("expected one file change")
+        };
+        let Some(JsonValue::String(patch)) = file.get(&"patch".into()) else {
+            panic!("expected patch text")
+        };
+        patches.push(patch.len());
+    }
+    assert!(patches[0] > 1_900_000);
+    assert_eq!(patches[1], 0);
     fixture.rules.lock().unwrap().push(permission::Rule {
         action: "edit".into(),
         resource: "*".into(),

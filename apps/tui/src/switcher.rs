@@ -1442,7 +1442,7 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
         panel.lines.truncate(dialog::LIST_TOP);
         panel.lines.extend([
             blank(),
-            dialog::row(width, vec![(4, message.into(), style(ink, PANEL, false))]),
+            dialog::row(width, vec![(4, message, style(ink, PANEL, false))]),
             blank(),
         ]);
     } else {
@@ -1570,17 +1570,28 @@ fn tabs(app: &App, panel: &mut Panel) {
     }
 }
 
-fn empty(app: &App, filter: &str) -> (&'static str, Color) {
+pub(crate) fn unloaded(app: &App) -> bool {
+    app.session_list_error.is_some()
+        && app.list.is_empty()
+        && matches!(&app.modal, Modal::Sessions(select) if select.filter.text().is_empty())
+}
+
+fn empty(app: &App, filter: &str) -> (String, Color) {
     if filter.is_empty() {
-        return ("No sessions available", SUBDUED);
+        return match &app.session_list_error {
+            Some(error) if app.list.is_empty() => {
+                (format!("{} · r retry", crate::terminal::safe(error)), ERROR)
+            }
+            _ => ("No sessions available".into(), SUBDUED),
+        };
     }
     match &app.switcher.search {
         Some((query, Err(_))) if query == filter => (
-            "Could not search sessions. Change the search to try again.",
+            "Could not search sessions. Change the search to try again.".into(),
             ERROR,
         ),
-        Some((query, Ok(_))) if query == filter => ("No sessions found", SUBDUED),
-        _ => ("Searching sessions…", SUBDUED),
+        Some((query, Ok(_))) if query == filter => ("No sessions found".into(), SUBDUED),
+        _ => ("Searching sessions…".into(), SUBDUED),
     }
 }
 

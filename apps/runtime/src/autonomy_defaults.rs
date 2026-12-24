@@ -116,6 +116,9 @@ pub async fn set(
 }
 
 pub(crate) async fn apply_to_new_root(core: &Core, id: &session::Id) {
+    if core.repair {
+        return;
+    }
     let Ok(defaults) = read(core).await else {
         return;
     };

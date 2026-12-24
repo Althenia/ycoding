@@ -9,10 +9,10 @@ use crate::session::{
     family, key,
     prompt_cache::{canonical_json, sha256},
 };
+use crate::skip;
 use async_channel as mpsc;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    ops::Bound,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 use ycoding_schema::{JsonObject, JsonValue, session};
@@ -258,40 +258,26 @@ impl Service {
                 family.push_back(child);
             }
             let prefix = key(&member);
-            let mut after = None;
-            loop {
-                let page = snapshot.index_range::<SessionTable>(
+            members.extend(
+                skip::index_all::<SessionTable>(
+                    &snapshot,
                     "session_parent_idx",
-                    ycoding_store::IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&prefix),
-                        order: ycoding_store::IndexOrder::Ascending,
-                        after: after.as_ref(),
-                        limit: 128,
-                    },
-                )?;
-                let Some(last) = page.last() else { break };
-                after = Some(last.cursor.clone());
-                members.extend(page.into_iter().map(|entry| entry.record.id));
-            }
-            let mut after = None;
-            loop {
-                let page = snapshot.index_range::<TaskTable>(
+                    &prefix,
+                    "stored autonomy",
+                )?
+                .into_iter()
+                .map(|row| row.id),
+            );
+            members.extend(
+                skip::index_all::<TaskTable>(
+                    &snapshot,
                     "session_task_parent_state_updated_idx",
-                    ycoding_store::IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&prefix),
-                        order: ycoding_store::IndexOrder::Ascending,
-                        after: after.as_ref(),
-                        limit: 128,
-                    },
-                )?;
-                let Some(last) = page.last() else { break };
-                after = Some(last.cursor.clone());
-                members.extend(page.into_iter().map(|entry| entry.record.session_id));
-            }
+                    &prefix,
+                    "stored autonomy",
+                )?
+                .into_iter()
+                .map(|row| row.session_id),
+            );
         }
         Ok(family)
     }
@@ -394,20 +380,30 @@ impl Service {
         let now = chrono::Utc::now().timestamp_millis();
         let mut after: Option<Vec<u8>> = None;
         let mut migrated = 0;
+        let mut skipped = 0;
         loop {
-            let cursor = after.clone();
+            let page = skip::page::<SessionTable>(
+                &self.client.snapshot()?,
+                after.as_deref(),
+                MIGRATION_BATCH,
+                "stored autonomy",
+            )?;
+            skipped += page.skipped;
+            let complete = page.next.is_none() && skipped == 0;
+            let batch = page
+                .records
+                .iter()
+                .map(|row| key(&row.id))
+                .collect::<Vec<_>>();
             let rewrite = rewrite.clone();
-            let (count, last) = self
+            let count = self
                 .client
                 .submit(move |tx| {
-                    let lower = cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-                    let rows = tx.scan::<SessionTable>(lower, Bound::Unbounded, MIGRATION_BATCH)?;
-                    let last = rows
-                        .last()
-                        .filter(|_| rows.len() == MIGRATION_BATCH)
-                        .map(|row| key(&row.id));
                     let mut count = 0;
-                    for mut row in rows {
+                    for primary in batch {
+                        let Some(mut row) = tx.get::<SessionTable>(&primary)? else {
+                            continue;
+                        };
                         let Some(JsonValue::Object(object)) = row.autonomy.as_mut() else {
                             continue;
                         };
@@ -418,7 +414,7 @@ impl Service {
                         SessionTable::put(tx, &row)?;
                         count += 1;
                     }
-                    if last.is_none() {
+                    if complete {
                         MigrationTable::insert(
                             tx,
                             &Migration {
@@ -427,14 +423,14 @@ impl Service {
                             },
                         )?;
                     }
-                    Ok((count, last))
+                    Ok(count)
                 })?
                 .await?;
             migrated += count;
-            let Some(last) = last else {
+            let Some(next) = page.next else {
                 return Ok(migrated);
             };
-            after = Some(last);
+            after = Some(next);
         }
     }
 

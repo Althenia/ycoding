@@ -8,6 +8,8 @@ use ycoding_schema::{
 };
 use ycoding_store::{Metadata, Options, Store, native};
 
+#[path = "autonomy_support/mod.rs"]
+mod autonomy_support;
 #[path = "report_support/demand.rs"]
 mod demand_support;
 #[path = "report_support/prepared.rs"]
@@ -655,4 +657,208 @@ fn publication_racing_commits_retries_later_instead_of_failing() {
     writer.join().unwrap();
     assert!(failure.is_none(), "{failure:?}");
     prepared_support::publish(&client, &views);
+}
+
+#[test]
+fn dashboard_task_rows_report_current_duration_and_owner() {
+    use ycoding_schema::{session_message, tool_invocation};
+    use ycoding_store::{
+        project,
+        resources::UsageAnalyticsRequestTable,
+        session::{Document, Session, SessionTable, Task, TaskTable},
+    };
+
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([51; 16], 1),
+    )
+    .unwrap();
+    let client = store.client();
+    let _reports = report_support::start(client.clone());
+    let task = |session: &str, state: &str, updated: i64| Task {
+        session_id: session.into(),
+        parent_id: "ses_owner".into(),
+        parent_assistant_message_id: Some(format!("msg_{session}").into()),
+        tool_call_id: Some(format!("call_{session}").into()),
+        source: Some(
+            Document::from_domain(&tool_invocation::Source::Assistant(
+                tool_invocation::AssistantSource {
+                    message_id: session_message::Id::new(format!("msg_{session}")).unwrap(),
+                    call_id: format!("call_{session}").as_str().into(),
+                },
+            ))
+            .unwrap(),
+        ),
+        invocation_id: Some(format!("call_{session}").into()),
+        input_id: format!("msg_input_{session}").into(),
+        description: "Explore".into(),
+        agent: "explore".into(),
+        model: Document::new(parse_json(r#"{"providerID":"fixture","id":"staged"}"#).unwrap())
+            .unwrap(),
+        prompt_digest: "d".repeat(64).as_str().into(),
+        background: 1,
+        delivery: "steer".into(),
+        state: state.into(),
+        progress: None,
+        progress_time: None,
+        question_id: None,
+        question: None,
+        question_data: None,
+        question_time: None,
+        attempt_started: 1_700_000_000_000,
+        owner_pid: None,
+        owner_started: None,
+        revision: 0,
+        time_created: 1_700_000_000_000,
+        time_updated: updated,
+        usage_anchor: None,
+    };
+    let done = task("ses_done", "completed", 1_700_000_065_000);
+    let busy = task("ses_busy", "running", 1_700_000_000_000);
+    client
+        .submit(move |tx| {
+            project::ProjectTable::insert(
+                tx,
+                &project::Project {
+                    id: "prj_one".into(),
+                    worktree: "/project".into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            SessionTable::insert(
+                tx,
+                &Session {
+                    title: "Release run".into(),
+                    ..autonomy_support::record("ses_owner")
+                },
+            )?;
+            SessionTable::insert(tx, &autonomy_support::record("ses_done"))?;
+            SessionTable::insert(tx, &autonomy_support::record("ses_busy"))?;
+            TaskTable::put(tx, &done)?;
+            TaskTable::put(tx, &busy)?;
+            for (index, session) in ["ses_done", "ses_busy", "ses_gone"].into_iter().enumerate() {
+                UsageAnalyticsRequestTable::insert(
+                    tx,
+                    &ycoding_store::resources::UsageAnalyticsRequest {
+                        id: format!("prq_{session}").into(),
+                        session_id: session.into(),
+                        project_id: "prj_staged".into(),
+                        directory: "/synthetic/staged".into(),
+                        workspace_id: None,
+                        session_updated: 1_700_000_000_000,
+                        agent: "explore".into(),
+                        source: "step".into(),
+                        model: Document::new(
+                            parse_json(r#"{"providerID":"fixture","id":"staged"}"#).unwrap(),
+                        )?,
+                        usage_anchor: None,
+                        task_path: Document::new(
+                            parse_json(&format!(r#"["{session}"]"#)).unwrap(),
+                        )?,
+                        request: index as i64 + 1,
+                        attempts: 1,
+                        continuation: "full".into(),
+                        invalidation: "first-request".into(),
+                        prompt_cache_key: "taskkey".into(),
+                        usage_reported: Some(1),
+                        cache_read_reported: Some(1),
+                        tokens: Document::new(
+                            parse_json(r#"{"input":5,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}"#)
+                                .unwrap(),
+                        )?,
+                        cost: Some(0.25),
+                        timing: None,
+                        time_created: 1_700_000_000_000 + index as i64,
+                        outcome: Some("completed".into()),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    while ycoding_store::usage_cells::consume(&client)
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+    let views = usage_view::Service::new(store::Service::new(client.clone()), None);
+    prepared_support::publish(&client, &views);
+    let service = usage_dashboard::Service::new(
+        views,
+        generation_activity::Service::new(0, 0),
+        Arc::new(|| (1_800_000_000_010, 0)),
+    );
+    let query = input(r#"{"breakdown":{"group":"task"}}"#);
+    service.read(domain::Quota::Preparing, &query);
+    client.analytics().unwrap().prepare_presentations().unwrap();
+    let rows = || {
+        let domain::Info::Ready(ready) = service.read(domain::Quota::Preparing, &query) else {
+            panic!("the prepared task rows must be readable")
+        };
+        let mut rows = ready
+            .breakdown
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| {
+                let Some(provider_request::ReportDimensions::Task {
+                    session_id: Some(id),
+                    ..
+                }) = &row.dimensions
+                else {
+                    panic!("a task row names its Session")
+                };
+                (
+                    id.as_lossless().to_utf8().unwrap(),
+                    row.duration.as_ref().map(|duration| {
+                        (
+                            duration.milliseconds.get(),
+                            duration.running,
+                            duration.resumed,
+                        )
+                    }),
+                    row.owner.as_ref().map(|owner| {
+                        (
+                            owner.session_id.as_lossless().to_utf8().unwrap(),
+                            owner.title.as_ref().map(|title| title.to_utf8().unwrap()),
+                        )
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| left.0.cmp(&right.0));
+        rows
+    };
+    let owner = Some(("ses_owner".to_owned(), Some("Release run".to_owned())));
+    let first = rows();
+    assert_eq!(first.len(), 3);
+    assert_eq!(first[0].0, "ses_busy");
+    assert!(matches!(first[0].1, Some((elapsed, true, false)) if elapsed > 65_000));
+    assert_eq!(first[0].2, owner);
+    assert_eq!(
+        first[1],
+        ("ses_done".to_owned(), Some((65_000, false, false)), owner)
+    );
+    assert_eq!(first[2], ("ses_gone".to_owned(), None, None));
+
+    let finished = task("ses_busy", "completed", 1_700_000_120_000);
+    client
+        .submit(move |tx| TaskTable::put(tx, &finished))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(rows()[0].1, Some((120_000, false, false)));
 }

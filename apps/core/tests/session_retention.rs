@@ -1,3 +1,6 @@
+mod cut_support;
+
+use cut_support::Cut;
 use std::{
     collections::BTreeMap,
     fs,
@@ -1288,5 +1291,76 @@ fn retention_days_default_to_seven_and_reject_non_positive_values() {
         )));
         assert_eq!(config.diagnostics.len(), 1, "{invalid}");
         assert_eq!(retention::days(&config), 7, "{invalid}");
+    }
+}
+
+fn cut(store: &Store, session: &'static str) {
+    store
+        .submit(move |tx| {
+            let row = tx
+                .get::<tables::SessionTable>(&key(&session.into()))?
+                .unwrap();
+            tx.put::<Cut<tables::SessionTable>>(&row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+#[compio::test]
+async fn a_session_record_that_cannot_be_read_keeps_what_it_may_need_and_ends_no_sweep() {
+    let store = store();
+    for (id, updated, fork) in [
+        ("ses_cut_old", OLD, None),
+        ("ses_fork_source", OLD, None),
+        ("ses_unrelated", OLD, None),
+        ("ses_cut_fork", RECENT, Some("ses_fork_source")),
+    ] {
+        seed(
+            &store,
+            Seed {
+                id,
+                updated,
+                fork,
+                ..Seed::default()
+            },
+        );
+    }
+    store
+        .submit(|tx| {
+            tables::EventTable::insert(
+                tx,
+                &tables::Event {
+                    id: "evt_cut_fork_forked".into(),
+                    aggregate_id: "ses_cut_fork".into(),
+                    seq: 1,
+                    created: RECENT,
+                    type_: "session.forked.2".into(),
+                    data: json(r#"{"sessionID":"ses_cut_fork","parentID":"ses_fork_source"}"#),
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    cut(&store, "ses_cut_old");
+    cut(&store, "ses_cut_fork");
+
+    let sweep = Service::new(store.client())
+        .retain(NOW, 7, active(&Active::default()))
+        .await
+        .expect("an unreadable record ends no sweep");
+
+    assert_eq!(sweep.deleted, 1);
+    removed(&store, "ses_unrelated");
+    kept(&store, "ses_fork_source");
+    let snapshot = store.snapshot().unwrap();
+    for id in ["ses_cut_old", "ses_cut_fork"] {
+        assert!(
+            snapshot
+                .get::<tables::SessionTable>(&key(&id.into()))
+                .is_err(),
+            "{id} stays as it is"
+        );
     }
 }

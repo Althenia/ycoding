@@ -12,6 +12,7 @@ mod trigger;
 mod shutdown_tests;
 
 use crate::exec::{TaskError, TaskHandle};
+use crate::skip;
 use crate::{
     coordination::decisions::{Clock, Current, Settings},
     event_feed::{Feed, Payload, ResumeError},
@@ -25,7 +26,6 @@ use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
-    ops::Bound,
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
@@ -777,26 +777,13 @@ impl GoalDecisions {
 
     fn active_goal_owners(&self) -> Fallible<Vec<session::Id>> {
         let snapshot = self.0.client.snapshot()?;
-        let mut owners = Vec::new();
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let rows = snapshot.scan::<SessionTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                PAGE,
-            )?;
-            let Some(last) = rows.last() else {
-                return Ok(owners);
-            };
-            after = Some(crate::session::key(&last.id));
-            owners.extend(rows.iter().filter_map(|record| {
+        Ok(skip::all::<SessionTable>(&snapshot, "goal recovery")?
+            .iter()
+            .filter_map(|record| {
                 let row = family::to_row(record)?;
                 family::eligible(&row).then_some(row.id)
-            }));
-            if rows.len() < PAGE {
-                return Ok(owners);
-            }
-        }
+            })
+            .collect())
     }
 
     pub async fn handle(&self, payload: &Payload) {

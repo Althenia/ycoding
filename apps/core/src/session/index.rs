@@ -7,6 +7,7 @@ use super::{
     store::projection::journal,
 };
 use crate::coordination::runtime::Boards;
+use crate::skip;
 use arc_swap::ArcSwapOption;
 use std::{
     cmp::Ordering,
@@ -51,6 +52,8 @@ const CATCH_UP_ROUNDS: usize = 8;
 /// `Error::Domain` kind for reads that hit a Session index whose projection is
 /// behind committed state and is being rebuilt.
 pub const PROJECTION_RECOVERING: &str = "projection_recovering";
+
+const STAGE: &str = "session index";
 
 pub fn recovering() -> Error {
     Error::Domain {
@@ -2297,7 +2300,7 @@ impl SessionIndex {
         if entry.table == EventTable::NAME && self.support.event {
             let event = {
                 let snapshot = client.snapshot()?;
-                snapshot.get::<EventTable>(&entry.entity_key)?
+                skip::get::<EventTable>(&snapshot, &entry.entity_key, STAGE)?
             };
             if let Some(event) = event {
                 return self.apply_projection_locked(guard, client, &[], &[event]);
@@ -2618,7 +2621,9 @@ impl SessionIndex {
                     return Ok(());
                 };
                 let task_terminal = self.support.task
-                    && is_terminal_task(db_snap.get::<TaskTable>(&key(&sid))?.as_ref());
+                    && is_terminal_task(
+                        skip::get::<TaskTable>(&db_snap, &key(&sid), STAGE)?.as_ref(),
+                    );
                 status.upsert_lost_shell_record(
                     row.id,
                     LostShellRecord {
@@ -2751,10 +2756,10 @@ impl SessionIndex {
             if *table == ProjectTable::NAME {
                 let id = decode_string_key(raw).ok_or(Error::Rejected("invalid project key"))?;
                 next.projects
-                    .project(&id, snapshot.get::<ProjectTable>(raw)?);
+                    .project(&id, skip::get::<ProjectTable>(snapshot, raw, STAGE)?);
             } else {
                 next.projects
-                    .directory(raw, snapshot.get::<DirectoryTable>(raw)?);
+                    .directory(raw, skip::get::<DirectoryTable>(snapshot, raw, STAGE)?);
             }
         }
 
@@ -2779,9 +2784,18 @@ impl SessionIndex {
                 let Some(sid) = decode_string_key(raw_key) else {
                     continue;
                 };
-                match db_snap.get::<SessionTable>(raw_key)? {
-                    Some(row) => {
-                        let entry = Arc::new(SessionEntry::from_row(&row)?);
+                let stored = match skip::get::<SessionTable>(db_snap, raw_key, STAGE)? {
+                    Some(row) => skip::usable(
+                        SessionEntry::from_row(&row),
+                        STAGE,
+                        &skip::item(raw_key),
+                        skip::UNUSABLE,
+                    )?,
+                    None => None,
+                };
+                match stored {
+                    Some(entry) => {
+                        let entry = Arc::new(entry);
                         let old = next.sessions.by_id.get(&sid).cloned();
                         if old.as_ref().is_some_and(|o| o.same_content(&entry)) {
                             continue;
@@ -3045,7 +3059,7 @@ impl SessionIndex {
                 let Some(pending_id) = decode_string_key(raw_key) else {
                     continue;
                 };
-                match db_snap.get::<PendingTable>(raw_key)? {
+                match skip::get::<PendingTable>(db_snap, raw_key, STAGE)? {
                     Some(row) => {
                         Arc::make_mut(&mut next.status).insert_pending(row);
                         durable_outstanding_dirty = true;
@@ -3066,15 +3080,15 @@ impl SessionIndex {
                 let Some(notice_id) = decode_string_key(raw_key) else {
                     continue;
                 };
-                match db_snap.get::<NotificationTable>(raw_key)? {
+                match skip::get::<NotificationTable>(db_snap, raw_key, STAGE)? {
                     Some(notice) if notice.delivered == 0 => {
                         let is_lost = self.support.event
-                            && db_snap
-                                .get::<EventTable>(&key(&restart_lost_id(
-                                    &notice.task_session_id,
-                                    notice.revision,
-                                )))?
-                                .is_some();
+                            && skip::get::<EventTable>(
+                                db_snap,
+                                &key(&restart_lost_id(&notice.task_session_id, notice.revision)),
+                                STAGE,
+                            )?
+                            .is_some();
                         let status = Arc::make_mut(&mut next.status);
                         status.undelivered_notifications.insert(
                             notice.id.clone(),
@@ -3119,7 +3133,7 @@ impl SessionIndex {
                 let Some(shell_id) = decode_string_key(raw_key) else {
                     continue;
                 };
-                match db_snap.get::<ShellTable>(raw_key)? {
+                match skip::get::<ShellTable>(db_snap, raw_key, STAGE)? {
                     Some(Shell {
                         id,
                         session_id: Some(sid),
@@ -3128,7 +3142,9 @@ impl SessionIndex {
                         ..
                     }) => {
                         let task_terminal = self.support.task
-                            && is_terminal_task(db_snap.get::<TaskTable>(&key(&sid))?.as_ref());
+                            && is_terminal_task(
+                                skip::get::<TaskTable>(db_snap, &key(&sid), STAGE)?.as_ref(),
+                            );
                         Arc::make_mut(&mut next.status).upsert_lost_shell_record(
                             id,
                             LostShellRecord {
@@ -3270,13 +3286,14 @@ impl SessionIndex {
                 let Some(sid) = decode_string_key(&raw_key) else {
                     continue;
                 };
-                let row = db_snap.get::<TaskTable>(&raw_key)?;
+                let row = skip::get::<TaskTable>(db_snap, &raw_key, STAGE)?;
                 if let Some(task) = &row {
-                    next.tasks.put(
+                    let put = next.tasks.put(
                         task,
                         next.sessions.by_id.get(&sid),
                         next.reviews.items(&sid),
-                    )?;
+                    );
+                    skip::usable(put, STAGE, &skip::item(&raw_key), skip::UNUSABLE)?;
                 } else {
                     next.tasks.remove(&sid);
                 }
@@ -3415,7 +3432,8 @@ fn load_undelivered_notifications(
     let prefix = tuple_key(&[KeyPart::I64(0)]);
     let mut after = None;
     loop {
-        let page = snapshot.index_range::<NotificationTable>(
+        let page = skip::index_page::<NotificationTable>(
+            snapshot,
             "session_task_notification_delivery_idx",
             IndexQuery {
                 lower: Bound::Unbounded,
@@ -3425,21 +3443,17 @@ fn load_undelivered_notifications(
                 after: after.as_ref(),
                 limit: PAGE,
             },
+            STAGE,
         )?;
-        let Some(last) = page.last() else {
-            return Ok(());
-        };
-        after = Some(last.cursor.clone());
-        journal::read_rows(page.len());
-        for entry in page {
-            let notice = entry.record;
+        journal::read_rows(page.records.len());
+        for notice in page.records {
             let is_lost = check_events
-                && snapshot
-                    .get::<EventTable>(&key(&restart_lost_id(
-                        &notice.task_session_id,
-                        notice.revision,
-                    )))?
-                    .is_some();
+                && skip::get::<EventTable>(
+                    snapshot,
+                    &key(&restart_lost_id(&notice.task_session_id, notice.revision)),
+                    STAGE,
+                )?
+                .is_some();
             if is_lost {
                 lost.insert(notice.id.clone(), notice.parent_id.clone());
             }
@@ -3452,6 +3466,10 @@ fn load_undelivered_notifications(
                 },
             );
         }
+        let Some(next) = page.next else {
+            return Ok(());
+        };
+        after = Some(next);
     }
 }
 
@@ -3485,20 +3503,26 @@ fn latest_event(
     type_: &str,
 ) -> Result<Option<Event>, Error> {
     let prefix = tuple_key(&[KeyPart::String(session_id), KeyPart::String(&type_.into())]);
-    Ok(snapshot
-        .index_range::<EventTable>(
+    let mut after = None;
+    loop {
+        let mut page = skip::index_page::<EventTable>(
+            snapshot,
             "event_aggregate_type_seq_idx",
             IndexQuery {
                 lower: Bound::Unbounded,
                 upper: Bound::Unbounded,
                 prefix: Some(&prefix),
                 order: IndexOrder::Descending,
-                after: None,
+                after: after.as_ref(),
                 limit: 1,
             },
-        )?
-        .pop()
-        .map(|entry| entry.record))
+            STAGE,
+        )?;
+        let (Some(next), true) = (page.next, page.records.is_empty()) else {
+            return Ok(page.records.pop());
+        };
+        after = Some(next);
+    }
 }
 
 fn visit<T: TableSpec>(
@@ -3507,20 +3531,21 @@ fn visit<T: TableSpec>(
 ) -> Result<(), Error> {
     let mut after: Option<Vec<u8>> = None;
     loop {
-        let page = snapshot.scan::<T>(
-            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            Bound::Unbounded,
-            PAGE,
-        )?;
-        let Some(last) = page.last() else {
-            return Ok(());
-        };
-        after = Some(T::primary_key(last));
-        let read = page.len();
-        for row in page {
-            visit(row)?;
+        let page = skip::page::<T>(snapshot, after.as_deref(), PAGE, STAGE)?;
+        let read = page.records.len();
+        for row in page.records {
+            let item = skip::item(&T::primary_key(&row));
+            match visit(row) {
+                Ok(()) => {}
+                Err(error) if error.stops_start() => return Err(error),
+                Err(_) => skip::report(STAGE, &item, skip::UNUSABLE),
+            }
         }
         journal::read_rows(read);
+        let Some(next) = page.next else {
+            return Ok(());
+        };
+        after = Some(next);
     }
 }
 

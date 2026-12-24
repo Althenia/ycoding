@@ -82,6 +82,8 @@ where
             .downcast_ref::<Message>()
             .map(|row| (row, stored))
     });
+    let shortened = new.and_then(|(row, _)| super::shorten::oversized_message(row));
+    let new = new.map(|(row, stored)| (shortened.as_ref().unwrap_or(row), stored));
     if tx.registered::<super::diagnostics::HistoryTable>() {
         super::diagnostics::changed(tx, old, new.map(|(row, _)| row))?;
     }

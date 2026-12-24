@@ -7,6 +7,7 @@ const LEADER_TIMEOUT: u64 = 2000;
 pub(crate) struct Settings {
     file: Option<PathBuf>,
     value: Value,
+    left_out: Option<String>,
 }
 
 impl Default for Settings {
@@ -14,6 +15,7 @@ impl Default for Settings {
         Self {
             file: None,
             value: Value::Object(Default::default()),
+            left_out: None,
         }
     }
 }
@@ -24,14 +26,46 @@ impl Settings {
     }
 
     pub(crate) fn read(file: Option<PathBuf>) -> Self {
-        let value = file
-            .as_deref()
-            .and_then(|file| std::fs::read_to_string(file).ok())
-            .and_then(|text| ycoding_jsonc::parse(text.trim_start_matches('\u{feff}')).ok())
-            .and_then(|value| serde_json::from_str(&ycoding_schema::stringify_json(&value)).ok())
+        let read = file.as_deref().and_then(|file| match Self::parse(file) {
+            Ok(value) => value.map(Ok),
+            Err(problem) => Some(Err(format!("{}: {problem}", file.display()))),
+        });
+        let (value, left_out) = match read {
+            Some(Ok(value)) => (value, None),
+            Some(Err(problem)) => (Value::Object(Default::default()), Some(problem)),
+            None => (Value::Object(Default::default()), None),
+        };
+        Self {
+            file,
+            value,
+            left_out,
+        }
+    }
+
+    fn parse(file: &std::path::Path) -> Result<Option<Value>, String> {
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && file.symlink_metadata().is_err() =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let parsed = ycoding_jsonc::parse(text.trim_start_matches('\u{feff}'))?;
+        serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&parsed))
+            .ok()
             .filter(Value::is_object)
-            .unwrap_or_else(|| Value::Object(Default::default()));
-        Self { file, value }
+            .map(Some)
+            .ok_or_else(|| "it is not a JSON object".to_owned())
+    }
+
+    pub(crate) fn left_out(&self) -> Option<&str> {
+        self.left_out.as_deref()
     }
 
     pub(crate) fn path_from(
@@ -343,7 +377,11 @@ impl Settings {
 
     #[cfg(test)]
     pub(crate) fn with(value: Value) -> Self {
-        Self { file: None, value }
+        Self {
+            file: None,
+            value,
+            left_out: None,
+        }
     }
 }
 
@@ -767,5 +805,42 @@ mod tests {
         assert_eq!(reloaded.office_start_view(), "office");
         assert_eq!(reloaded.office_bubbles(), "excerpt");
         assert_eq!(reloaded.office_quality(), "battery");
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_used_is_named_on_screen_and_kept() {
+        let mut broken = vec![
+            Fixture::new("broken", Some("{ \"mouse\": false,")),
+            Fixture::new("not-an-object", Some("[1]")),
+        ];
+        let linked = Fixture::new("dangling", None);
+        std::os::unix::fs::symlink(linked.0.join("gone.json"), linked.file()).unwrap();
+        broken.push(linked);
+        let directory = Fixture::new("directory", None);
+        fs::create_dir(directory.file()).unwrap();
+        broken.push(directory);
+        for fixture in &broken {
+            let before = fs::read(fixture.file()).ok();
+            let app = session(Settings::read(Some(fixture.file())));
+            let shown = app
+                .actions
+                .toast
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} is not named", fixture.file().display()));
+            assert!(
+                shown
+                    .message
+                    .contains(&fixture.file().display().to_string())
+            );
+            assert_eq!(fs::read(fixture.file()).ok(), before);
+        }
+        for fixture in [
+            Fixture::new("absent", None),
+            Fixture::new("empty", Some("")),
+            Fixture::new("usable", Some("{\"mouse\": false}")),
+        ] {
+            let app = session(Settings::read(Some(fixture.file())));
+            assert!(app.actions.toast.is_none());
+        }
     }
 }

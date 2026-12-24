@@ -190,10 +190,14 @@ impl Runtime {
                 title: session.title.clone(),
                 state: if index.activity.running.contains(id.as_lossless()) {
                     c::BoardNodeState::Running
-                } else if Self::last_failed(&snapshot, id)? {
-                    c::BoardNodeState::Failed
                 } else {
-                    c::BoardNodeState::Idle
+                    match latest_lifecycle(&snapshot, id.as_lossless())? {
+                        Lifecycle::Unknown => c::BoardNodeState::Lost,
+                        Lifecycle::Known(event) if event.as_ref().is_some_and(run_failed) => {
+                            c::BoardNodeState::Failed
+                        }
+                        Lifecycle::Known(_) => c::BoardNodeState::Idle,
+                    }
                 },
                 agent_id: session.agent.clone(),
                 model: session.model.clone(),
@@ -709,17 +713,16 @@ impl Runtime {
         let mut assistant = None;
         let mut after = None;
         loop {
-            let page = snapshot.index_range::<EventTable>(
+            let page = crate::skip::index_page::<EventTable>(
+                snapshot,
                 "event_aggregate_seq_idx",
                 IndexQuery {
                     lower: Bound::Excluded(&lower),
                     ..range(&prefix, after.as_ref())
                 },
+                "Project assignments",
             )?;
-            let Some(last) = page.last() else { break };
-            after = Some(last.cursor.clone());
-            for entry in page {
-                let event = entry.record;
+            for event in page.records {
                 let path = JsonPath::default();
                 match event.type_.as_str() {
                     Some("session.execution.started.1") => started = true,
@@ -787,6 +790,8 @@ impl Runtime {
                     _ => {}
                 }
             }
+            let Some(next) = page.next else { break };
+            after = Some(next);
         }
         Ok(None)
     }
@@ -932,20 +937,30 @@ impl BoardView {
         let prefix = key(group);
         let mut after = None;
         loop {
-            let page = snapshot.index_range::<EventTable>(
+            let page = crate::skip::index_page::<EventTable>(
+                snapshot,
                 "event_aggregate_seq_idx",
                 range(&prefix, after.as_ref()),
+                "Project tasks",
             )?;
-            let Some(last) = page.last() else {
+            for event in page.records {
+                let applied = (|| -> Result<(), Error> {
+                    if event.type_.as_str() == Some(RECORDED) {
+                        input(&event)?;
+                    }
+                    self.apply(&event)
+                })();
+                match applied {
+                    Err(Error::InvalidInput(_)) => {
+                        crate::skip::report("Project tasks", "", crate::skip::UNUSABLE)
+                    }
+                    applied => applied?,
+                }
+            }
+            let Some(next) = page.next else {
                 return Ok(());
             };
-            after = Some(last.cursor.clone());
-            for entry in page {
-                if entry.record.type_.as_str() == Some(RECORDED) {
-                    input(&entry.record)?;
-                }
-                self.apply(&entry.record)?;
-            }
+            after = Some(next);
         }
     }
 

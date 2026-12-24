@@ -987,7 +987,9 @@ impl Guardrails {
         };
         let automatic = result.effect == Effect::Allow
             || input.skip_review
-            || (result.effect == Effect::Ask && authority.root_autonomy.can_auto_guardrail());
+            || (result.effect == Effect::Ask
+                && !unreadable_rules(&result.rule_ids)
+                && authority.root_autonomy.can_auto_guardrail());
         let fingerprint = self.fingerprint(&input, &result, deferred);
         let granted =
             result.effect == Effect::Ask && !automatic && self.consume(&input, &fingerprint)?;
@@ -1082,7 +1084,7 @@ impl Guardrails {
             return Err(outcome);
         }
         let mut reviewed = false;
-        if authority.root_autonomy.can_review_guardrail() {
+        if !unreadable_rules(&request.rule_ids) && authority.root_autonomy.can_review_guardrail() {
             if let Some(reviewer) = self.0.reviewer.get().cloned() {
                 let initial_fence = self.autonomy_fence(&request.session_id);
                 drop(state);
@@ -1605,7 +1607,11 @@ impl Guardrails {
                 state
                     .pending
                     .iter_mut()
-                    .filter(|(_, item)| &item.request.session_id == session && !item.reviewed)
+                    .filter(|(_, item)| {
+                        &item.request.session_id == session
+                            && !item.reviewed
+                            && !unreadable_rules(&item.request.rule_ids)
+                    })
                     .map(|(id, item)| {
                         item.reviewed = true;
                         (id.clone(), item.request.clone())
@@ -1804,7 +1810,9 @@ impl Guardrails {
             .unwrap_or_else(|error| error.into_inner())
             .pending
             .iter()
-            .filter(|(_, item)| &item.request.session_id == session)
+            .filter(|(_, item)| {
+                &item.request.session_id == session && !unreadable_rules(&item.request.rule_ids)
+            })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         let mut settled = 0;
@@ -3346,8 +3354,11 @@ fn redact_url_credentials(text: &str) -> String {
 }
 
 fn invalid_configuration(request: &guardrail::Request) -> bool {
-    request
-        .rule_ids
+    unreadable_rules(&request.rule_ids)
+}
+
+fn unreadable_rules(rule_ids: &[LosslessString]) -> bool {
+    rule_ids
         .iter()
         .any(|rule| rule.as_str() == Some(INVALID_CONFIGURATION))
 }

@@ -7,7 +7,7 @@ use std::{
 };
 use ycoding_schema::{DomainDecode, JsonValue, LosslessString, instruction};
 use ycoding_store::{
-    Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot,
+    Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec,
     model_incident::{GUIDANCE_INDEX, GuidanceClearTable, GuidanceRequestTable, IncidentTable},
     tuple_key,
 };
@@ -65,19 +65,34 @@ pub fn text(
         KeyPart::String(&model.provider.0),
         KeyPart::String(&model.model),
     ];
-    let cleared = snapshot
-        .get::<GuidanceClearTable>(&tuple_key(&prefix))?
-        .map_or(-1, |row| row.cleared_at);
+    let cleared =
+        crate::skip::get::<GuidanceClearTable>(snapshot, &tuple_key(&prefix), "model guidance")?
+            .map_or(-1, |row| row.cleared_at);
     let lower = (now - WINDOW_MILLIS).max(cleared.saturating_add(1));
     let bound = |time: i64| tuple_key(&[prefix[0], prefix[1], KeyPart::I64(time)]);
     let (lower, upper) = (bound(lower), bound(now.saturating_add(1)));
     let mut requests = BTreeMap::<&str, BTreeSet<LosslessString>>::new();
-    match snapshot.scan_ordered::<GuidanceRequestTable>(
+    let stored = match snapshot.scan_ordered::<GuidanceRequestTable>(
         Bound::Included(&lower),
         Bound::Excluded(&upper),
         IndexOrder::Descending,
         MAX_ROWS,
     ) {
+        Err(error) if !error.stops_start() => {
+            crate::skip::all::<GuidanceRequestTable>(snapshot, "model guidance").map(|rows| {
+                rows.into_iter()
+                    .rev()
+                    .filter(|row| {
+                        let key = GuidanceRequestTable::primary_key(row);
+                        key >= lower && key < upper
+                    })
+                    .take(MAX_ROWS)
+                    .collect()
+            })
+        }
+        stored => stored,
+    };
+    match stored {
         Ok(rows) => {
             for row in rows {
                 let mut mask = row.rule_mask;
@@ -94,7 +109,8 @@ pub fn text(
             }
         }
         Err(Error::UnregisteredTable(_)) => {
-            let rows = snapshot.index_range::<IncidentTable>(
+            let page = crate::skip::index_page::<IncidentTable>(
+                snapshot,
                 GUIDANCE_INDEX,
                 IndexQuery {
                     lower: Bound::Included(&lower),
@@ -104,12 +120,22 @@ pub fn text(
                     after: None,
                     limit: MAX_ROWS,
                 },
+                "model guidance",
             )?;
-            for row in &rows {
-                let Some(request) = &row.record.request_id else {
+            for row in &page.records {
+                let Some(request) = &row.request_id else {
                     continue;
                 };
-                for rule in row.record.rule_ids.domain()? {
+                let Some(rules) = crate::skip::usable(
+                    row.rule_ids.domain(),
+                    "model guidance",
+                    "",
+                    crate::skip::UNUSABLE,
+                )?
+                else {
+                    continue;
+                };
+                for rule in rules {
                     let key = LINES
                         .iter()
                         .find(|(id, _)| rule.as_str() == Some(*id))

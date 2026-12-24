@@ -132,3 +132,36 @@ fn help_lists_update_and_a_missing_starting_directory_is_named() {
     }
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn config_commands_run_the_bundled_runtime_and_keep_its_exit_code() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("ycoding-config-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let client = root.join("ycoding");
+    std::fs::copy(env!("CARGO_BIN_EXE_ycoding-tui"), &client).unwrap();
+    let runtime = root.join("ycoding-runtime");
+    std::fs::write(&runtime, "#!/bin/sh\necho \"runtime $*\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| Command::new(&client).args(args).output().unwrap();
+
+    let check = run(&["config", "update", "--check"]);
+    assert_eq!(check.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&check.stdout),
+        "runtime config update --check\n"
+    );
+    let help = run(&["config", "--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("ycoding config <update|restore>"));
+    let unknown = run(&["config", "reset"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(unknown.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&run(&["--help"]).stdout)
+            .contains("ycoding config <update|restore>")
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

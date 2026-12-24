@@ -19,10 +19,18 @@ use std::{
     process::Command,
     time::Duration,
 };
-use ycoding_core::ycoding_schema::{JsonObject, JsonValue, parse_json, stringify_json};
+use ycoding_client::{Client, Endpoint, Location, Scope, from_json, to_json};
+use ycoding_core::{
+    ycoding_schema::{JsonObject, JsonValue, parse_json, stringify_json},
+    ycoding_store::{Metadata, Options, Store, native, resources, session::Document},
+};
 
 const VERSION: &str = "native-failed-boot-test";
 const PASSWORD: &str = "synthetic-service-password";
+const FORMS_KEY: &str = "session/forms/clean-restart";
+const CHECKPOINT: &str = r#"[{"title":"private-checkpoint-content"}]"#;
+const STORE_ERROR: &str = "YCODING_DB: the target is not a regular file; nothing was changed";
+const ASKS_FIRST: &str = "This file is left out, so every tool asks first and nothing is approved automatically until it is fixed";
 
 enum BootFailure {
     Store,
@@ -32,7 +40,7 @@ enum BootFailure {
     ConfigurationDirectory,
 }
 
-struct FailedService {
+struct NativeService {
     runtime: Runtime,
     directory: Directory,
     info: JsonValue,
@@ -40,7 +48,7 @@ struct FailedService {
     startup_error: PathBuf,
 }
 
-impl FailedService {
+impl NativeService {
     fn start(failure: BootFailure) -> Self {
         let directory = Directory::new();
         let available = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -50,14 +58,10 @@ impl FailedService {
         let startup_error = directory.0.join("startup-error.txt");
         let mut command = command(&directory, &startup_error);
         match failure {
-            BootFailure::Store => {
-                let invalid = directory.0.join("invalid-store");
-                std::fs::create_dir_all(&invalid).unwrap();
-                command.env("YCODING_DB", invalid);
-            }
+            BootFailure::Store => fail_store(&directory, &mut command),
             BootFailure::UnownedForm => unowned_form(&directory, &mut command),
             BootFailure::MissingConfigurationReference => {
-                fail_composition(&directory, &mut command);
+                missing_reference(&directory, &mut command);
             }
             #[cfg(unix)]
             BootFailure::ConfigurationDirectory => {
@@ -163,6 +167,63 @@ impl FailedService {
         self.assert_status(500);
     }
 
+    async fn wait_for_healthy(&mut self) {
+        assert!(self.runtime.ready().starts_with("server listening on "));
+        ycoding_core::exec::timeout(Duration::from_secs(30), async {
+            while request(&self.url, "/api/health", Some(PASSWORD), None).0 == 503 {
+                ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("native service did not become healthy");
+        self.assert_status(200);
+        assert!(!self.startup_error.exists());
+    }
+
+    fn stop(&mut self) -> String {
+        let body = format!(r#"{{"instanceID":"{}"}}"#, string(&self.info, "id"));
+        let (status, body, _) =
+            request(&self.url, "/api/service/stop", Some(PASSWORD), Some(&body));
+        assert_eq!(status, 200);
+        assert_eq!(
+            field(&parse_json(&body).unwrap(), "accepted"),
+            &JsonValue::Bool(true)
+        );
+        assert!(self.runtime.wait().success());
+        self.wait_and_diagnostics()
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.directory.0.join("data/ycoding/log/ycoding-local.log"))
+            .unwrap()
+    }
+
+    async fn left_out_settings(&self) -> Vec<JsonValue> {
+        let endpoint = Endpoint::registered(&self.directory.registration("local")).unwrap();
+        let client = Client::connect(endpoint).await.unwrap();
+        let location = Scope::Location(Location {
+            directory: self.directory.0.to_str().unwrap().into(),
+            workspace_id: None,
+        });
+        let result = client
+            .call(
+                "config.diagnostics",
+                location,
+                from_json(parse_json(r#"{"query":{}}"#).unwrap()),
+            )
+            .await
+            .unwrap();
+        let result = to_json(result).unwrap();
+        let JsonValue::Array(items) = field(&result, "data") else {
+            panic!("expected a diagnostics list");
+        };
+        items
+            .iter()
+            .filter(|item| string(item, "reason") == "invalid-json")
+            .cloned()
+            .collect()
+    }
+
     fn wait_and_diagnostics(&mut self) -> String {
         let status = self.runtime.wait();
         assert!(status.code().is_some(), "{status}");
@@ -189,10 +250,13 @@ fn configure_service(directory: &Directory, port: u16) {
     .unwrap();
 }
 
+fn fail_store(directory: &Directory, command: &mut Command) {
+    let invalid = directory.0.join("invalid-store");
+    std::fs::create_dir_all(&invalid).unwrap();
+    command.env("YCODING_DB", invalid);
+}
+
 fn unowned_form(directory: &Directory, command: &mut Command) {
-    use ycoding_core::ycoding_store::{
-        Metadata, Options, Store, native, resources, session::Document,
-    };
     let path = directory.0.join("form-checkpoint.redb");
     let store = Store::initialize(
         &path,
@@ -205,8 +269,8 @@ fn unowned_form(directory: &Directory, command: &mut Command) {
         .submit(|tx| {
             resources::set_kv(
                 tx,
-                &"session/forms/clean-restart".into(),
-                &Document::new(parse_json(r#"[{"title":"private-checkpoint-content"}]"#).unwrap())?,
+                &FORMS_KEY.into(),
+                &Document::new(parse_json(CHECKPOINT).unwrap())?,
                 1,
             )
         })
@@ -217,7 +281,7 @@ fn unowned_form(directory: &Directory, command: &mut Command) {
     command.env("YCODING_DB", path);
 }
 
-fn fail_composition(directory: &Directory, command: &mut Command) {
+fn missing_reference(directory: &Directory, command: &mut Command) {
     let mut configuration = JsonObject::new();
     configuration.insert(
         "model".into(),
@@ -343,7 +407,7 @@ async fn assert_port_released(url: &str) {
 
 #[compio::test]
 async fn failed_store_boot_retains_native_owner_until_authenticated_exact_instance_stop() {
-    let mut service = FailedService::start(BootFailure::Store);
+    let mut service = NativeService::start(BootFailure::Store);
     service.wait_for_failed().await;
     let registration = service.directory.registration("local");
     let original = std::fs::read(&registration).unwrap();
@@ -416,64 +480,106 @@ async fn failed_store_boot_retains_native_owner_until_authenticated_exact_instan
 }
 
 #[compio::test]
-async fn an_unowned_form_checkpoint_leaves_a_failed_manageable_service() {
-    let mut service = FailedService::start(BootFailure::UnownedForm);
-    service.wait_for_failed().await;
-    let error = std::fs::read_to_string(&service.startup_error).unwrap();
-    assert!(error.contains("Pending Form restoration"), "{error}");
-    assert!(!error.contains("private-checkpoint-content"));
-    let body = format!(r#"{{"instanceID":"{}"}}"#, string(&service.info, "id"));
-    assert_eq!(
-        request(
-            &service.url,
-            "/api/service/stop",
-            Some(PASSWORD),
-            Some(&body)
-        )
-        .0,
-        200
-    );
+async fn an_unowned_form_checkpoint_is_skipped_named_and_kept_by_a_healthy_service() {
+    let mut service = NativeService::start(BootFailure::UnownedForm);
+    service.wait_for_healthy().await;
+    let diagnostic = service.stop();
+    let directory = service.directory.0.display().to_string();
+    let log = service.log();
+    let named = log
+        .lines()
+        .filter(|line| line.contains(r#"stage="pending forms""#))
+        .collect::<Vec<_>>();
+    assert_eq!(named.len(), 1, "{log}");
+    for part in [
+        "level=WARN",
+        "stored item skipped; it is kept unchanged",
+        "session=unknown",
+        "item=session/forms/clean-restart",
+        r#"reason="a stored record cannot be read""#,
+    ] {
+        assert!(named[0].contains(part), "{}", named[0]);
+    }
+    assert!(!named[0].contains(&directory), "{}", named[0]);
+    assert!(!log.contains("private-checkpoint-content"), "{log}");
     assert!(
-        !service
-            .wait_and_diagnostics()
-            .contains("private-checkpoint-content")
+        !diagnostic.contains("private-checkpoint-content"),
+        "{diagnostic}"
     );
+    assert!(!diagnostic.contains(&directory), "{diagnostic}");
     assert_port_released(&service.url).await;
+    let store = Store::open(
+        service.directory.0.join("form-checkpoint.redb"),
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+    )
+    .unwrap();
+    let stored = resources::get_kv(&store.snapshot().unwrap(), &FORMS_KEY.into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.value(), &parse_json(CHECKPOINT).unwrap());
+    store.shutdown().unwrap();
 }
 
 #[compio::test]
-async fn failed_composition_registration_deletion_stops_owner_and_releases_listener() {
-    for (failure, expected_cause) in [
+async fn settings_that_cannot_be_read_are_left_out_and_named_by_a_healthy_service() {
+    for (failure, source, cause) in [
         (
             BootFailure::MissingConfigurationReference,
-            "a configuration file or referenced file was not found",
+            "YCODING_CONFIG_CONTENT",
+            "does not exist",
         ),
         #[cfg(unix)]
         (
             BootFailure::ConfigurationDirectory,
-            "a configuration file or referenced file points to a directory",
+            "invalid-configuration",
+            "The file cannot be read: Is a directory",
         ),
     ] {
-        let mut service = FailedService::start(failure);
-        service.wait_for_failed().await;
-        let error = std::fs::read_to_string(&service.startup_error).unwrap();
-        let expected = format!(
-            "production composition failed: global configuration: {expected_cause}. Check the global configuration and any files it references."
+        let mut service = NativeService::start(failure);
+        service.wait_for_healthy().await;
+        let left_out = service.left_out_settings().await;
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        let message = string(&left_out[0], "message");
+        assert!(
+            string(&left_out[0], "path").ends_with(source),
+            "{left_out:?}"
         );
-        assert_eq!(error, expected);
-        let registration = service.directory.registration("local");
-        std::fs::remove_file(&registration).unwrap();
-        let diagnostic = service.wait_and_diagnostics();
-        assert!(diagnostic.contains(&expected), "{diagnostic}");
-        assert!(diagnostic.contains(
-            "production composition diagnostic: stage=global configuration; category=unavailable"
-        ));
-        assert!(!diagnostic.contains("missing-model.txt"));
-        assert!(!diagnostic.contains("invalid-configuration"));
-        assert!(!diagnostic.contains(&service.directory.0.display().to_string()));
-        assert!(!registration.exists());
+        assert!(message.contains(cause), "{message}");
+        assert!(message.ends_with(ASKS_FIRST), "{message}");
+        let diagnostic = service.stop();
+        let log = service.log();
+        for name in ["missing-model.txt", "invalid-configuration"] {
+            assert!(!log.contains(name), "{log}");
+            assert!(!diagnostic.contains(name), "{diagnostic}");
+        }
+        assert!(
+            !diagnostic.contains(&service.directory.0.display().to_string()),
+            "{diagnostic}"
+        );
+        assert_eq!(
+            service.directory.0.join("invalid-configuration").is_dir(),
+            source == "invalid-configuration"
+        );
         assert_port_released(&service.url).await;
     }
+}
+
+#[compio::test]
+async fn failed_store_boot_registration_deletion_stops_owner_and_releases_listener() {
+    let mut service = NativeService::start(BootFailure::Store);
+    service.wait_for_failed().await;
+    let error = std::fs::read_to_string(&service.startup_error).unwrap();
+    assert_eq!(error, format!("failed\t{STORE_ERROR}"));
+    let registration = service.directory.registration("local");
+    std::fs::remove_file(&registration).unwrap();
+    let diagnostic = service.wait_and_diagnostics();
+    assert!(diagnostic.contains(STORE_ERROR), "{diagnostic}");
+    assert!(!diagnostic.contains("invalid-store"), "{diagnostic}");
+    assert!(!diagnostic.contains(&service.directory.0.display().to_string()));
+    assert!(!registration.exists());
+    assert_port_released(&service.url).await;
+    assert!(service.directory.0.join("invalid-store").is_dir());
 }
 
 #[compio::test]
@@ -482,7 +588,7 @@ async fn foreign_registration_replacement_retires_failed_owner_without_removing_
         if signal.is_some() && !cfg!(unix) {
             continue;
         }
-        let mut service = FailedService::start(BootFailure::Store);
+        let mut service = NativeService::start(BootFailure::Store);
         service.wait_for_failed().await;
         let JsonValue::Object(mut replacement) = service.info.clone() else {
             panic!("expected registration object");
@@ -608,7 +714,7 @@ async fn starting_native_owner_admits_contender_while_real_catalog_read_is_gated
     owner_command.env("YCODING_MODELS_PATH", &fifo);
     let runtime = Runtime::spawn(owner_command, &["serve", "--service"]);
     assert_eq!(gate.ready(), "catalog-reader-attached");
-    let mut service = FailedService::registered(runtime, directory, port, startup_error);
+    let mut service = NativeService::registered(runtime, directory, port, startup_error);
     service.assert_status(503);
     assert!(!service.startup_error.exists());
     for password in [None, Some("wrong-synthetic-password")] {
@@ -621,7 +727,7 @@ async fn starting_native_owner_admits_contender_while_real_catalog_read_is_gated
     let registration = service.directory.registration("local");
     let original = std::fs::read(&registration).unwrap();
     let mut contender_command = command(&service.directory, &service.startup_error);
-    fail_composition(&service.directory, &mut contender_command);
+    missing_reference(&service.directory, &mut contender_command);
     contender_command.env("YCODING_DB", service.directory.0.join("contender.redb"));
     let mut contender = Runtime::spawn(contender_command, &["serve", "--service"]);
     assert_eq!(contender.wait().code(), Some(0));
@@ -752,33 +858,39 @@ async fn enabled_remote_waits_for_ready_and_failed_or_stopped_boot_never_opens_i
             .unwrap();
         std::fs::write(state.join("remote.json"), r#"{"enabled":true}"#).unwrap();
 
-        let fifo = directory.0.join("gated-models.json");
-        assert!(
-            Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let mut gate = Runtime::spawn(
-            Command::new("sh"),
-            &[
-                "-c",
-                "exec 3>\"$1\"; printf 'catalog-reader-attached\\n'; IFS= read -r release; printf '{}' >&3; exec 3>&-",
-                "catalog-gate",
-                fifo.to_str().unwrap(),
-            ],
-        );
         let startup_error = directory.0.join("startup-error.txt");
         let mut owner = command(&directory, &startup_error);
-        owner.env("YCODING_MODELS_PATH", &fifo);
-        if outcome == "failed" {
-            unowned_form(&directory, &mut owner);
-        }
+        let gate = if outcome == "failed" {
+            fail_store(&directory, &mut owner);
+            None
+        } else {
+            let fifo = directory.0.join("gated-models.json");
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            owner.env("YCODING_MODELS_PATH", &fifo);
+            Some(Runtime::spawn(
+                Command::new("sh"),
+                &[
+                    "-c",
+                    "exec 3>\"$1\"; printf 'catalog-reader-attached\\n'; IFS= read -r release; printf '{}' >&3; exec 3>&-",
+                    "catalog-gate",
+                    fifo.to_str().unwrap(),
+                ],
+            ))
+        };
         let runtime = Runtime::spawn(owner, &["serve", "--service"]);
-        assert_eq!(gate.ready(), "catalog-reader-attached");
-        let mut service = FailedService::registered(runtime, directory, port, startup_error);
-        service.assert_status(503);
+        if let Some(gate) = &gate {
+            assert_eq!(gate.ready(), "catalog-reader-attached");
+        }
+        let mut service = NativeService::registered(runtime, directory, port, startup_error);
+        if gate.is_some() {
+            service.assert_status(503);
+        }
         assert_eq!(calls.load(Ordering::Acquire), 0);
         let stop_body = format!(r#"{{"instanceID":"{}"}}"#, string(&service.info, "id"));
         if outcome == "stopped" {
@@ -793,13 +905,15 @@ async fn enabled_remote_waits_for_ready_and_failed_or_stopped_boot_never_opens_i
                 200
             );
         }
-        gate.child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"release\n")
-            .unwrap();
-        assert!(gate.wait().success());
+        if let Some(mut gate) = gate {
+            gate.child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"release\n")
+                .unwrap();
+            assert!(gate.wait().success());
+        }
         match outcome {
             "ready" => {
                 assert!(service.runtime.ready().starts_with("server listening on "));

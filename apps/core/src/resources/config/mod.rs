@@ -3,7 +3,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
 };
-use ycoding_schema::{JsonValue, config::Diagnostic};
+use ycoding_schema::{JsonObject, JsonValue, config::Diagnostic};
 
 mod account_connectors;
 mod agent_settings;
@@ -15,6 +15,7 @@ mod native_dots;
 mod operations;
 mod provider_usage;
 mod roots;
+pub mod shipped;
 pub mod standalone;
 mod validation;
 mod variable;
@@ -136,6 +137,11 @@ impl Configuration {
     }
     pub fn latest<'a>(&'a self, key: &'a str) -> Option<&'a JsonValue> {
         self.values(key).next_back()
+    }
+    pub fn left_out(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.reason.0.as_str() == Some("invalid-json"))
     }
     pub fn roots(&self) -> &Roots {
         &self.options.roots
@@ -286,6 +292,7 @@ fn discover(
         options.roots.check(file)?;
     }
     let mut discovered = Vec::new();
+    let mut diagnostics = Vec::new();
     if options.project && options.directory != roots::absolute(&options.roots.config)? {
         let mut current = options.directory.clone();
         loop {
@@ -301,11 +308,16 @@ fn discover(
                 if target == ".ycoding" && options.roots.is_global_root(&path)? {
                     continue;
                 }
-                if path
-                    .try_exists()
-                    .map_err(|cause| roots::io_error(&path, cause))?
-                {
-                    discovered.push(path);
+                match path.try_exists() {
+                    Ok(true) => discovered.push(path),
+                    Ok(false) if target.starts_with("ycoding.") && path.is_symlink() => {
+                        discovered.push(path)
+                    }
+                    Ok(false) => {}
+                    Err(cause) if cause.kind() == std::io::ErrorKind::PermissionDenied => {
+                        diagnostics.push(left_out(&path, &format!("It cannot be read: {cause}")));
+                    }
+                    Err(cause) => return Err(roots::io_error(&path, cause)),
                 }
             }
             if options.roots.discovery_boundary() == Some(current.as_path()) {
@@ -318,7 +330,6 @@ fn discover(
         }
     }
     let mut entries = Vec::new();
-    let mut diagnostics = Vec::new();
     for (name, claude) in [(".claude", true), (".agents", false)] {
         let global = roots::absolute(&options.roots.home.join(name))?;
         options.roots.check(&global)?;
@@ -380,45 +391,28 @@ fn discover(
         load_directory(directory, options, &mut entries, &mut diagnostics)?;
     }
     for source in sources {
-        let text = variable::substitute(
+        load_text(
             &ycoding_schema::stringify_json(&source.info),
-            ParseSource::Virtual {
-                source: &source.origin,
-                directory: &options.directory,
-            },
-            &options.roots.os_home,
-            &options.env,
-            MissingFile::Error,
-            Some(&options.roots),
-        )?;
-        let decoded = decode_document(&text, &source.origin);
-        diagnostics.extend(decoded.diagnostics);
-        if let Some(info) = decoded.info {
-            entries.push(Entry::Document { path: None, info });
-        }
+            &source.origin,
+            options,
+            &mut entries,
+            &mut diagnostics,
+        );
     }
     if let Some(content) = options
         .content
         .as_ref()
         .filter(|content| !content.is_empty())
     {
-        let text = variable::substitute(
+        load_text(
             content,
-            ParseSource::Virtual {
-                source: "YCODING_CONFIG_CONTENT",
-                directory: &options.directory,
-            },
-            &options.roots.os_home,
-            &options.env,
-            MissingFile::Error,
-            Some(&options.roots),
-        )?;
-        let decoded = decode_document(&text, "YCODING_CONFIG_CONTENT");
-        diagnostics.extend(decoded.diagnostics);
-        if let Some(info) = decoded.info {
-            entries.push(Entry::Document { path: None, info });
-        }
+            "YCODING_CONFIG_CONTENT",
+            options,
+            &mut entries,
+            &mut diagnostics,
+        );
     }
+    ask_while_rules_are_unknown(&mut entries, &mut diagnostics);
     let capabilities = capabilities::ConfigCapabilities::resolve(&entries);
     if capabilities.home_roots == Some(false) {
         let home = roots::absolute(&options.roots.home)?;
@@ -429,6 +423,105 @@ fn discover(
         });
     }
     Ok((entries, diagnostics, capabilities))
+}
+
+pub(crate) const UNKNOWN_RULES: &str = "settings.unreadable";
+
+fn ask_while_rules_are_unknown(entries: &mut Vec<Entry>, diagnostics: &mut Vec<Diagnostic>) {
+    let mut agents = Vec::new();
+    crate::resources::discovery::documents(
+        entries,
+        crate::resources::discovery::Kind::Agent,
+        &mut agents,
+    );
+    diagnostics.extend(agents.into_iter().map(|agent| {
+        validation::diagnostic(&agent.path, None, "invalid-json", &agent.message, false)
+    }));
+    let mut unknown = false;
+    for diagnostic in diagnostics
+        .iter_mut()
+        .filter(|diagnostic| diagnostic.reason.0.as_str() == Some("invalid-json"))
+    {
+        unknown = true;
+        let mut message = diagnostic.message.to_utf8().unwrap_or_default();
+        message.push_str(
+            ". This file is left out, so every tool asks first and nothing is approved automatically until it is fixed",
+        );
+        diagnostic.message = message.into();
+    }
+    if !unknown {
+        return;
+    }
+    let mut guardrails = entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            Entry::Document {
+                info: JsonValue::Object(info),
+                ..
+            } => match info.get(&"guardrails".into()) {
+                Some(JsonValue::Object(guardrails)) => Some(guardrails.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_else(JsonObject::new);
+    guardrails.insert("enabled".into(), JsonValue::Bool(true));
+    let mut rule = JsonObject::new();
+    rule.insert("action".into(), JsonValue::String(UNKNOWN_RULES.into()));
+    rule.insert("resource".into(), JsonValue::String("*".into()));
+    rule.insert("effect".into(), JsonValue::String("ask".into()));
+    let mut info = JsonObject::new();
+    info.insert(
+        "permissions".into(),
+        JsonValue::Array(vec![JsonValue::Object(rule)]),
+    );
+    info.insert("guardrails".into(), JsonValue::Object(guardrails));
+    entries.push(Entry::Document {
+        path: None,
+        info: JsonValue::Object(info),
+    });
+}
+
+fn left_out(path: &Path, message: &str) -> Diagnostic {
+    validation::diagnostic(
+        &path.display().to_string(),
+        None,
+        "invalid-json",
+        message,
+        false,
+    )
+}
+
+fn load_text(
+    text: &str,
+    origin: &str,
+    options: &LoadOptions,
+    entries: &mut Vec<Entry>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let text = variable::substitute(
+        text,
+        ParseSource::Virtual {
+            source: origin,
+            directory: &options.directory,
+        },
+        &options.roots.os_home,
+        &options.env,
+        MissingFile::Error,
+        Some(&options.roots),
+    );
+    let decoded = match text {
+        Ok(text) => decode_document(&text, origin),
+        Err(error) => {
+            diagnostics.push(left_out(Path::new(origin), &error.message));
+            return;
+        }
+    };
+    diagnostics.extend(decoded.diagnostics);
+    if let Some(info) = decoded.info {
+        entries.push(Entry::Document { path: None, info });
+    }
 }
 
 fn load_directory(
@@ -455,16 +548,22 @@ fn load_file(
         Ok(text) if text.is_empty() => return Ok(()),
         Ok(text) => text,
         Err(cause)
-            if matches!(
-                cause.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ) =>
+            if cause.kind() == std::io::ErrorKind::NotFound && path.symlink_metadata().is_err() =>
         {
             return Ok(());
         }
-        Err(cause) => return Err(roots::io_error(path, cause)),
+        Err(cause) => {
+            diagnostics.push(left_out(path, &format!("The file cannot be read: {cause}")));
+            return Ok(());
+        }
     };
-    let decoded = decode_file(path, options, &text)?;
+    let decoded = match decode_file(path, options, &text) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            diagnostics.push(left_out(path, &error.message));
+            return Ok(());
+        }
+    };
     diagnostics.extend(decoded.diagnostics);
     if let Some(info) = decoded.info {
         entries.push(Entry::Document {

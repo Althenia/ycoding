@@ -258,6 +258,8 @@ fn render(
     })
 }
 
+const STAGE: &str = "session live state";
+
 fn read(
     reader: &mut Reader<'_, '_>,
     id: &session::Id,
@@ -293,7 +295,14 @@ fn read(
     tasks.sort_by(|left, right| left.session_id.cmp(&right.session_id));
     for task in &mut tasks {
         if let Some(model) = reader
-            .get::<SessionTable>(&key(&task.session_id))?
+            .get::<SessionTable>(&key(&task.session_id))
+            .or_else(|error| {
+                if error.stops_start() {
+                    Err(error)
+                } else {
+                    Ok(None)
+                }
+            })?
             .and_then(|session| session.model)
         {
             task.model = model;
@@ -423,7 +432,20 @@ fn read(
             autonomy,
             execution,
             permission_ceiling,
-            todos: todos.iter().map(todo_item).collect::<Result<_, Error>>()?,
+            todos: todos
+                .iter()
+                .filter_map(|todo| {
+                    todo_item(todo)
+                        .inspect_err(|_| {
+                            crate::skip::report(
+                                STAGE,
+                                &crate::skip::item(&key(id.as_lossless())),
+                                crate::skip::UNUSABLE,
+                            )
+                        })
+                        .ok()
+                })
+                .collect(),
             sources,
         },
         tasks,
@@ -512,7 +534,13 @@ enum Reader<'a, 'b> {
 impl Reader<'_, '_> {
     fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error> {
         match self {
-            Self::Snapshot(snapshot) => snapshot.get::<T>(key),
+            Self::Snapshot(snapshot) => match snapshot.get::<T>(key) {
+                Err(error) if !error.stops_start() && T::NAME != SessionTable::NAME => {
+                    crate::skip::report(STAGE, &crate::skip::item(key), crate::skip::UNREADABLE);
+                    Ok(None)
+                }
+                result => result,
+            },
             Self::Transaction(tx) => tx.get::<T>(key),
         }
     }
@@ -535,15 +563,22 @@ impl Reader<'_, '_> {
                 after: after.as_ref(),
                 limit: (limit - records.len()).min(128),
             };
-            let rows: Vec<IndexEntry<T::Record>> = match self {
-                Self::Snapshot(snapshot) => snapshot.index_range::<T>(index, query)?,
-                Self::Transaction(tx) => tx.index_range::<T>(index, query)?,
-            };
-            if rows.is_empty() {
-                break;
+            match self {
+                Self::Snapshot(snapshot) => {
+                    let page = crate::skip::index_page::<T>(snapshot, index, query, STAGE)?;
+                    records.extend(page.records);
+                    let Some(next) = page.next else { break };
+                    after = Some(next);
+                }
+                Self::Transaction(tx) => {
+                    let rows: Vec<IndexEntry<T::Record>> = tx.index_range::<T>(index, query)?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    after = rows.last().map(|row| row.cursor.clone());
+                    records.extend(rows.into_iter().map(|row| row.record));
+                }
             }
-            after = rows.last().map(|row| row.cursor.clone());
-            records.extend(rows.into_iter().map(|row| row.record));
         }
         Ok(records)
     }

@@ -71,6 +71,14 @@ async fn fixture_with_runner_store(
     endpoint: &str,
     store: ycoding_core::ycoding_store::Client,
 ) -> Fixture {
+    fixture_with_code_context(endpoint, store, 4096).await
+}
+
+async fn fixture_with_code_context(
+    endpoint: &str,
+    store: ycoding_core::ycoding_store::Client,
+    code_context: u32,
+) -> Fixture {
     let mut fixture = Fixture::new().await;
     let provider = ycoding_core::ycoding_schema::provider::Info::decode(
         &parse_json(&format!(
@@ -89,7 +97,7 @@ async fn fixture_with_runner_store(
     catalog.providers = vec![ProviderRecord {
         provider,
         models: vec![
-            info("code", 4096),
+            info("code", code_context),
             info("large", 32000),
             info("small", 128),
             info("tiny", 64),
@@ -2586,7 +2594,12 @@ async fn subagent_switch_model_waits_for_its_active_step_before_replying() {
     use ycoding_core::session::run_coordinator::Coordinator;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let fixture = fixture(&format!("http://{}", listener.local_addr().unwrap())).await;
+    let fixture = fixture_with_code_context(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        world().store.clone(),
+        32_000,
+    )
+    .await;
     let (requests, received) = async_channel::unbounded();
     let router = axum::Router::new().route(
         "/chat/completions",
@@ -2666,10 +2679,10 @@ async fn subagent_switch_model_waits_for_its_active_step_before_replying() {
         world().core.execution.interrupt(&child_id).await.unwrap();
         let runs = coordinator.clone();
         let run = ycoding_core::exec::spawn(async move { runs.run(&child_id).await });
-        let (body, release) = timeout(support::WAIT, received.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let Ok(Ok((body, release))) = timeout(support::WAIT, received.recv()).await else {
+            let ended = timeout(support::WAIT, run).await;
+            panic!("{call_id}: no provider request; the child's run ended with {ended:?}");
+        };
         let body = std::str::from_utf8(&body).unwrap();
         assert!(body.contains(prompt), "unexpected provider request: {body}");
         assert!(

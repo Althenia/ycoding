@@ -1,7 +1,7 @@
 use super::filesystem::{self, object, utf8};
 use crate::{
     platform::{
-        diff::{create_two_files_patch, diff_lines},
+        diff::{ShownPatches, create_two_files_patch, diff_lines},
         filesystem::mutation,
         patch::{self as engine, Hunk},
     },
@@ -119,7 +119,17 @@ impl Tool for Patch {
                 }
             }
             let (prepared, files) = crate::exec::spawn_blocking(move || {
-                let files = prepared.iter().map(file_info).collect::<Vec<_>>();
+                let mut shown = ShownPatches::default();
+                let files = prepared
+                    .iter()
+                    .map(|change| {
+                        let mut file = file_info(change);
+                        if !shown.keeps(file.patch.len()) {
+                            file.patch = String::new();
+                        }
+                        file
+                    })
+                    .collect::<Vec<_>>();
                 (prepared, files)
             })
             .await

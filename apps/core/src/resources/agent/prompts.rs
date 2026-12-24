@@ -36,14 +36,6 @@ fn load_at(
     ))
 }
 
-pub(crate) fn validated_prompt(
-    path: &Path,
-    name: &str,
-    prompt: &str,
-) -> Result<discovery::markdown::Markdown, Error> {
-    parse_prompt(path, name, prompt, false)
-}
-
 fn parse_prompt(
     path: &Path,
     name: &str,

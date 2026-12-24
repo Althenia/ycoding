@@ -284,7 +284,10 @@ impl Store {
         ]);
         let inactive = searcher.search(&inactive, &DocSetCollector)?;
         for address in searcher.search(&AllQuery, &DocSetCollector)? {
-            let doc: TantivyDocument = searcher.doc(address)?;
+            let Ok(doc) = searcher.doc::<TantivyDocument>(address) else {
+                crate::skip::report("recall index", "", crate::skip::UNREADABLE);
+                continue;
+            };
             if let Some((key, mut meta)) = self.meta(&doc) {
                 meta.active = !inactive.contains(&address);
                 docs.insert(key, meta);
@@ -1163,6 +1166,33 @@ mod tests {
                 Instant::now() + Duration::from_secs(30),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_stored_document_does_not_hide_the_readable_ones() {
+        let scratch = Scratch::new("unreadable");
+        let path = scratch.0.join("index");
+        let docs: Vec<_> = (0..400)
+            .map(|index| document(&format!("item-{index}"), &format!("hash-{index}")))
+            .collect();
+        let engine = Engine::open(Some(path.clone()));
+        sync(&engine, &docs);
+        drop(engine);
+        for file in std::fs::read_dir(&path).unwrap() {
+            let file = file.unwrap().path();
+            if file
+                .extension()
+                .is_some_and(|extension| extension == "store")
+            {
+                let mut bytes = std::fs::read(&file).unwrap();
+                bytes[4..64].fill(0xff);
+                std::fs::write(&file, bytes).unwrap();
+            }
+        }
+
+        let reopened = Engine::open(Some(path));
+
+        assert!(!reopened.is_empty() && reopened.len() < docs.len());
     }
 
     #[test]

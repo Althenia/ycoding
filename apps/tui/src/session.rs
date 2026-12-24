@@ -136,12 +136,6 @@ fn same_editor_selection(left: &Value, right: &Value) -> bool {
     left["filePath"] == right["filePath"] && left["ranges"] == right["ranges"]
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum ListNotice {
-    Sessions,
-    Shells,
-}
-
 pub(crate) type Meetings = Result<Vec<(String, String)>, String>;
 
 pub(crate) struct App {
@@ -174,6 +168,8 @@ pub(crate) struct App {
     pending_edit_in_flight: BTreeMap<(String, String), PendingEditSubmission>,
     next_pending_edit_id: u64,
     pub(crate) remote_runtime: bool,
+    pub(crate) repair_notice: Option<String>,
+    repair_told: BTreeSet<String>,
     pub system_light: bool,
     pub modal: Modal,
     pub(crate) text_dialog_scroll: usize,
@@ -186,7 +182,13 @@ pub(crate) struct App {
     pub(crate) session_sync_error: Option<String>,
     pub notice: String,
     pub danger: bool,
-    list_notices: BTreeMap<ListNotice, String>,
+    list_retry: wire::Backoff,
+    pub(crate) session_list_error: Option<String>,
+    pub(crate) catalog_asked: bool,
+    autonomy_defaults_asked: bool,
+    autonomy_retry: wire::Backoff,
+    defaults_retry: wire::Backoff,
+    catalog_retry: wire::Backoff,
     pub paging: bool,
     pub list: Vec<Value>,
     pub autonomy: Value,
@@ -981,6 +983,7 @@ impl Settlement {
 }
 
 enum Reply {
+    RepairTold(Option<String>),
     Operations(crate::operations::Response),
     ScenarioSaved(Box<crate::answer::ScenarioSave>, Result<(), String>),
     Scenarios(String, Result<Value, String>),
@@ -998,14 +1001,14 @@ enum Reply {
     Older(u64, String, io::Result<Value>),
     List(u64, io::Result<Vec<Value>>),
     Changes(u64, io::Result<Vec<Value>>),
-    Autonomy(u64, String, io::Result<Value>),
-    AutonomyDefaults(u64, io::Result<Value>),
+    Autonomy(u64, String, bool, io::Result<Value>),
+    AutonomyDefaults(u64, bool, io::Result<Value>),
     Models(u64, io::Result<crate::model::ProviderCatalog>),
     ProviderModels(u64, u64, io::Result<crate::model::ProviderCatalog>),
     Terminals(u64, io::Result<Vec<Value>>),
     Shells(u64, io::Result<Vec<shell::Shell>>),
     Output(u64, u64, io::Result<shell::Output>),
-    VerifyKill(u64, u64, shell::Shell, io::Result<Value>),
+    VerifyKill(u64, u64, shell::Shell, io::Result<(Value, Location)>),
     Write(u64, Mutation, Option<Location>, Result<Value, Settlement>),
     Chrome(u64, Chrome),
     Discovered(u64, CatalogPart, io::Result<Vec<Value>>),
@@ -1252,6 +1255,7 @@ impl App {
 }
 
 struct Chrome {
+    asked: bool,
     branch: Option<Option<String>>,
     agents: Option<Vec<Value>>,
     catalog: io::Result<crate::model::ProviderCatalog>,
@@ -1283,6 +1287,7 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
         value.and_then(|mut value| value["data"].as_array_mut().map(std::mem::take))
     };
     Chrome {
+        asked: false,
         branch: branch.map(|value| wire::field(&value["data"], "current").map(str::to_owned)),
         agents: items(agents),
         catalog,
@@ -1508,6 +1513,7 @@ impl SessionSync {
 struct DecisionRead {
     active: bool,
     invalidated: bool,
+    timed_out: bool,
     result: Option<Result<(), String>>,
 }
 
@@ -1531,6 +1537,7 @@ impl DecisionRead {
         if self.invalidated {
             return None;
         }
+        self.timed_out = matches!(&result, Err(error) if error.kind() == io::ErrorKind::TimedOut);
         self.result = Some(result.as_ref().map(|_| ()).map_err(ToString::to_string));
         result.ok()
     }
@@ -1731,6 +1738,12 @@ impl App {
         {
             self.agent_removed(session);
         }
+    }
+
+    fn refreshes_quietly(&self, error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::TimedOut
+            && self.transcript.info.is_object()
+            && wire::field(&self.transcript.info, "id") == self.id.as_deref()
     }
 
     fn sync_failed(&mut self, session: &str, error: &io::Error) {
@@ -2793,6 +2806,8 @@ impl App {
             pending_edit_in_flight: BTreeMap::new(),
             next_pending_edit_id: 0,
             remote_runtime: false,
+            repair_notice: None,
+            repair_told: BTreeSet::new(),
             system_light: crate::theme::system_light(std::env::var("COLORFGBG").ok().as_deref()),
             modal: Modal::None,
             text_dialog_scroll: 0,
@@ -2805,7 +2820,13 @@ impl App {
             session_sync_error: None,
             notice: "Connecting".into(),
             danger: false,
-            list_notices: BTreeMap::new(),
+            list_retry: Default::default(),
+            session_list_error: None,
+            catalog_asked: false,
+            autonomy_defaults_asked: false,
+            autonomy_retry: Default::default(),
+            defaults_retry: Default::default(),
+            catalog_retry: Default::default(),
             paging: false,
             list: Vec::new(),
             autonomy: Value::Null,
@@ -2958,6 +2979,15 @@ impl App {
     pub(crate) fn apply_settings(&mut self, settings: crate::settings::Settings) {
         self.rail.hidden = settings.sidebar_hidden();
         self.keymap = crate::keymap::Keymap::new(settings.keybinds());
+        if let Some(problem) = settings.left_out() {
+            crate::actions::toast(
+                self,
+                crate::actions::Variant::Error,
+                Some("Settings file left out"),
+                problem,
+                15000,
+            );
+        }
         self.settings = settings;
         if self.selection != Selection::Latest {
             self.apply_launch_view();
@@ -3256,7 +3286,6 @@ impl App {
     pub(crate) fn status(&mut self, text: impl Into<String>, danger: bool) {
         self.notice = text.into();
         self.danger = danger;
-        self.list_notices.clear();
     }
 
     fn link_settled(&mut self, serial: u64, result: io::Result<crate::services::OpenLinkOutcome>) {
@@ -3290,31 +3319,59 @@ impl App {
         );
     }
 
-    fn list_failed(&mut self, source: ListNotice, error: io::Error) {
-        self.notice = error.to_string();
-        self.danger = true;
-        self.list_notices.insert(source, self.notice.clone());
-    }
-
-    fn list_recovered(&mut self, source: ListNotice) {
-        if self.list_notices.remove(&source).is_some() {
-            self.notice = self
-                .list_notices
-                .values()
-                .next()
-                .cloned()
-                .unwrap_or_default();
-            self.danger = !self.list_notices.is_empty();
-        }
-    }
-
     fn settle_sessions(&mut self, result: io::Result<Vec<Value>>) {
         match result {
             Ok(items) => {
-                self.list_recovered(ListNotice::Sessions);
+                self.list_retry.succeeded();
+                self.session_list_error = None;
                 crate::switcher::reload(self, items);
             }
-            Err(error) => self.list_failed(ListNotice::Sessions, error),
+            Err(error) => {
+                self.session_list_error = Some(error.to_string());
+                self.list_retry.failed(Instant::now());
+            }
+        }
+    }
+
+    fn settle_autonomy(&mut self, asked: bool, result: io::Result<Value>) {
+        match result {
+            Ok(value) => {
+                self.autonomy_retry.succeeded();
+                self.apply_autonomy(value);
+            }
+            Err(error) if asked => self.status(error.to_string(), true),
+            Err(_) => self.autonomy_retry.failed(Instant::now()),
+        }
+    }
+
+    fn settle_autonomy_defaults(&mut self, asked: bool, result: io::Result<Value>) {
+        match result {
+            Ok(value) => {
+                self.defaults_retry.succeeded();
+                self.reconcile_autonomy_defaults(&value);
+                self.autonomy_defaults = value;
+            }
+            Err(error) if asked => self.status(error.to_string(), true),
+            Err(_) => self.defaults_retry.failed(Instant::now()),
+        }
+    }
+
+    fn settle_catalog(&mut self, asked: bool, result: io::Result<crate::model::ProviderCatalog>) {
+        match result {
+            Ok(catalog) => {
+                self.catalog_retry.succeeded();
+                self.providers = catalog.providers;
+                self.models = catalog.models;
+            }
+            Err(_) if !asked && !self.models.is_empty() => {
+                self.catalog_retry.failed(Instant::now())
+            }
+            Err(error) => self.status(
+                format!(
+                    "Model catalog unavailable (draft kept · retry: Refresh models and providers): {error}"
+                ),
+                true,
+            ),
         }
     }
 
@@ -3900,40 +3957,35 @@ impl App {
         crate::answer::observe(self, event);
     }
 
-    fn due_shells(&mut self) -> Option<(String, u64)> {
+    fn due_shells(&mut self, now: Instant) -> Option<(String, u64)> {
         if !self.fresh {
             return None;
         }
         let id = self.id.clone()?;
-        self.shell_sync.due().map(|generation| (id, generation))
+        self.shell_sync.due(now).map(|generation| (id, generation))
     }
 
     fn settle_shells(&mut self, generation: u64, result: io::Result<Vec<shell::Shell>>) {
         if !self.shell_sync.settle(generation) {
             return;
         }
-        let picker = matches!(self.modal, Modal::Shells(_));
-        let tab = matches!(self.modal, Modal::None)
-            && crate::composer::visible(self) == Some(crate::composer::Tab::Shell);
         self.shell_list_error = result.as_ref().err().map(ToString::to_string);
         match result {
             Ok(shells) => {
-                self.list_recovered(ListNotice::Shells);
+                self.shell_sync.succeeded();
                 self.shells = shells;
-                if picker {
+                if matches!(self.modal, Modal::Shells(_)) {
                     self.shell_notice.clear();
                 }
             }
-            Err(error) if picker || tab => {
-                self.shells.clear();
-                if picker {
+            Err(error) => {
+                self.shell_sync.failed(Instant::now());
+                if matches!(self.modal, Modal::Shells(_))
+                    && (self.shell_sync.reading_asked() || self.shells.is_empty())
+                {
                     self.shell_notice = format!("{error} · r retry");
                 }
-                if self.list_notices.contains_key(&ListNotice::Shells) {
-                    self.list_failed(ListNotice::Shells, error);
-                }
             }
-            Err(error) => self.list_failed(ListNotice::Shells, error),
         }
     }
 
@@ -6338,6 +6390,9 @@ impl App {
             return action;
         }
         if matches!(self.modal, Modal::Sessions(_)) {
+            if key == Key::Char('r') && crate::switcher::unloaded(self) {
+                return Action::List;
+            }
             return match crate::switcher::key(self, key, dimensions) {
                 crate::switcher::Next::None => Action::None,
                 crate::switcher::Next::Op(op) => Action::Manage(op),
@@ -10914,6 +10969,7 @@ pub(crate) async fn run(
     target: &mut Target,
     location: Location,
     selection: Selection,
+    opened_once: &mut bool,
 ) -> io::Result<Option<String>> {
     let mut terminal = Terminal::open()?;
     let mut app = App::new(location, selection);
@@ -10921,6 +10977,7 @@ pub(crate) async fn run(
     app.updates = crate::updates::Updates::start();
     app.frontend_package_cache = target.frontend_package_cache();
     app.remote_runtime = target.is_remote();
+    app.repair_notice = target.repair_notice().map(str::to_owned);
     app.reconnect_overlay_at = Some(Instant::now() + Duration::from_secs(5));
     app.actions.models = Some(crate::cycle::load());
     let mut connected_once = false;
@@ -11036,6 +11093,7 @@ pub(crate) async fn run(
         crate::services::monitor_disconnected(&mut app);
         app.online = true;
         connected_once = true;
+        *opened_once = true;
         app.reconnect_overlay_at = None;
         app.fresh = app.id.is_none();
         app.status(
@@ -11151,6 +11209,28 @@ fn copy_selection(terminal: &mut Terminal, app: &mut App, text: &str) {
     app.actions.toast = Some(crate::actions::clipboard_feedback(result, None, None));
 }
 
+fn read_autonomy(
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    session_gen: u64,
+    owner: String,
+    asked: bool,
+) {
+    let client = client.clone();
+    jobs.spawn(async move {
+        let read = wire::read(
+            &client,
+            "session.autonomy.get",
+            Scope::Session(owner.clone()),
+            json!({"params":{"sessionID":owner}}),
+        );
+        let result = wire::logged("session.autonomy.get", read)
+            .await
+            .map(|mut result| result["data"].take());
+        Reply::Autonomy(session_gen, owner, asked, result)
+    });
+}
+
 fn refresh_switcher(
     state: &mut LiveState,
     jobs: &mut JoinSet<Reply>,
@@ -11163,9 +11243,10 @@ fn refresh_switcher(
         let location_gen = state.location_gen;
         let client = client.clone();
         let location = app.location.clone();
-        jobs.spawn(
-            async move { Reply::List(location_gen, sessions(&client, &location, None).await) },
-        );
+        jobs.spawn(async move {
+            let read = sessions(&client, &location, None);
+            Reply::List(location_gen, wire::logged("session.list", read).await)
+        });
     }
     for op in crate::switcher::follow(app) {
         if op == crate::switcher::Op::Activity {
@@ -11697,6 +11778,19 @@ async fn session_controls(client: &Client, id: &str) -> io::Result<SessionContro
     Ok(SessionControls { pending, running })
 }
 
+fn repair_instruction(id: &str, notice: &str) -> Call {
+    Call {
+        operation: "session.instructions.entry.put",
+        scope: Scope::Session(id.into()),
+        request: json!({
+            "params": {"sessionID": id, "key": "repair-session"},
+            "payload": {"value": format!(
+                "You are in a repair Session. The person sees this line at its top: \"{notice}\" Help them find and fix that cause."
+            )},
+        }),
+    }
+}
+
 pub(crate) fn session_call(operation: &'static str, id: &str, payload: Value) -> Call {
     Call {
         operation,
@@ -12180,6 +12274,8 @@ enum Transition {
 struct SyncRetry {
     at: Option<Instant>,
     attempts: u32,
+    quiet: wire::Backoff,
+    asked: bool,
 }
 
 impl SyncRetry {
@@ -12198,6 +12294,17 @@ impl SyncRetry {
 
     fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    fn answered(&mut self) {
+        self.at = None;
+        self.attempts = 0;
+    }
+
+    fn quietly(&mut self, now: Instant) {
+        self.quiet.failed(now);
+        self.at = self.quiet.at();
+        self.attempts = 1;
     }
 
     fn ready(&mut self, now: Instant, syncing: bool, fresh: bool, has_session: bool) -> bool {
@@ -12440,9 +12547,17 @@ fn settle_session_sync(app: &mut App, state: &mut LiveState) -> SyncSettle {
     let error = state
         .decision_reads
         .iter()
-        .find_map(|(_, read)| read.result.as_ref()?.as_ref().err());
+        .filter_map(|(_, read)| Some((read.timed_out, read.result.as_ref()?.as_ref().err()?)))
+        .min_by_key(|(timed_out, _)| *timed_out);
     match result.and_then(|baseline| {
-        error.map_or(Ok(baseline), |error| Err(io::Error::other(error.clone())))
+        error.map_or(Ok(baseline), |(timed_out, error)| {
+            let kind = if timed_out {
+                io::ErrorKind::TimedOut
+            } else {
+                io::ErrorKind::Other
+            };
+            Err(io::Error::new(kind, error.clone()))
+        })
     }) {
         Ok((autonomy, controls)) if !state.buffered.gap && !state.needs_sync => {
             let superseded = state.buffered.events.iter().any(|event| {
@@ -12455,6 +12570,7 @@ fn settle_session_sync(app: &mut App, state: &mut LiveState) -> SyncSettle {
             }
             app.establish_autonomy(autonomy);
             app.establish_controls(controls);
+            state.sync_retry.reset();
             if superseded && app.uncertain.iter().any(|identity| {
                 matches!(identity, Identity::Autonomy(id, _) if app.id.as_ref() == Some(id))
             }) {
@@ -12463,6 +12579,13 @@ fn settle_session_sync(app: &mut App, state: &mut LiveState) -> SyncSettle {
             }
         }
         Ok(_) => {}
+        Err(error) if !state.sync_retry.asked && app.refreshes_quietly(&error) => {
+            app.fresh = false;
+            state.sync_retry.quietly(Instant::now());
+            for (_, read) in &mut state.decision_reads {
+                read.retry_failed();
+            }
+        }
         Err(error) => app.session_sync_error = Some(error.to_string()),
     }
     match state.buffered.release() {
@@ -12969,14 +13092,23 @@ async fn connected(
             .await;
         }
         feed.set_sessions(desired_sessions(app));
+        app.read_autonomy_defaults |= app.defaults_retry.take_due(Instant::now());
         if std::mem::take(&mut app.read_autonomy_defaults) {
             app.autonomy_defaults_revision = app.autonomy_defaults_revision.wrapping_add(1);
             let revision = app.autonomy_defaults_revision;
+            let asked = std::mem::take(&mut app.autonomy_defaults_asked);
             let client = client.clone();
             jobs.spawn(async move {
-                let value =
-                    wire::read(&client, "autonomyDefaults.get", Scope::Machine, json!({})).await;
-                Reply::AutonomyDefaults(revision, value.map(|mut result| result["data"].take()))
+                let value = wire::logged(
+                    "autonomyDefaults.get",
+                    wire::read(&client, "autonomyDefaults.get", Scope::Machine, json!({})),
+                )
+                .await;
+                Reply::AutonomyDefaults(
+                    revision,
+                    asked,
+                    value.map(|mut result| result["data"].take()),
+                )
             });
         }
         match settle_session_sync(app, &mut state) {
@@ -13213,13 +13345,25 @@ async fn connected(
                 });
             }
         }
+        state.needs_chrome |= app.catalog_retry.take_due(Instant::now());
+        if app.list_retry.take_due(Instant::now()) {
+            refresh_switcher(&mut state, &mut jobs, client, app, true);
+        }
+        if app.autonomy_retry.take_due(Instant::now())
+            && let Some(owner) = app.id.clone()
+        {
+            read_autonomy(&mut jobs, client, state.session_gen, owner, false);
+        }
         if !defer_cold_reads && state.needs_chrome && !state.reading_chrome {
             let client = client.clone();
             let location = app.location.clone();
             let location_gen = state.location_gen;
-            jobs.spawn(
-                async move { Reply::Chrome(location_gen, chrome(&client, &location).await) },
-            );
+            let asked = std::mem::take(&mut app.catalog_asked);
+            jobs.spawn(async move {
+                let mut data = chrome(&client, &location).await;
+                data.asked = asked;
+                Reply::Chrome(location_gen, data)
+            });
             state.needs_chrome = false;
             state.reading_chrome = true;
             defer_background = defer_background_reads(app, &state);
@@ -13252,6 +13396,12 @@ async fn connected(
             && state.needs_capabilities
             && !state.reading_capabilities
         {
+            service_jobs(
+                &mut jobs,
+                client,
+                &app.location,
+                vec![crate::services::Request::Diagnostics],
+            );
             let client = client.clone();
             let location = app.location.clone();
             let location_gen = state.location_gen;
@@ -13268,6 +13418,17 @@ async fn connected(
             });
             state.needs_capabilities = false;
             state.reading_capabilities = true;
+        }
+        if let Some(id) = app.id.as_ref()
+            && let Some(notice) = &app.repair_notice
+            && app.repair_told.insert(id.clone())
+        {
+            let call = repair_instruction(id, notice);
+            let client = client.clone();
+            jobs.spawn(async move {
+                let result = wire::read(&client, call.operation, call.scope, call.request).await;
+                Reply::RepairTold(result.err().map(|error| error.to_string()))
+            });
         }
         if let Some(id) = app.id.as_ref()
             && state.accounting.start()
@@ -13368,10 +13529,17 @@ async fn connected(
         if (!defer_background
             || matches!(app.modal, Modal::Shells(_) | Modal::ShellOutput { .. })
             || crate::composer::visible(app) == Some(crate::composer::Tab::Shell))
-            && let Some((id, generation)) = app.due_shells()
+            && let Some((id, generation)) = app.due_shells(Instant::now())
         {
             let client = client.clone();
-            jobs.spawn(async move { Reply::Shells(generation, shell::list(&client, &id).await) });
+            let known = app.shell_sync.known.clone();
+            jobs.spawn(async move {
+                let read = shell::list(&client, &id, &known);
+                Reply::Shells(
+                    generation,
+                    wire::logged("session.team.shell.list", read).await,
+                )
+            });
         }
         if app.online
             && let Modal::Operations(page) = &mut app.modal
@@ -13396,21 +13564,6 @@ async fn connected(
             state.reading_forms = true;
             state.needs_forms = false;
         }
-        if !app.paging
-            && let Some(id) = app.id.clone().filter(|id| feed.covers_session(id))
-            && let Some(cursor) = app.transcript.claim_earlier_turn()
-        {
-            app.paging = true;
-            let client = client.clone();
-            let cache = app.snapshot_cache.clone();
-            let session_gen = state.session_gen;
-            jobs.spawn(async move {
-                let result = read_snapshot(&client, &cache, &id, Some(&cursor), None)
-                    .await
-                    .map(|(page, _)| page);
-                Reply::Older(session_gen, cursor, result)
-            });
-        }
         if state.needs_sync
             && state.sync.is_none()
             && state.sync_retry.allows_sync()
@@ -13430,8 +13583,11 @@ async fn connected(
                 let cache = app.snapshot_cache.clone();
                 let coverage = app.transcript.coverage(&id, &app.epoch);
                 jobs.spawn(async move {
-                    let snapshot =
-                        recover_snapshot(&client, &cache, &id, head.as_deref(), coverage).await;
+                    let snapshot = wire::logged(
+                        "session.snapshot",
+                        recover_snapshot(&client, &cache, &id, head.as_deref(), coverage),
+                    )
+                    .await;
                     let _ = snapshot_read.send(());
                     Reply::SyncSnapshot(serial, snapshot)
                 });
@@ -13442,7 +13598,11 @@ async fn connected(
                 jobs.spawn(async move {
                     Reply::SyncControls(
                         serial,
-                        after_snapshot(snapshot_done, session_controls(&client, &id)).await,
+                        after_snapshot(
+                            snapshot_done,
+                            wire::logged("session.controls", session_controls(&client, &id)),
+                        )
+                        .await,
                     )
                 });
             }
@@ -13452,11 +13612,14 @@ async fn connected(
                 jobs.spawn(async move {
                     Reply::SyncAutonomy(
                         serial,
-                        wire::read(
-                            &client,
+                        wire::logged(
                             "session.autonomy.get",
-                            Scope::Session(id.clone()),
-                            json!({"params":{"sessionID":id}}),
+                            wire::read(
+                                &client,
+                                "session.autonomy.get",
+                                Scope::Session(id.clone()),
+                                json!({"params":{"sessionID":id}}),
+                            ),
                         )
                         .await
                         .map(|mut result| result["data"].take()),
@@ -13492,7 +13655,8 @@ async fn connected(
                         Reply::Decisions(
                             session_gen,
                             kind,
-                            decision::read(&client, &id, kind).await,
+                            wire::logged("session.decisions", decision::read(&client, &id, kind))
+                                .await,
                         )
                     });
                 }
@@ -13656,6 +13820,11 @@ async fn connected(
             crate::connect::poll_at(app),
             crate::dot_thread::retry_at(app),
             crate::meeting::refresh_at(app),
+            app.shell_sync.wake_at().filter(|at| *at > dispatch_at),
+            app.list_retry.at(),
+            app.autonomy_retry.at(),
+            app.defaults_retry.at(),
+            app.catalog_retry.at(),
         ]
         .into_iter()
         .flatten()
@@ -14096,11 +14265,10 @@ async fn connected(
                             Action::Autonomy=>{
                                 if matches!(app.modal,Modal::Approval(_)) {
                                     app.read_autonomy_defaults = true;
+                                    app.autonomy_defaults_asked = true;
                                 }
                                 if let Some(owner)=app.id.clone() {
-                                    let client=client.clone();
-                                    let session_gen=state.session_gen;
-                                    jobs.spawn(async move {Reply::Autonomy(session_gen,owner.clone(),wire::read(&client,"session.autonomy.get",Scope::Session(owner.clone()),json!({"params":{"sessionID":owner}})).await.map(|mut result|result["data"].take()))});
+                                    read_autonomy(&mut jobs,client,state.session_gen,owner,true);
                                 }
                             },
                             Action::Models=>{
@@ -14141,7 +14309,7 @@ async fn connected(
                                     Err(error)=>app.status(error.to_string(),true),
                                 }
                             },
-                            Action::Shells=>app.shell_sync.invalidate(),
+                            Action::Shells=>app.shell_sync.ask(),
                             Action::Operations(request)=>{
                                 let client=client.clone();
                                 let view=app.id.clone();
@@ -14234,6 +14402,7 @@ async fn connected(
                             },
                             Action::Refresh=>{
                                 state.sync_retry.reset();
+                                state.sync_retry.asked=true;
                                 state.needs_sync|=app.id.is_some();
                                 crate::interaction::invalidate(app, None);
                                 for (_, read) in &mut state.decision_reads {read.invalidate();}
@@ -14536,7 +14705,7 @@ async fn connected(
                         if let Some(branch) = data.branch { app.branch = branch; }
                         app.catalog.settle(data.agents.is_some() && data.catalog.is_ok() && data.default.is_some(), data.default);
                         if let Some(agents) = data.agents { app.agents = agents; }
-                        match data.catalog { Ok(catalog) => { app.providers = catalog.providers; app.models = catalog.models; }, Err(error) => app.status(format!("Model catalog unavailable (draft kept · retry: Refresh models and providers): {error}"), true) }
+                        app.settle_catalog(data.asked, data.catalog);
                     }
                     Reply::Completion(location, serial, (result, references))=>app.completion_settled(location,serial,result,references),
                     Reply::ProjectBrief(read,result)=>if let Modal::Projects(projects)=&mut app.modal {
@@ -14682,21 +14851,13 @@ async fn connected(
                         usage_jobs(&mut jobs,client,&app.location,usage.apply(response));
                     },
                     Reply::WorkspaceWrite(write,project,directory,result)=>crate::workspaces::settle(app,write,(&project,&directory),result),
-                    Reply::Autonomy(session_gen,owner,result)=>{
+                    Reply::Autonomy(session_gen,owner,asked,result)=>{
                         if session_gen != state.session_gen || app.id.as_ref() != Some(&owner) { continue; }
-                        match result {Ok(value)=>{
-                            app.apply_autonomy(value);
-                        },Err(error)=>app.status(error.to_string(),true)}
+                        app.settle_autonomy(asked, result);
                     }
-                    Reply::AutonomyDefaults(revision,result)=>{
+                    Reply::AutonomyDefaults(revision,asked,result)=>{
                         if revision==app.autonomy_defaults_revision {
-                            match result {
-                                Ok(value)=>{
-                                    app.reconcile_autonomy_defaults(&value);
-                                    app.autonomy_defaults=value;
-                                }
-                                Err(error)=>app.status(error.to_string(),true),
-                            }
+                            app.settle_autonomy_defaults(asked, result);
                         }
                     }
                     Reply::Models(location_gen,result)=>if location_gen==state.location_gen && matches!(app.modal,Modal::Models{..}) {
@@ -14706,6 +14867,7 @@ async fn connected(
                         match result {Ok(items)=>app.terminals=items,Err(error)=>app.status(error.to_string(),true)}
                     },
                     Reply::Shells(owner,result)=>app.settle_shells(owner,result),
+                    Reply::RepairTold(problem)=>if let Some(problem)=problem {app.status(format!("The model was not told this is a repair Session: {problem}"),true)},
                     Reply::Operations(response)=>match &mut app.modal {
                         Modal::Operations(page)=>page.settle(&mut app.operations,response),
                         _=>crate::operations::settle_closed(&mut app.operations,response),
@@ -14713,7 +14875,7 @@ async fn connected(
                     Reply::VerifyKill(session_gen,owner,shell,result)=>{
                         if session_gen!=state.session_gen || owner!=app.shell_serial || !matches!(&app.modal,Modal::ShellOutput{shell:current,..} if current.id==shell.id && current.owner==shell.owner) {continue;}
                         if !app.can_write() {app.status("Shell stop was not sent",true);continue;}
-                        let Ok(info)=result else {app.status("Shell ownership could not be verified",true);continue;};
+                        let Ok((info,location))=result else {app.status("Shell ownership could not be verified",true);continue;};
                         if wire::field(&info,"status")!=Some("running") {state.next_output=Instant::now();continue;}
                         let identity=Identity::KillShell(shell.owner.clone(),shell.id.clone());
                         if app.uncertain.contains(&identity) {app.status("Shell stop was not confirmed",true);continue;}
@@ -14721,7 +14883,7 @@ async fn connected(
                         let mutation=Mutation::Control(identity,"Stop shell");
                         app.busy=Some(mutation.clone());
                         let call=if app.transcript.info["scope"]=="standalone" {
-                            Call { operation:"shell.remove",scope:Scope::Location(shell.location),request:json!({"query":{},"params":{"id":shell.id}}) }
+                            Call { operation:"shell.remove",scope:Scope::Location(location),request:json!({"query":{},"params":{"id":shell.id}}) }
                         } else {
                             Call { operation:"session.team.shell.control",scope:Scope::Session(shell.owner),request:json!({"payload":{"shellID":shell.id,"action":"stop"}}) }
                         };
@@ -14767,7 +14929,7 @@ async fn connected(
                         });
                         match result {
                             Ok(())=>{
-                                state.sync_retry.reset();
+                                state.sync_retry.answered();
                                 state.accounting.dirty=true;
                                 if let Some(sync)=SessionSync::accepts(&mut state.sync, serial) {
                                     sync.snapshot=true;
@@ -14778,6 +14940,20 @@ async fn connected(
                                         app.establish_autonomy(autonomy.clone());
                                     }
                                 }
+                            }
+                            Err(error) if !state.sync_retry.asked && app.refreshes_quietly(&error)=>{
+                                state.sync=None;
+                                app.fresh=false;
+                                match state.buffered.release() {
+                                    Some(events)=>for event in events {
+                                        if !apply_event(app, &event, &mut state.needs_sync) {
+                                            return Ok(Flow::Lost("event could not be applied"));
+                                        }
+                                    },
+                                    None=>state.needs_sync=true,
+                                }
+                                state.needs_sync=true;
+                                state.sync_retry.quietly(Instant::now());
                             }
                             Err(error)=>{
                                 state.sync=None;
@@ -24712,7 +24888,7 @@ mod tests {
                 id: "pty_test".into(),
                 owner: "ses_shell".into(),
                 label: "Main chat".into(),
-                location,
+                location: Some(location),
                 info: json!({"status":"running"}),
             },
             text: String::new(),
@@ -26352,128 +26528,368 @@ mod tests {
         app.id = Some("ses_root".into());
         app.observe_event(&json!({"type":"shell.created"}));
         for id in ["sh_a", "sh_b", "sh_c"] {
-            let read = app.due_shells().unwrap().1;
+            let read = app.due_shells(later()).unwrap().1;
             app.observe_event(&json!({"type":"shell.created"}));
             app.observe_event(&json!({"type":"shell.exited","data":{"id":"sh_other"}}));
-            assert!(app.due_shells().is_none());
+            assert!(app.due_shells(later()).is_none());
             app.settle_shells(
                 read,
                 Ok(vec![shell::Shell {
                     id: id.into(),
                     owner: "ses_root".into(),
                     label: "Main chat".into(),
-                    location: location.clone(),
+                    location: Some(location.clone()),
                     info: json!({"id":id,"status":"running"}),
                 }]),
             );
             assert_eq!(app.shells.first().map(|shell| shell.id.as_str()), Some(id));
         }
-        let last = app.due_shells().unwrap().1;
+        let last = app.due_shells(later()).unwrap().1;
         app.settle_shells(last, Ok(Vec::new()));
-        assert!(app.shells.is_empty() && app.due_shells().is_none());
+        assert!(app.shells.is_empty() && app.due_shells(later()).is_none());
+    }
+
+    fn later() -> Instant {
+        static STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let step = STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Instant::now() + Duration::from_secs(step * 60)
+    }
+
+    fn running_shell(id: &str) -> shell::Shell {
+        shell::Shell {
+            id: id.into(),
+            owner: "ses_root".into(),
+            label: "Main chat".into(),
+            location: None,
+            info: json!({"id": id, "status": "running", "command": "sleep 60"}),
+        }
+    }
+
+    async fn late_reply(operation: &str, scope: Scope, request: Value) -> io::Error {
+        let (client, mut peer) = crate::testing::peer().await;
+        wire::TEST_READ_LIMIT.set(Some(Duration::from_millis(500)));
+        let (reply, _) = futures_util::join!(
+            wire::read(&client, operation, scope, request),
+            peer.ignore()
+        );
+        wire::TEST_READ_LIMIT.set(None);
+        client.shutdown().await.unwrap();
+        reply.unwrap_err()
+    }
+
+    #[compio::test]
+    #[cfg(unix)]
+    async fn a_late_session_refresh_keeps_the_header_and_is_retried() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_open".into()),
+        );
+        app.transcript.info = json!({"id":"ses_open","title":"Open"});
+        let late = late_reply(
+            "session.autonomy.get",
+            Scope::Session("ses_open".into()),
+            json!({"params":{"sessionID":"ses_open"}}),
+        )
+        .await;
+        let timed_out = |state: &mut LiveState| {
+            for (_, read) in &mut state.decision_reads {
+                read.result = Some(Ok(()));
+            }
+            state.needs_sync = false;
+            state.sync = Some(SessionSync {
+                serial: 1,
+                snapshot: true,
+                autonomy: Some(Err(io::Error::new(late.kind(), late.to_string()))),
+                controls: Some(Ok(SessionControls {
+                    pending: Vec::new(),
+                    running: false,
+                })),
+            });
+        };
+        let mut state = LiveState::initial(&app);
+        let before = view::top_status(&app, 0).label;
+        timed_out(&mut state);
+        assert!(matches!(
+            settle_session_sync(&mut app, &mut state),
+            SyncSettle::Settled
+        ));
+        assert_eq!(view::top_status(&app, 0).label, before);
+        assert_eq!(app.session_sync_error, None);
+        assert!(
+            !state
+                .sync_retry
+                .ready(Instant::now(), false, app.fresh, true)
+        );
+        let later = Instant::now() + Duration::from_secs(31);
+        assert!(state.sync_retry.ready(later, false, app.fresh, true));
+        assert!(state.sync_retry.allows_sync());
+        state.sync = Some(SessionSync {
+            serial: 2,
+            snapshot: true,
+            autonomy: Some(Ok(json!({"revision":1}))),
+            controls: Some(Ok(SessionControls {
+                pending: Vec::new(),
+                running: false,
+            })),
+        });
+        for (_, read) in &mut state.decision_reads {
+            read.result = Some(Ok(()));
+        }
+        assert!(matches!(
+            settle_session_sync(&mut app, &mut state),
+            SyncSettle::Settled
+        ));
+        assert!(app.fresh);
+        assert_eq!(app.session_sync_error, None);
+
+        app.transcript.info = Value::Null;
+        timed_out(&mut state);
+        settle_session_sync(&mut app, &mut state);
+        assert_eq!(
+            app.session_sync_error.as_deref(),
+            Some("session.autonomy.get timed out")
+        );
+    }
+
+    #[compio::test]
+    #[cfg(unix)]
+    async fn a_late_command_refresh_keeps_the_header() {
+        let mut app = crate::browse::sample();
+        app.observe_event(&json!({"type":"shell.created"}));
+        let first = app.due_shells(later()).unwrap().1;
+        app.settle_shells(
+            first,
+            Ok(vec![shell::Shell {
+                id: "sh_kept".into(),
+                owner: "ses_root".into(),
+                label: "Main chat".into(),
+                location: None,
+                info: json!({"id":"sh_kept","status":"running","command":"sleep 60"}),
+            }]),
+        );
+        let before = view::top_status(&app, 0).label;
+        app.observe_event(&json!({"type":"shell.created"}));
+        let read = app.due_shells(later()).unwrap().1;
+        let late = late_reply(
+            "session.team.shell.list",
+            Scope::Session("ses_root".into()),
+            json!({}),
+        )
+        .await;
+        app.settle_shells(read, Err(late));
+        let status = view::top_status(&app, 0);
+        assert_eq!(status.label, before);
+        assert_ne!(status.color, crate::chrome::ERROR);
+        assert_eq!(app.shells.len(), 1);
+        assert!(!app.danger);
     }
 
     #[test]
-    fn recovered_shell_inventory_clears_only_its_own_list_failure() {
+    fn a_timed_out_command_refresh_keeps_the_header_and_the_list_and_backs_off() {
         let mut app = crate::browse::sample();
-        let refresh = |app: &mut App| {
+        app.observe_event(&json!({"type":"shell.created"}));
+        let first = app.due_shells(later()).unwrap().1;
+        app.settle_shells(first, Ok(vec![running_shell("sh_kept")]));
+        let before = view::top_status(&app, 0).label;
+        app.shell_sync.invalidate();
+        let mut now = Instant::now();
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            let read = app.due_shells(now).expect("a refresh is due").1;
+            app.settle_shells(
+                read,
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "session.team.shell.list timed out",
+                )),
+            );
+            let status = view::top_status(&app, 0);
+            assert_eq!(status.label, before);
+            assert_ne!(status.color, crate::chrome::ERROR);
+            assert_eq!(app.shells.len(), 1);
+            assert!(!app.danger);
+            now = Instant::now();
+            assert!(
+                app.due_shells(now + Duration::from_secs(seconds - 1))
+                    .is_none()
+            );
+            now += Duration::from_secs(seconds);
+        }
+        let read = app.due_shells(now).unwrap().1;
+        app.settle_shells(read, Ok(Vec::new()));
+        assert!(app.shells.is_empty());
+    }
+
+    #[test]
+    fn fifty_command_events_in_one_second_cause_two_refreshes() {
+        let mut app = crate::browse::sample();
+        let start = Instant::now();
+        let mut reads = Vec::new();
+        for step in 0..50 {
             app.observe_event(&json!({"type":"shell.created"}));
-            app.due_shells().unwrap().1
+            if let Some((_, generation)) = app.due_shells(start + Duration::from_millis(step * 20))
+            {
+                reads.push(generation);
+                app.settle_shells(generation, Ok(Vec::new()));
+            }
+        }
+        assert_eq!(reads.len(), 1);
+        assert_eq!(
+            app.shell_sync.wake_at(),
+            Some(start + Duration::from_secs(1))
+        );
+        let last = app.due_shells(start + Duration::from_secs(1)).unwrap().1;
+        app.settle_shells(last, Ok(vec![running_shell("sh_final")]));
+        assert_eq!(app.shells.len(), 1);
+        assert!(app.due_shells(start + Duration::from_secs(5)).is_none());
+    }
+
+    #[compio::test]
+    async fn a_family_refresh_is_one_read_after_the_root_is_known() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let known = shell::Known::default();
+        let info = |id: &str, parent: Option<&str>| {
+            let mut info = json!({
+                "id": id, "projectID": "prj_family", "scope": "bound", "title": "Family",
+                "location": {"directory": "/repo"}, "time": {"created": 1, "updated": 1},
+                "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+            });
+            if let Some(parent) = parent {
+                info["parentID"] = json!(parent);
+            }
+            json!({"data":info})
         };
-        let timeout = || {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "session.list timed out",
-            ))
+        let listed = json!({"data":[
+            {"id":"sh_root","ownerID":"ses_root","command":"sleep 1","status":"running","startedAt":1},
+            {"id":"sh_child","ownerID":"ses_child","ownerAgent":"explore","ownerTitle":"Read docs","command":"ls","status":"exited","startedAt":1,"completedAt":2}
+        ], "truncated": false});
+        let (shells, ()) = futures_util::join!(shell::list(&client, "ses_child", &known), async {
+            assert_eq!(
+                peer.answer(info("ses_child", Some("ses_root"))).await.0,
+                "session.get"
+            );
+            assert_eq!(peer.answer(info("ses_root", None)).await.0, "session.get");
+            assert_eq!(
+                peer.answer(listed.clone()).await.0,
+                "session.team.shell.list"
+            );
+        });
+        let shells = shells.unwrap();
+        assert_eq!(
+            shells
+                .iter()
+                .map(|shell| shell.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Main chat", "explore · Read docs"]
+        );
+        let (again, ()) = futures_util::join!(shell::list(&client, "ses_child", &known), async {
+            assert_eq!(
+                peer.answer(listed.clone()).await.0,
+                "session.team.shell.list"
+            );
+        });
+        assert_eq!(again.unwrap().len(), 2);
+
+        let shell = shells[1].clone();
+        let elsewhere = || {
+            let mut reply = info("ses_child", Some("ses_root"));
+            reply["data"]["location"]["directory"] = json!("/other");
+            reply
         };
+        let (verified, ()) = futures_util::join!(
+            shell::verify(&client, "ses_root", &shell),
+            async {
+                peer.answer(elsewhere()).await;
+                peer.answer(info("ses_root", None)).await;
+                peer.answer(info("ses_root", None)).await;
+                assert_eq!(
+                    peer.answer(json!({"location":{"directory":"/other","project":{"id":"prj_family","directory":"/other"}},"data":{"id":"sh_child","status":"exited","command":"ls","cwd":"/other","shell":"/bin/sh","file":"/other/sh_child.log","metadata":{"sessionID":"ses_child"},"time":{"started":1,"completed":2}}}))
+                        .await
+                        .0,
+                    "shell.get"
+                );
+            }
+        );
+        assert_eq!(verified.unwrap().1.directory, "/other");
+        client.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn a_failed_read_the_user_started_shows_its_error_and_a_background_one_leaves_the_header() {
+        let size = (100, 30);
+        let failed = || io::Error::new(io::ErrorKind::TimedOut, "read timed out");
         let shows = |app: &App, message: &str| {
-            view::frame(app, (160, 40))
+            view::frame(app, size)
                 .lines
                 .iter()
                 .any(|line| line.text.contains(message))
         };
-        let failed = refresh(&mut app);
-        app.settle_shells(failed, timeout());
-        assert!(shows(&app, "● session.list timed out"));
-        assert_eq!(view::top_status(&app, 0).color, crate::chrome::ERROR);
-        let next = refresh(&mut app);
-        app.settle_shells(failed, Ok(Vec::new()));
-        assert!(shows(&app, "● session.list timed out"));
-        app.settle_shells(next, Ok(Vec::new()));
-        assert!(!shows(&app, "session.list timed out"));
-        assert!(shows(&app, "● ready"));
 
-        let again = refresh(&mut app);
-        app.settle_shells(again, timeout());
-        let pending = refresh(&mut app);
-        app.status("Unrelated read failed", true);
-        app.settle_shells(pending, Ok(Vec::new()));
-        assert!(shows(&app, "● Unrelated read failed"));
+        let mut app = crate::browse::sample();
+        app.list.clear();
+        let header = view::top_status(&app, 0).label;
+        assert!(matches!(app.run(Command::Sessions), Action::List));
+        app.settle_sessions(Err(failed()));
+        assert!(shows(&app, "read timed out · r retry"));
+        assert!(!shows(&app, "No sessions"));
+        assert_eq!(view::top_status(&app, 0).label, header);
+        assert!(matches!(app.edit(Key::Char('r'), size), Action::List));
+
+        let mut app = crate::browse::sample();
+        app.observe_event(&json!({"type":"shell.created"}));
+        let first = app.due_shells(later()).unwrap().1;
+        app.settle_shells(first, Ok(vec![running_shell("sh_kept")]));
+        app.modal = Modal::Shells(Default::default());
+        app.shell_sync.invalidate();
+        let quiet = app.due_shells(later()).unwrap().1;
+        app.settle_shells(quiet, Err(failed()));
+        assert!(app.shell_notice.is_empty());
+        app.shell_sync.ask();
+        let asked = app.due_shells(later()).unwrap().1;
+        app.settle_shells(asked, Err(failed()));
+        assert_eq!(app.shell_notice, "read timed out · r retry");
+        assert_eq!(app.shells.len(), 1);
+
+        for user in [false, true] {
+            let mut app = crate::browse::sample();
+            app.models = vec![json!({"id": "loaded"})];
+            let header = view::top_status(&app, 0).label;
+            app.settle_catalog(user, Err(failed()));
+            assert_eq!(view::top_status(&app, 0).label != header, user);
+            let mut app = crate::browse::sample();
+            app.settle_autonomy(user, Err(failed()));
+            assert_eq!(view::top_status(&app, 0).label != header, user);
+            let mut app = crate::browse::sample();
+            app.settle_autonomy_defaults(user, Err(failed()));
+            assert_eq!(view::top_status(&app, 0).label != header, user);
+        }
     }
 
-    #[compio::test]
-    async fn recovered_session_picker_and_shell_inventory_report_independent_failures() {
+    #[test]
+    fn background_session_list_autonomy_and_loaded_catalog_failures_stay_out_of_the_header() {
         let mut app = crate::browse::sample();
-        let (client, mut peer) = crate::testing::peer().await;
-        let id = app.id.clone().unwrap();
-        let directory = app.location.directory.clone();
-        let rejection = json!({"_tag":"InvalidRequestError","kind":"unavailable","message":"Inventory unavailable"});
-        let (roots, request) = futures_util::join!(
-            sessions(&client, &app.location, None),
-            peer.reject("ycoding.v5.InvalidRequestError", rejection.clone())
-        );
-        assert_eq!(
-            request,
-            (
-                "session.list".into(),
-                json!({"query":{
-                    "directory": directory, "parentID": null, "background": "exclude", "limit": 50
-                }})
-            )
-        );
-        app.settle_sessions(roots);
-        assert!(
-            view::top_status(&app, 0)
-                .label
-                .contains("Inventory unavailable")
-        );
-        app.shell_sync.mark();
-        let (_, generation) = app.due_shells().unwrap();
-        app.settle_shells(generation, Ok(Vec::new()));
-        assert!(app.danger);
-        app.settle_sessions(Ok(Vec::new()));
+        app.models = vec![json!({"id": "loaded"})];
+        let before = view::top_status(&app, 0).label;
+        let failed = || io::Error::new(io::ErrorKind::TimedOut, "read timed out");
+        app.settle_sessions(Err(failed()));
+        app.settle_autonomy(false, Err(failed()));
+        app.settle_autonomy_defaults(false, Err(failed()));
+        app.settle_catalog(false, Err(failed()));
+        assert_eq!(view::top_status(&app, 0).label, before);
         assert!(!app.danger);
-
-        app.shell_sync.mark();
-        let (_, generation) = app.due_shells().unwrap();
-        let (shells, ()) = futures_util::join!(shell::list(&client, &id), async {
-            let info = json!({
-                "id": id, "projectID": "prj_inventory", "scope": "bound", "title": "Inventory",
-                "location": {"directory": directory}, "time": {"created": 1, "updated": 1},
-                "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
-            });
-            assert_eq!(
-                peer.answer(json!({"data":info})).await,
-                ("session.get".into(), json!({"params":{"sessionID": id}}))
-            );
-            assert_eq!(
-                peer.reject("ycoding.v5.InvalidRequestError", rejection)
-                    .await,
-                (
-                    "session.list".into(),
-                    json!({"query":{"parentID": id, "limit": 200}})
-                )
-            );
-        });
-        app.settle_shells(generation, shells);
+        assert_eq!(app.models.len(), 1);
+        for retry in [
+            &app.list_retry,
+            &app.autonomy_retry,
+            &app.defaults_retry,
+            &app.catalog_retry,
+        ] {
+            assert!(retry.at().is_some_and(|at| at > Instant::now()));
+        }
         app.settle_sessions(Ok(Vec::new()));
-        assert!(
-            view::top_status(&app, 0)
-                .label
-                .contains("Inventory unavailable")
-        );
-        assert!(app.danger);
-        client.shutdown().await.unwrap();
+        assert!(app.list_retry.at().is_none());
     }
 
     #[test]
@@ -26488,34 +26904,19 @@ mod tests {
                 .any(|line| line.text.contains(message))
         };
         app.shell_sync.mark();
-        let (_, failed) = app.due_shells().unwrap();
+        let (_, failed) = app.due_shells(later()).unwrap();
         app.settle_shells(failed, Err(io::Error::other("session.list timed out")));
+        assert!(!app.danger);
         assert!(shows(&app, "session.list timed out"));
         assert!(shows(&app, "r retry"));
         assert!(!shows(&app, "No shell commands"));
         assert!(matches!(app.edit(Key::Char('r'), size), Action::Shells));
         app.shell_sync.invalidate();
-        let (_, retry) = app.due_shells().unwrap();
+        let (_, retry) = app.due_shells(later()).unwrap();
         app.settle_shells(retry, Ok(Vec::new()));
         assert!(shows(&app, "No shell commands"));
         assert!(!shows(&app, "session.list timed out"));
         assert!(!shows(&app, "r retry"));
-    }
-
-    #[test]
-    fn recovered_shell_list_does_not_hide_an_outstanding_picker_failure() {
-        let mut app = crate::browse::sample();
-        app.settle_sessions(Err(io::Error::other("Picker unavailable")));
-        app.shell_sync.mark();
-        let (_, failed) = app.due_shells().unwrap();
-        app.settle_shells(failed, Err(io::Error::other("Shells unavailable")));
-        assert_eq!(view::top_status(&app, 0).label, "Shells unavailable");
-        app.shell_sync.mark();
-        let (_, retry) = app.due_shells().unwrap();
-        app.settle_shells(retry, Ok(Vec::new()));
-        assert_eq!(view::top_status(&app, 0).label, "Picker unavailable");
-        app.settle_sessions(Ok(Vec::new()));
-        assert_eq!(view::top_status(&app, 0).label, "ready");
     }
 
     #[test]
@@ -26546,7 +26947,7 @@ mod tests {
                 id: "sh_1".into(),
                 owner: "ses_root".into(),
                 label: "Main chat".into(),
-                location: location.clone(),
+                location: Some(location.clone()),
                 info: json!({
                     "id": "sh_1",
                     "status": status,
@@ -26576,17 +26977,23 @@ mod tests {
         };
         sync(&mut app);
         let hydrate = app
-            .due_shells()
+            .due_shells(Instant::now())
             .expect("a synced Session reads its shells")
             .1;
         app.settle_shells(hydrate, Ok(Vec::new()));
         assert!(shows(&app, 0));
         app.observe_event(&event("shell.created"));
-        let started = app.due_shells().expect("a started shell triggers a read").1;
+        let started = app
+            .due_shells(later())
+            .expect("a started shell triggers a read")
+            .1;
         app.settle_shells(started, listed("running"));
         assert!(shows(&app, 1));
         app.observe_event(&event("shell.exited"));
-        let exited = app.due_shells().expect("an exited shell triggers a read").1;
+        let exited = app
+            .due_shells(later())
+            .expect("an exited shell triggers a read")
+            .1;
         app.observe_event(&event("shell.deleted"));
         app.settle_shells(exited, listed("running"));
         assert!(
@@ -26594,27 +27001,33 @@ mod tests {
             "the last confirmed count remains until the trailing read"
         );
         let latest = app
-            .due_shells()
+            .due_shells(later())
             .expect("the overtaking event triggers a read")
             .1;
         app.settle_shells(latest, listed("killed"));
         assert!(shows(&app, 0));
         app.observe_event(&event("shell.created"));
-        let restarted = app.due_shells().unwrap().1;
+        let restarted = app.due_shells(later()).unwrap().1;
         app.settle_shells(restarted, listed("running"));
         assert!(shows(&app, 1));
         app.resubscribed();
         sync(&mut app);
-        let reconnected = app.due_shells().expect("a reconnect rereads shells").1;
+        let reconnected = app
+            .due_shells(later())
+            .expect("a reconnect rereads shells")
+            .1;
         app.settle_shells(reconnected, listed("exited"));
         assert!(shows(&app, 0));
         app.observe_event(&event("shell.created"));
-        let outgoing = app.due_shells().unwrap().1;
+        let outgoing = app.due_shells(later()).unwrap().1;
         app.reset();
         app.settle_shells(outgoing, listed("running"));
         assert!(shows(&app, 0), "a read for the previous view is dropped");
         sync(&mut app);
-        let switched = app.due_shells().expect("a Session switch rereads shells").1;
+        let switched = app
+            .due_shells(later())
+            .expect("a Session switch rereads shells")
+            .1;
         app.settle_shells(switched, listed("running"));
         assert!(shows(&app, 1));
         assert_eq!(app.composer.tab, None);
@@ -28540,7 +28953,7 @@ mod tests {
             id: "sh_main".into(),
             owner: "ses_main".into(),
             label: "Main chat".into(),
-            location: location.clone(),
+            location: Some(location.clone()),
             info: json!({"id": "sh_main", "command": "sleep 60", "status": "running"}),
         }];
         app.todos = vec![json!({"content": "Ship the fix", "status": "in_progress"})];

@@ -1795,13 +1795,35 @@ impl Handle {
         .map(|_| ())
     }
     pub fn purge(&self) -> Result<(), Error> {
+        self.purge_unless(|| false)
+    }
+    pub fn purge_unless(&self, stopped: impl Fn() -> bool) -> Result<(), Error> {
         let deadline = Instant::now() + PURGE_DEADLINE;
-        while self.maintain()? == Maintenance::Pending {
+        loop {
+            if stopped() {
+                return Err(Error::Cancelled);
+            }
+            if self.maintain()? == Maintenance::Complete {
+                return Ok(());
+            }
             if Instant::now() >= deadline {
                 return Err(Error::Deadline);
             }
         }
-        Ok(())
+    }
+    pub fn purge_briefly(&self) -> Result<(), Error> {
+        let deadline = Instant::now() + REPORT_DEADLINE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left < REPORT_DEADLINE / 5 {
+                return Err(Error::Deadline);
+            }
+            let slice =
+                self.call_with_deadline(Request::Maintain, Cancellation::default(), left)?;
+            if slice == Maintenance::Complete {
+                return Ok(());
+            }
+        }
     }
     pub fn maintain(&self) -> Result<Maintenance, Error> {
         self.call_with_deadline(

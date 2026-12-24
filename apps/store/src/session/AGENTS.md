@@ -9,6 +9,7 @@ This folder declares the event log, the projected Session rows and the ledgers a
 | `tables.rs` | The `TableSpec` records and indexes: sequences, events, Sessions, messages, pending inputs, receipts, todos, tasks, context revisions, instructions |
 | `mod.rs` | `TABLES`, the list that `native::catalog` includes in the Core database |
 | `operations.rs` | `append`, sequence reservation and claim, `admit` and `promote`, deletes, pruning, task and notification lookups |
+| `shorten.rs` | Shortens event, message and pending-input records above the 128 MiB saving limit ([record limits](../../README.md#record-limits)) |
 | `codec.rs` | Record codec (version 1/2 with transparent `compression` raw-deflate framing `version \| 0x80`) and `Document<T>` |
 | `cleanup.rs` | Expired-Session pages, projection cleanup transactions, and bounded terminal `external_invocation` expiry (`delete_expired_external_invocations`) |
 | `attachment.rs` | Maintain Session and digest references with embedded descriptors in the source transaction; verify the digest before reading bytes. |

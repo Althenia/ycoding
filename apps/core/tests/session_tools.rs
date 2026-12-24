@@ -1081,7 +1081,15 @@ async fn registry_contracts_are_exact_ts_definitions_and_compaction_is_not_a_mod
     for (field, description) in [
         (
             "action",
-            "Goal action: get, set an initial goal, update status, report no progress, record rework, complete, or stop/clear the current goal",
+            "Goal action: get, set or replace the goal, update the goal or its status, report no progress, record rework, complete, or stop/clear the current goal",
+        ),
+        (
+            "text",
+            "Objective for set (required) and update, including verification requirements; keep the user's own wording when the user asked for the goal",
+        ),
+        (
+            "maxNoProgress",
+            "No-progress budget for set and update; defaults to 3",
         ),
         ("status", "Desired status for update action"),
         (
@@ -1137,11 +1145,33 @@ async fn registry_contracts_are_exact_ts_definitions_and_compaction_is_not_a_mod
     assert!(validator.is_valid(&serde_json::json!({"action":"set","text":"Verify parser"})));
     assert!(!validator.is_valid(&serde_json::json!({"action":"set"})));
     assert!(!validator.is_valid(&serde_json::json!({"action":"set","text":"  "})));
-    assert!(!validator.is_valid(&serde_json::json!({"action":"update","text":"Change"})));
+    for input in [
+        serde_json::json!({"action":"update","text":"Change"}),
+        serde_json::json!({"action":"update","maxNoProgress":5}),
+        serde_json::json!({"action":"update","text":"Change","maxNoProgress":5}),
+        serde_json::json!({"action":"update","status":"active"}),
+        serde_json::json!({"action":"update"}),
+    ] {
+        assert!(validator.is_valid(&input), "{input}");
+    }
+    for input in [
+        serde_json::json!({"action":"update","text":"  "}),
+        serde_json::json!({"action":"update","maxNoProgress":0}),
+        serde_json::json!({"action":"set","text":"Change","maxNoProgress":0}),
+        serde_json::json!({"action":"set","text":"Change","status":"active"}),
+        serde_json::json!({"action":"set","text":"Change","evidence":"verified"}),
+        serde_json::json!({"action":"get","text":"Change"}),
+        serde_json::json!({"action":"stop","maxNoProgress":5}),
+        serde_json::json!({"action":"update","sessionID":"ses_other"}),
+    ] {
+        assert!(!validator.is_valid(&input), "{input}");
+    }
     let goal = goal.description.as_str().unwrap();
     for clause in [
-        "Only on an explicit user request, use set with the user's exact objective in text",
-        "Never replace an active goal or resume a goal; those operations require /goal or the UI.",
+        "set creates it or replaces the current one with fresh counters",
+        "While a /goal request from the user is pending these changes are refused until it is settled.",
+        "A goal you set or resumed yourself never answers or approves a request whose category is Manual",
+        "Respect restart recovery holds and never retry a deferred action.",
         "Pending family reviews pause no-progress accounting.",
         "Open reviews block completion, not independent work under Defer.",
         "With no open family reviews, each report consumes one no-progress retry attempt.",
@@ -1344,13 +1374,33 @@ async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
         .await
         .unwrap();
     let retained = autonomy.snapshot(&owner).unwrap();
-    assert!(
-        h.call("goal", r#"{"action":"set","text":"Assistant objective"}"#)
-            .await
-            .output
-            .is_none()
-    );
+    let replace = r#"{"action":"set","text":"Assistant objective"}"#;
+    h.fixture.deny("goal", "set");
+    assert!(h.call("goal", replace).await.output.is_none());
+    h.fixture.authority.rules.lock().unwrap().pop();
     assert_eq!(autonomy.snapshot(&owner).unwrap(), retained);
+    assert!(h.call("goal", replace).await.output.is_some());
+    let taken = autonomy.get(&owner).unwrap().goal.unwrap();
+    assert_eq!(taken.text.as_str(), Some("Assistant objective"));
+    assert!(taken.set_by_session && taken.user_text.is_none());
+    let notices = h
+        .fixture
+        .authority
+        .store
+        .client()
+        .snapshot()
+        .unwrap()
+        .scan::<ycoding_store::session::PendingTable>(
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            10,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| ycoding_schema::stringify_json(&row.data))
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("Goal · replaced") && notices[0].contains("User objective"));
     let key = tuple_key(&[KeyPart::String(owner.as_lossless())]);
     h.fixture
         .authority
@@ -1368,11 +1418,12 @@ async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
     assert_eq!(
         h.call("goal", r#"{"action":"update"}"#).await.result,
         llm::ToolResultValue::Error(JsonValue::String(
-            "No existing goal to update. Use set only for an explicit user request.".into()
+            "No existing goal to update. Use set with the objective in text.".into()
         ))
     );
     let session = h.context().session_id;
     let before = autonomy.snapshot(&session).unwrap();
+    let admitted = h.store.pending_list(&session).unwrap().len();
     let set = r#"{"action":"set","text":"User objective","maxNoProgress":2}"#;
     h.fixture.deny("goal", "set");
     assert!(h.call("goal", set).await.output.is_none());
@@ -1397,17 +1448,28 @@ async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
     assert_eq!(goal.raw_text.as_ref(), Some(&goal.text));
     assert!(goal.is_active() && goal.accepted.is_some());
     assert!(after.state.goal_request.is_none());
-    assert!(h.store.pending_list(&session).unwrap().is_empty());
+    assert_eq!(h.store.pending_list(&session).unwrap().len(), admitted);
     assert!(!h.execution.coordinator.is_active(&session));
-    assert!(h.call("goal", set).await.output.is_none());
+    assert!(h.call("goal", set).await.output.is_some());
     assert_eq!(autonomy.snapshot(&session).unwrap(), after);
-    let original = autonomy.get(&h.context().session_id).unwrap();
-    h.call(
-        "goal",
-        r#"{"action":"update","text":"Replacement","maxNoProgress":9}"#,
-    )
-    .await;
-    assert_eq!(autonomy.get(&h.context().session_id).unwrap(), original);
+    let change = r#"{"action":"update","text":"Replacement","maxNoProgress":9}"#;
+    h.fixture.deny("goal", "update");
+    assert!(h.call("goal", change).await.output.is_none());
+    h.fixture.authority.rules.lock().unwrap().pop();
+    assert_eq!(autonomy.snapshot(&session).unwrap(), after);
+    assert!(h.call("goal", change).await.output.is_some());
+    let changed = autonomy.get(&session).unwrap().goal.unwrap();
+    assert_eq!(changed.text.as_str(), Some("Replacement"));
+    assert_eq!(changed.max_no_progress, 9);
+    assert!(changed.is_active() && changed.set_by_session);
+    assert!(
+        h.call("goal", r#"{"action":"update","maxNoProgress":2}"#)
+            .await
+            .output
+            .is_some()
+    );
+    let original = autonomy.get(&session).unwrap();
+    assert_eq!(original.goal.as_ref().unwrap().max_no_progress, 2);
     h.fixture.deny("goal", "report");
     assert!(
         h.call("goal", r#"{"action":"report"}"#)
@@ -1448,14 +1510,15 @@ async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
             .output
             .is_none()
     );
-    assert_eq!(
-        h.call("goal", r#"{"action":"update","status":"active"}"#)
-            .await
-            .result,
-        llm::ToolResultValue::Error(JsonValue::String(
-            "Do not resume a goal with this tool. Resume through /goal.".into()
-        ))
-    );
+    let resume = r#"{"action":"update","status":"active"}"#;
+    let exhausted = autonomy.snapshot(&session).unwrap();
+    h.fixture.deny("goal", "update");
+    assert!(h.call("goal", resume).await.output.is_none());
+    h.fixture.authority.rules.lock().unwrap().pop();
+    assert_eq!(autonomy.snapshot(&session).unwrap(), exhausted);
+    assert!(h.call("goal", resume).await.output.is_some());
+    let resumed = autonomy.get(&session).unwrap().goal.unwrap();
+    assert!(resumed.is_active() && resumed.set_by_session);
     autonomy
         .set_goal(
             &h.context().session_id,
@@ -1483,13 +1546,50 @@ async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
             .status,
         autonomy::GoalStatus::Stopped
     );
+    assert!(
+        h.call("goal", r#"{"action":"complete"}"#)
+            .await
+            .output
+            .is_none()
+    );
     assert!(h.call("goal", set).await.output.is_some());
     let replaced = autonomy.snapshot(&session).unwrap();
     let goal = replaced.state.goal.as_ref().unwrap();
     assert_eq!(goal.text.as_str(), Some("User objective"));
     assert!(goal.is_active());
-    assert!(h.call("goal", set).await.output.is_none());
+    assert!(h.call("goal", set).await.output.is_some());
     assert_eq!(autonomy.snapshot(&session).unwrap(), replaced);
+    autonomy
+        .set_goal(&session, Goal::new("Second user objective", None, None))
+        .await
+        .unwrap();
+    assert!(
+        h.call("goal", r#"{"action":"update","text":"Rewritten"}"#)
+            .await
+            .output
+            .is_some()
+    );
+    let rewritten = autonomy.get(&session).unwrap().goal.unwrap();
+    assert!(!rewritten.set_by_session);
+    assert_eq!(
+        rewritten.user_text.as_ref().and_then(|text| text.as_str()),
+        Some("Second user objective")
+    );
+    let revision = autonomy.snapshot(&session).unwrap().sequence;
+    let pending = autonomy
+        .accept_goal(&session, revision, None, "User request".into(), 3)
+        .await
+        .unwrap();
+    assert!(pending.applied);
+    for request in [
+        set,
+        r#"{"action":"update","text":"Racing"}"#,
+        r#"{"action":"stop"}"#,
+        r#"{"action":"clear"}"#,
+    ] {
+        assert!(h.call("goal", request).await.output.is_none(), "{request}");
+        assert_eq!(autonomy.get(&session).unwrap(), pending.state, "{request}");
+    }
     h.close().await;
 }
 

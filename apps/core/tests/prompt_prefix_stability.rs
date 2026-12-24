@@ -5898,3 +5898,111 @@ async fn persistent_effort_adds_its_instructions_and_leaving_only_appends() {
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }
+
+struct ConnectorTool(
+    ycoding_core::tools::registry::DynamicTool,
+    &'static str,
+    &'static str,
+);
+
+impl ycoding_core::tools::registry::Tool for ConnectorTool {
+    fn definition(&self, name: &str) -> ycoding_ai::llm::ToolDefinition {
+        self.0.definition(name)
+    }
+    fn permission(&self) -> Option<&str> {
+        self.0.permission()
+    }
+    fn connector(&self) -> Option<(&str, &str)> {
+        Some((self.1, self.2))
+    }
+    fn settle(
+        &self,
+        input: ycoding_schema::JsonValue,
+        context: ycoding_core::tools::context::Context,
+    ) -> ycoding_core::tools::registry::ToolFuture<'_> {
+        self.0.settle(input, context)
+    }
+}
+
+fn connector_tool(
+    registry: &Registry,
+    slug: &'static str,
+    name: &'static str,
+) -> ycoding_core::tools::registry::Registration {
+    let tool = ycoding_core::tools::registry::DynamicTool::new(
+        "Synthetic connector search",
+        parse_json(r#"{"type":"object","properties":{}}"#).unwrap(),
+        None,
+        None,
+        |input, _context| {
+            Box::pin(async move {
+                Ok(ycoding_ai::llm::ToolOutput {
+                    structured: input,
+                    content: Vec::new(),
+                })
+            })
+        },
+    );
+    registry
+        .register(
+            vec![(
+                format!("chatgpt_{slug}_search"),
+                Arc::new(ConnectorTool(tool, slug, name)),
+            )],
+            ycoding_core::tools::registry::Options::default(),
+        )
+        .unwrap()
+}
+
+#[compio::test]
+async fn responses_connector_section_names_connectors_and_extends_the_prefix() {
+    let prompts = prompt_support::world().await;
+    prompts
+        .context
+        .configuration
+        .roots()
+        .seed_user_prompts()
+        .unwrap();
+    initial_context_for(&prompts.store, "ses_other");
+    let sessions = Service::new(prompts.store.client());
+    admit_session_input(
+        &sessions,
+        "ses_other",
+        "input",
+        "Answer the prompt",
+        "steer",
+    )
+    .await;
+    let tools = prompts.context.registry.clone();
+    let _drive = connector_tool(&tools, "google_drive", "Google Drive");
+    let (endpoint, requests, server) =
+        server(vec![RESPONSES_TEXT, RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(
+        responses_local_with_registry(&prompts.store, &endpoint, tools.clone())
+            .with_instructions(prompts.context.clone()),
+    ));
+    let id = session::Id::new("ses_other").unwrap();
+
+    coordinator.run(&id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    admit_session_input(&sessions, "ses_other", "second", "Second prompt", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let second = requests.recv().await.unwrap();
+    let _mail = connector_tool(&tools, "gmail", "Gmail");
+    admit_session_input(&sessions, "ses_other", "third", "Third prompt", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let third = requests.recv().await.unwrap();
+
+    assert_prefix(&first, &second, "unchanged connector catalog");
+    assert_prefix(&second, &third, "connector added");
+    let first = ycoding_schema::stringify_json(&first);
+    assert!(
+        first.contains("Google Drive: tools.chatgpt.google_drive"),
+        "{first}"
+    );
+    assert!(!first.contains("tools.chatgpt.gmail"), "{first}");
+    assert!(!first.contains("chatgpt_google_drive_search"), "{first}");
+    assert!(ycoding_schema::stringify_json(&third).contains("Gmail: tools.chatgpt.gmail"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}

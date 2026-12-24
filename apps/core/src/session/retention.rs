@@ -1,5 +1,5 @@
 use super::{execution::interrupted, index::SessionIndex, key, removal, store::Service};
-use crate::resources::config::Configuration;
+use crate::{resources::config::Configuration, skip};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
@@ -19,10 +19,13 @@ use ycoding_store::{
 };
 
 pub const DEFAULT_DAYS: i64 = 7;
+const KEEP_DAYS: i64 = 36_500;
 const DAY: i64 = 24 * 60 * 60 * 1000;
 const PAGE: usize = 200;
 const INSTRUCTION_CHUNK: usize = 500;
 const INSTRUCTIONS_UPDATED: &str = "session.instructions.updated.2";
+const FORKED: &str = "session.forked.2";
+const STAGE: &str = "session retention";
 
 type SweepCandidates = (
     Vec<session::Id>,
@@ -43,6 +46,9 @@ pub struct Removal {
 }
 
 pub fn days(configuration: &Configuration) -> i64 {
+    if configuration.left_out() {
+        return KEEP_DAYS;
+    }
     let Some(JsonValue::Object(retention)) = configuration.latest("session_retention") else {
         return DEFAULT_DAYS;
     };
@@ -74,6 +80,15 @@ impl Default for Settings {
 }
 
 pub fn settings(configuration: &Configuration) -> Settings {
+    if configuration.left_out() {
+        return Settings {
+            days: KEEP_DAYS,
+            records_days: KEEP_DAYS,
+            usage_days: KEEP_DAYS,
+            latency_days: KEEP_DAYS,
+            incident_days: KEEP_DAYS,
+        };
+    }
     let defaults = Settings::default();
     Settings {
         days: configured(configuration, "session_retention", "days").unwrap_or(defaults.days),
@@ -109,6 +124,9 @@ impl Service {
         let cutoff = now.saturating_sub(days.saturating_mul(DAY));
         let mut sweep = Sweep::default();
         let mut instructions = BTreeSet::new();
+        let Some(needed) = self.fork_sources_of_unreadable_sessions().await? else {
+            return Ok(sweep);
+        };
         if let Ok(initial) = self.index.snapshot() {
             let roots = initial
                 .idle_roots_before(cutoff)
@@ -122,12 +140,15 @@ impl Service {
                         continue;
                     }
                 }
-                match self.remove_idle(&root, now, cutoff, active.clone()).await {
+                match self
+                    .remove_family(&root, now, cutoff, active.clone(), needed.clone())
+                    .await
+                {
                     Ok(removal) => {
                         sweep.deleted += removal.members.len();
                         instructions.extend(removal.instructions);
                     }
-                    Err(error) => sweep.failures.push((root, error)),
+                    Err(error) => skipped(&mut sweep, root, error)?,
                 }
             }
         } else {
@@ -140,7 +161,10 @@ impl Service {
                 if has_external_fork(root.as_lossless(), &children, &forks) {
                     continue;
                 }
-                match self.remove_idle(&root, now, cutoff, active.clone()).await {
+                match self
+                    .remove_family(&root, now, cutoff, active.clone(), needed.clone())
+                    .await
+                {
                     Ok(removal) => {
                         for member in &removal.members {
                             for targets in forks.values_mut() {
@@ -150,12 +174,16 @@ impl Service {
                         sweep.deleted += removal.members.len();
                         instructions.extend(removal.instructions);
                     }
-                    Err(error) => sweep.failures.push((root, error)),
+                    Err(error) => skipped(&mut sweep, root, error)?,
                 }
             }
         }
         if sweep.deleted > 0 {
-            self.remove_unreferenced_instructions(instructions).await?;
+            match self.remove_unreferenced_instructions(instructions).await {
+                Ok(()) => {}
+                Err(error) if error.stops_start() => return Err(error),
+                Err(_) => skip::report(STAGE, "instructions", skip::UNREADABLE),
+            }
         }
         Ok(sweep)
     }
@@ -169,24 +197,11 @@ impl Service {
                 .collect();
         }
         let snapshot = self.client.snapshot()?;
-        let mut roots = Vec::new();
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let page = snapshot.scan::<SessionTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                PAGE,
-            )?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after = Some(SessionTable::primary_key(last));
-            roots.extend(
-                page.into_iter()
-                    .filter(|row| row.parent_id.is_none() && row.time_updated < cutoff)
-                    .map(|row| (row.time_updated, row.id)),
-            );
-        }
+        let mut roots = skip::all::<SessionTable>(&snapshot, STAGE)?
+            .into_iter()
+            .filter(|row| row.parent_id.is_none() && row.time_updated < cutoff)
+            .map(|row| (row.time_updated, row.id))
+            .collect::<Vec<_>>();
         roots.sort();
         roots
             .into_iter()
@@ -204,6 +219,33 @@ impl Service {
     where
         F: Fn() -> Vec<session::Id> + Send + 'static,
     {
+        let Some(needed) = self.fork_sources_of_unreadable_sessions().await? else {
+            return Ok(Removal::default());
+        };
+        self.remove_family(root, now, cutoff, active, needed).await
+    }
+
+    async fn fork_sources_of_unreadable_sessions(
+        &self,
+    ) -> Result<Option<Arc<BTreeSet<LosslessString>>>, Error> {
+        let client = self.client.clone();
+        crate::exec::spawn_blocking(move || unreadable_fork_sources(&client))
+            .await
+            .map_err(|_| Error::WriterPanicked)?
+            .map(|sources| sources.map(Arc::new))
+    }
+
+    async fn remove_family<F>(
+        &self,
+        root: &session::Id,
+        now: i64,
+        cutoff: i64,
+        active: F,
+        needed: Arc<BTreeSet<LosslessString>>,
+    ) -> Result<Removal, Error>
+    where
+        F: Fn() -> Vec<session::Id> + Send + 'static,
+    {
         let root = root.as_lossless().clone();
         let candidate = root.clone();
         let client = self.client.clone();
@@ -213,17 +255,19 @@ impl Service {
         let has_coordination = coordination::TABLES
             .iter()
             .all(|table| tables.contains(table));
+        let writer = self.client.clone();
         let (eligible, active) = crate::exec::spawn_blocking(move || {
             let mut snapshot = client.snapshot()?;
             let eligible = eligible_family(
                 &mut snapshot,
+                &client,
                 Some(&precheck_index),
                 &candidate,
                 cutoff,
                 &active,
                 has_coordination,
             )?
-            .is_some();
+            .is_some_and(|family| !family.iter().any(|member| needed.contains(member)));
             Ok::<_, Error>((eligible, active))
         })
         .await
@@ -236,6 +280,7 @@ impl Service {
             .submit_reclaim(move |tx| {
                 let Some(family) = eligible_family(
                     tx,
+                    &writer,
                     Some(&write_index),
                     &root,
                     cutoff,
@@ -245,7 +290,7 @@ impl Service {
                 else {
                     return Ok((Vec::new(), BTreeSet::new()));
                 };
-                let manifests = manifests(tx, &family)?;
+                let manifests = manifests(tx, &writer, &family)?;
                 let states = provider_states(tx, &family)?;
                 let instructions = instruction_hashes(tx, &family)?;
                 removal::delete(tx, &family, now)?;
@@ -299,12 +344,6 @@ impl Service {
 
 trait ReadStore {
     fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error>;
-    fn scan<T: TableSpec>(
-        &mut self,
-        lower: Bound<&[u8]>,
-        upper: Bound<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<T::Record>, Error>;
     fn index_range<T: TableSpec>(
         &mut self,
         index: &str,
@@ -317,15 +356,6 @@ trait ReadStore {
 impl ReadStore for Write<'_> {
     fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error> {
         Write::get::<T>(self, key)
-    }
-
-    fn scan<T: TableSpec>(
-        &mut self,
-        lower: Bound<&[u8]>,
-        upper: Bound<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<T::Record>, Error> {
-        Write::scan::<T>(self, lower, upper, limit)
     }
 
     fn index_range<T: TableSpec>(
@@ -350,15 +380,6 @@ impl ReadStore for Snapshot {
         Snapshot::get::<T>(self, key)
     }
 
-    fn scan<T: TableSpec>(
-        &mut self,
-        lower: Bound<&[u8]>,
-        upper: Bound<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<T::Record>, Error> {
-        Snapshot::scan::<T>(self, lower, upper, limit)
-    }
-
     fn index_range<T: TableSpec>(
         &mut self,
         index: &str,
@@ -376,31 +397,70 @@ impl ReadStore for Snapshot {
     }
 }
 
+fn skipped(sweep: &mut Sweep, root: session::Id, error: Error) -> Result<(), Error> {
+    if error.stops_start() {
+        return Err(error);
+    }
+    skip::report(
+        STAGE,
+        root.as_lossless().as_str().unwrap_or("unknown"),
+        skip::UNREADABLE,
+    );
+    sweep.failures.push((root, error));
+    Ok(())
+}
+
+fn unreadable_fork_sources(client: &Client) -> Result<Option<BTreeSet<LosslessString>>, Error> {
+    let snapshot = client.snapshot()?;
+    let mut sources = BTreeSet::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page = snapshot.scan_each::<SessionTable>(
+            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+            PAGE,
+        )?;
+        let Some((last, _)) = page.last() else {
+            return Ok(Some(sources));
+        };
+        after = Some(last.clone());
+        for (session, record) in page {
+            if record.is_ok() {
+                continue;
+            }
+            skip::report(STAGE, &skip::item(&session), skip::UNREADABLE);
+            let mut prefix = session;
+            prefix.extend(key(&FORKED.into()));
+            for (_, event) in snapshot.index_range_each::<EventTable>(
+                "event_aggregate_type_seq_idx",
+                prefixed(&prefix, PAGE),
+            )? {
+                let Ok(event) = event else {
+                    return Ok(None);
+                };
+                if let JsonValue::Object(data) = &event.data
+                    && let Some(JsonValue::String(source)) = data.get(&"parentID".into())
+                {
+                    sources.insert(source.clone());
+                }
+            }
+        }
+    }
+}
+
 fn sweep_candidates(client: &Client, cutoff: i64) -> Result<SweepCandidates, Error> {
     let snapshot = client.snapshot()?;
     let mut roots = Vec::new();
     let mut children: BTreeMap<LosslessString, Vec<LosslessString>> = BTreeMap::new();
     let mut forks: BTreeMap<LosslessString, BTreeSet<LosslessString>> = BTreeMap::new();
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let page = snapshot.scan::<SessionTable>(
-            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            Bound::Unbounded,
-            PAGE,
-        )?;
-        let Some(last) = page.last() else {
-            break;
-        };
-        after = Some(SessionTable::primary_key(last));
-        for row in page {
-            if let Some(parent_id) = row.parent_id {
-                children.entry(parent_id).or_default().push(row.id.clone());
-            } else if row.time_updated < cutoff {
-                roots.push((row.time_updated, row.id.clone()));
-            }
-            if let Some(source) = row.fork_session_id {
-                forks.entry(source).or_default().insert(row.id);
-            }
+    for row in skip::all::<SessionTable>(&snapshot, STAGE)? {
+        if let Some(parent_id) = row.parent_id {
+            children.entry(parent_id).or_default().push(row.id.clone());
+        } else if row.time_updated < cutoff {
+            roots.push((row.time_updated, row.id.clone()));
+        }
+        if let Some(source) = row.fork_session_id {
+            forks.entry(source).or_default().insert(row.id);
         }
     }
     roots.sort();
@@ -413,6 +473,7 @@ fn sweep_candidates(client: &Client, cutoff: i64) -> Result<SweepCandidates, Err
 
 fn eligible_family<R: ReadStore + ?Sized>(
     store: &mut R,
+    client: &Client,
     index: Option<&SessionIndex>,
     root: &LosslessString,
     cutoff: i64,
@@ -427,7 +488,7 @@ fn eligible_family<R: ReadStore + ?Sized>(
         return Ok(None);
     }
     let family = store.family(root)?;
-    Ok((!exempt(store, index, &family, cutoff, &active())?).then_some(family))
+    Ok((!exempt(store, client, index, &family, cutoff, &active())?).then_some(family))
 }
 
 fn project_work_open<R: ReadStore + ?Sized>(store: &mut R, root: &[u8]) -> Result<bool, Error> {
@@ -456,6 +517,7 @@ fn project_work_open<R: ReadStore + ?Sized>(store: &mut R, root: &[u8]) -> Resul
 
 fn exempt<R: ReadStore + ?Sized>(
     store: &mut R,
+    client: &Client,
     index: Option<&SessionIndex>,
     family: &[LosslessString],
     cutoff: i64,
@@ -490,26 +552,14 @@ fn exempt<R: ReadStore + ?Sized>(
     if let Some(snapshot) = index.and_then(|index| index.snapshot().ok()) {
         return Ok(snapshot.has_external_fork(family));
     }
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let page = store.scan::<SessionTable>(
-            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            Bound::Unbounded,
-            PAGE,
-        )?;
-        let Some(last) = page.last() else {
-            return Ok(false);
-        };
-        after = Some(SessionTable::primary_key(last));
-        if page.iter().any(|row| {
+    Ok(skip::all::<SessionTable>(&client.snapshot()?, STAGE)?
+        .iter()
+        .any(|row| {
             row.fork_session_id
                 .as_ref()
                 .is_some_and(|source| members.contains(source))
                 && !members.contains(&row.id)
-        }) {
-            return Ok(true);
-        }
-    }
+        }))
 }
 
 fn goal_active(autonomy: Option<&JsonValue>) -> bool {
@@ -524,6 +574,7 @@ fn goal_active(autonomy: Option<&JsonValue>) -> bool {
 
 fn manifests(
     tx: &mut Write<'_>,
+    client: &Client,
     family: &[LosslessString],
 ) -> Result<BTreeSet<LosslessString>, Error> {
     let members: BTreeSet<&LosslessString> = family.iter().collect();
@@ -545,10 +596,12 @@ fn manifests(
                 .and_then(|row| row.manifest_digest),
         );
     }
+    let snapshot = client.snapshot()?;
     let null_manifest = tuple_key(&[KeyPart::Null]);
     let mut after = None;
     loop {
-        let page = tx.index_range::<JobTable>(
+        let page = skip::index_page::<JobTable>(
+            &snapshot,
             "session_compaction_job_manifest_idx",
             IndexQuery {
                 lower: Bound::Excluded(&null_manifest),
@@ -558,17 +611,18 @@ fn manifests(
                 after: after.as_ref(),
                 limit: PAGE,
             },
+            STAGE,
         )?;
-        let Some(last) = page.last() else {
-            return Ok(digests);
-        };
-        after = Some(last.cursor.clone());
         digests.extend(
-            page.into_iter()
-                .map(|entry| entry.record)
+            page.records
+                .into_iter()
                 .filter(|row| members.contains(&row.session_id))
                 .filter_map(|row| row.manifest_digest),
         );
+        let Some(next) = page.next else {
+            return Ok(digests);
+        };
+        after = Some(next);
     }
 }
 

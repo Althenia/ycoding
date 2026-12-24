@@ -1,5 +1,5 @@
-use super::{Fallible, GoalDecisions, PAGE, Started, family, locked_work};
-use crate::session::{autonomy, key};
+use super::{Fallible, GoalDecisions, Started, family, locked_work};
+use crate::{session::autonomy, skip};
 use std::{ops::Bound, sync::Arc};
 use ycoding_schema::{JsonValue, session};
 use ycoding_store::{
@@ -8,6 +8,7 @@ use ycoding_store::{
     tuple_key,
 };
 
+const STAGE: &str = "goal restart";
 const LIFECYCLE: [&str; 4] = [
     "session.execution.started.1",
     "session.execution.succeeded.1",
@@ -34,34 +35,25 @@ impl GoalDecisions {
             self.inspect(owner).await;
         }
         for (owner, _) in owners.iter().filter(|(_, root)| *root) {
-            if let Err(error) = self.continue_root(owner, steer).await {
-                tracing::warn!(%error, "Goal restart continuation failed");
+            if self.continue_root(owner, steer).await.is_err() {
+                skip::report(
+                    STAGE,
+                    owner.as_lossless().as_str().unwrap_or("unknown"),
+                    skip::UNUSABLE,
+                );
             }
         }
     }
 
     fn goal_owners(&self) -> Fallible<Vec<(session::Id, bool)>> {
         let snapshot = self.0.client.snapshot()?;
-        let mut owners = Vec::new();
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let rows = snapshot.scan::<SessionTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                PAGE,
-            )?;
-            let Some(last) = rows.last() else {
-                return Ok(owners);
-            };
-            after = Some(key(&last.id));
-            owners.extend(rows.iter().filter_map(|record| {
+        Ok(skip::all::<SessionTable>(&snapshot, STAGE)?
+            .iter()
+            .filter_map(|record| {
                 let row = family::to_row(record)?;
                 family::eligible(&row).then(|| (row.id, row.parent.is_none()))
-            }));
-            if rows.len() < PAGE {
-                return Ok(owners);
-            }
-        }
+            })
+            .collect())
     }
 
     async fn continue_root(

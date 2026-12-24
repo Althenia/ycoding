@@ -13,7 +13,7 @@ use crate::{
 use maitake_sync::Mutex as AsyncMutex;
 use see::sync as watch;
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{
     JsonObject, JsonValue, LosslessString,
@@ -25,6 +25,10 @@ use ycoding_schema::{
 pub enum WatchError {
     Registration(RegistrationError),
 }
+
+const FIRST_RETRY: Duration = Duration::from_secs(5);
+const LAST_RETRY: Duration = Duration::from_secs(300);
+const PLUGIN_PAGE: u32 = 20;
 
 pub struct ChatGptTools {
     task: TaskHandle<Result<(), WatchError>>,
@@ -51,9 +55,16 @@ impl ChatGptTools {
         });
         let runner = reconciler.clone();
         let task = crate::exec::spawn(async move {
-            let result = runner.reconcile().await;
-            let _ = ready.send_replace(true);
-            result
+            let mut delay = FIRST_RETRY;
+            loop {
+                let outcome = runner.reconcile().await;
+                let _ = ready.send_replace(true);
+                if !outcome? {
+                    return Ok(());
+                }
+                crate::exec::sleep(delay).await;
+                delay = (delay * 2).min(LAST_RETRY);
+            }
         });
         Self {
             task,
@@ -95,18 +106,19 @@ impl Drop for ChatGptTools {
 }
 
 impl Reconciler {
-    async fn reconcile(self: &Arc<Self>) -> Result<(), WatchError> {
+    async fn reconcile(self: &Arc<Self>) -> Result<bool, WatchError> {
         let snapshot = match self.service.refresh().await {
             Ok(snapshot) => snapshot,
             Err(Error::Disabled) => CatalogSnapshot::default(),
             Err(error) => {
-                tracing::debug!(?error, "ChatGPT connector catalog refresh skipped");
-                CatalogSnapshot::default()
+                tracing::warn!(reason = %error, "ChatGPT connector refresh failed");
+                return Ok(true);
             }
         };
         self.install(&snapshot)
             .await
-            .map_err(WatchError::Registration)
+            .map_err(WatchError::Registration)?;
+        Ok(snapshot.failures.iter().any(|failure| failure.retry))
     }
 
     async fn install(
@@ -186,6 +198,10 @@ impl Tool for ConnectorTool {
 
     fn permission(&self) -> Option<&str> {
         Some(&self.spec.permission_action)
+    }
+
+    fn connector(&self) -> Option<(&str, &str)> {
+        Some((&self.spec.connector_slug, &self.spec.connector_name))
     }
 
     fn definition(&self, name: &str) -> ToolDefinition {
@@ -412,17 +428,18 @@ impl Tool for PluginCatalogTool {
                             .list_installed_plugins(&account)
                             .await
                             .map_err(|error| Failure::message(error.to_string()))?;
-                        json!({ "plugins": plugins })
+                        let failures = service.current_snapshot().await.failures;
+                        json!({ "plugins": plugins, "failures": failures })
                     } else {
-                        let scope = args.get("scope").and_then(Value::as_str);
+                        let scope = args.get("scope").and_then(Value::as_str).or(Some("GLOBAL"));
                         let limit = args
                             .get("limit")
                             .and_then(Value::as_u64)
-                            .map(|value| value as u32);
+                            .map_or(PLUGIN_PAGE, |value| value as u32);
                         let page_token = args.get("pageToken").and_then(Value::as_str);
                         let response = service
                             .backend()
-                            .list_plugins(&account, scope, limit, page_token)
+                            .list_plugins(&account, scope, Some(limit), page_token)
                             .await
                             .map_err(|error| Failure::message(error.to_string()))?;
                         serde_json::to_value(response)
@@ -440,14 +457,14 @@ impl Tool for PluginCatalogTool {
                     let limit = args
                         .get("limit")
                         .and_then(Value::as_u64)
-                        .map(|value| value as u32);
+                        .map_or(PLUGIN_PAGE, |value| value as u32);
                     let account = service
                         .resolve_account()
                         .await
                         .map_err(|error| Failure::message(error.to_string()))?;
                     let response = service
                         .backend()
-                        .search_plugins(&account, query, limit)
+                        .search_plugins(&account, query, Some(limit))
                         .await
                         .map_err(|error| Failure::message(error.to_string()))?;
                     serde_json::to_value(response)
@@ -501,6 +518,7 @@ impl Tool for PluginCatalogTool {
                         "pluginCount": plugins.len(),
                         "tools": tools,
                         "plugins": plugins,
+                        "failures": snapshot.failures,
                     })
                 }
             };

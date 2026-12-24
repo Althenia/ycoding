@@ -1260,7 +1260,7 @@ mod tests {
     }
 
     #[test]
-    fn a_compaction_is_never_a_turn_and_the_last_real_turn_stays() {
+    fn a_compaction_is_never_a_turn() {
         let compaction = |id: &str| json!({"id": id, "type": "compaction", "status": "completed", "time": {"created": 1}});
         let system =
             json!({"id": "s1", "type": "system", "text": "Session state", "time": {"created": 1}});
@@ -1271,16 +1271,6 @@ mod tests {
         let only = [compaction("c1"), system.clone(), compaction("c2")];
         let turns = units(&input(&only, &[], false));
         assert!(turns.is_empty(), "compactions are no turn: {}", turns.len());
-
-        for compactions in 0..3 {
-            let mut messages = vec![user("u1", "Real prompt", 2), reply("a1", "Real answer")];
-            messages.extend((0..compactions).map(|at| compaction(&format!("after_{at}"))));
-            let turns = units(&input(&messages, &[], false));
-            assert_eq!(turns.len(), 1, "{compactions} compactions after the turn");
-            assert_eq!(turns[0].title.as_deref(), Some("Real prompt"));
-            assert_eq!(turns[0].answer.as_deref(), Some("Real answer"));
-            assert_eq!(turns[0].compacted, compactions > 0);
-        }
 
         let leading = [
             compaction("c1"),

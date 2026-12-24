@@ -166,28 +166,27 @@ impl Attribution {
         for &seq in dirty {
             let exact = tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::I64(seq)]);
             let at = |index: &'static str| {
-                snapshot
-                    .index_range::<MessageTable>(
-                        index,
-                        IndexQuery {
-                            lower: Bound::Included(&exact),
-                            upper: Bound::Included(&exact),
-                            prefix: None,
-                            order: IndexOrder::Ascending,
-                            after: None,
-                            limit: 1,
-                        },
-                    )
-                    .map(|mut rows| rows.pop())
+                crate::skip::index_page::<MessageTable>(
+                    snapshot,
+                    index,
+                    IndexQuery {
+                        lower: Bound::Included(&exact),
+                        upper: Bound::Included(&exact),
+                        prefix: None,
+                        order: IndexOrder::Ascending,
+                        after: None,
+                        limit: 1,
+                    },
+                    STAGE,
+                )
+                .map(|mut page| page.records.pop())
             };
             let row = match at(CAPTURED_INDEX)? {
                 Some(row) => Some(row),
-                None => {
-                    at("session_message_session_seq_idx")?.filter(|row| unstored_write(&row.record))
-                }
+                None => at("session_message_session_seq_idx")?.filter(unstored_write),
             };
             if let Some(row) = row {
-                self.put(seq, decode(&row.record)?, budget)?;
+                self.put(seq, decode(&row)?, budget)?;
             } else {
                 self.remove(seq);
             }
@@ -279,7 +278,8 @@ impl Service {
                 let mut after = None;
                 let mut next_user = Some(i64::MIN);
                 loop {
-                    let page = snapshot.index_range::<MessageTable>(
+                    let page = crate::skip::index_page::<MessageTable>(
+                        &snapshot,
                         index,
                         IndexQuery {
                             lower: Bound::Unbounded,
@@ -289,15 +289,16 @@ impl Service {
                             after: after.as_ref(),
                             limit: PAGE,
                         },
+                        STAGE,
                     )?;
-                    after = page.last().map(|row| row.cursor.clone());
-                    let done = page.len() < PAGE;
-                    for row in page {
-                        if index != CAPTURED_INDEX && !unstored_write(&row.record) {
+                    let done = page.next.is_none();
+                    after = page.next;
+                    for row in page.records {
+                        if index != CAPTURED_INDEX && !unstored_write(&row) {
                             continue;
                         }
-                        let seq = row.record.seq;
-                        let record = decode(&row.record)?;
+                        let seq = row.seq;
+                        let record = decode(&row)?;
                         if record.kind == InputType::Assistant
                             && next_user.is_some_and(|next| seq >= next)
                         {
@@ -350,17 +351,25 @@ impl Service {
         let data = rows
             .into_iter()
             .take(limit)
-            .map(|(seq, primary)| {
-                let row = snapshot
-                    .get::<MessageTable>(&primary)?
-                    .ok_or(Error::Incompatible("missing captured input"))?;
+            .filter_map(|(seq, primary)| {
+                let row = match snapshot.get::<MessageTable>(&primary) {
+                    Ok(row) => row,
+                    Err(error) if error.stops_start() => return Some(Err(error)),
+                    Err(_) => {
+                        report(&primary, crate::skip::UNREADABLE);
+                        return None;
+                    }
+                };
+                let Some(row) = row else {
+                    return Some(Err(Error::Incompatible("missing captured input")));
+                };
                 if row.seq != seq
                     || &row.session_id != id.as_lossless()
                     || !matches!(row.type_.as_str(), Some("user" | "assistant" | "synthetic"))
                 {
-                    return Err(Error::Incompatible("inconsistent captured input"));
+                    return Some(Err(Error::Incompatible("inconsistent captured input")));
                 }
-                decode(&row)
+                Some(decode(&row))
             })
             .collect::<Result<_, Error>>()?;
         Ok(session_captured_changes::Page {
@@ -451,6 +460,12 @@ fn decode(row: &Message) -> Result<Input, Error> {
             source,
         }))
     })
+}
+
+const STAGE: &str = "captured changes";
+
+fn report(primary: &[u8], reason: &'static str) {
+    crate::skip::report(STAGE, &crate::skip::item(primary), reason);
 }
 
 fn unstored_write(row: &Message) -> bool {

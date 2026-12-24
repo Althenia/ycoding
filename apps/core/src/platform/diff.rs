@@ -1,3 +1,5 @@
+use ycoding_schema::file_diff;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub count: usize,
@@ -142,6 +144,31 @@ pub fn structured_patch(
         old_header: old_header.map(str::to_owned),
         new_header: new_header.map(str::to_owned),
         hunks,
+    }
+}
+
+pub const MAX_SHOWN_PATCH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CALL_PATCH_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct ShownPatches(usize);
+
+impl ShownPatches {
+    pub fn keeps(&mut self, bytes: usize) -> bool {
+        let keeps = bytes <= MAX_SHOWN_PATCH_BYTES && self.0 + bytes <= MAX_CALL_PATCH_BYTES;
+        if keeps {
+            self.0 += bytes;
+        }
+        keeps
+    }
+}
+
+pub fn leave_out_large_patches(files: &mut [file_diff::Info]) {
+    let mut shown = ShownPatches::default();
+    for file in files {
+        if !shown.keeps(file.patch.len()) {
+            file.patch = "".into();
+        }
     }
 }
 

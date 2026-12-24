@@ -268,20 +268,12 @@ pub fn system_with_paths(
                 .expect("registered system prompt")
                 .1;
             if let Some(paths) = paths {
-                use crate::resources::{agent::prompts, config::Roots, discovery};
-                let load =
-                    || prompts::load(&paths.configuration, paths.repository.as_deref(), name);
-                match load() {
+                use crate::resources::{agent::prompts, discovery};
+                match prompts::load(&paths.configuration, paths.repository.as_deref(), name) {
                     Err(discovery::Error::Io { cause, .. })
                         if name != "base.md" && cause.kind() == std::io::ErrorKind::NotFound =>
                     {
-                        Roots::materialize_family_prompt(
-                            &paths.configuration,
-                            paths.repository.as_deref(),
-                            name,
-                            template,
-                        )?;
-                        load()?.into()
+                        template.into()
                     }
                     result => result?.into(),
                 }

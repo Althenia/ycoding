@@ -28,6 +28,22 @@ function layoutLevel(version: string) {
   return minor === 0 ? 15 : 16
 }
 
+export const firstLinuxVersion = "0.4.6"
+
+export function predatesLinuxRelease(version: string) {
+  const match = /^0[.]([0-9]+)[.]([0-9]+)(?=$|[+-])/.exec(version)
+  if (!match) return false
+  const minor = Number(match[1])
+  return minor < 4 || (minor === 4 && Number(match[2]) < 6)
+}
+
+export function includesLinuxArchive(version: string) {
+  if (predatesLinuxRelease(version)) return false
+  const level = layoutLevel(version)
+  const minor = Number(version.split(".")[1])
+  return level === 16 && (!version.startsWith("0.") || minor <= 6 || minor >= 17)
+}
+
 export function usesInteractionLayout(version: string) {
   return layoutLevel(version) >= 12
 }

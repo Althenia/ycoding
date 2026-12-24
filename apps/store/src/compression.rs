@@ -7,10 +7,14 @@ use std::{
 
 pub(crate) const COMPRESSED_FLAG: u8 = 0x80;
 const MIN_COMPRESS_BYTES: usize = 256;
-const MAX_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const SAVED_BYTES: usize = 128 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 
-pub fn encode_framed(version: u8, body: &[u8]) -> Vec<u8> {
+pub fn encode_framed(version: u8, body: &[u8]) -> Result<Vec<u8>, Error> {
     debug_assert_eq!(version & COMPRESSED_FLAG, 0);
+    if body.len() > SAVED_BYTES {
+        return Err(Error::Rejected("record exceeds the 128 MiB saving limit"));
+    }
     if body.len() >= MIN_COMPRESS_BYTES {
         let mut out = Vec::with_capacity(1 + body.len() / 2);
         out.push(version | COMPRESSED_FLAG);
@@ -19,13 +23,13 @@ pub fn encode_framed(version: u8, body: &[u8]) -> Vec<u8> {
             && let Ok(compressed) = encoder.finish()
             && compressed.len() < 1 + body.len()
         {
-            return compressed;
+            return Ok(compressed);
         }
     }
     let mut out = Vec::with_capacity(1 + body.len());
     out.push(version);
     out.extend_from_slice(body);
-    out
+    Ok(out)
 }
 
 pub fn decode_framed(input: &[u8]) -> Result<(u8, Cow<'_, [u8]>), Error> {
@@ -70,7 +74,7 @@ mod tests {
     #[test]
     fn small_or_incompressible_payloads_stay_uncompressed_and_compressible_shrink() {
         let small = vec![b'a'; MIN_COMPRESS_BYTES - 1];
-        let encoded = encode_framed(1, &small);
+        let encoded = encode_framed(1, &small).unwrap();
         assert_eq!(encoded[0], 1);
         assert_eq!(encoded.len(), 1 + small.len());
         let (version, body) = decode_framed(&encoded).unwrap();
@@ -79,7 +83,7 @@ mod tests {
 
         let compressible =
             b"{\"role\":\"assistant\",\"content\":\"repeated tool output\"}".repeat(64);
-        let encoded = encode_framed(2, &compressible);
+        let encoded = encode_framed(2, &compressible).unwrap();
         assert_eq!(encoded[0], 2 | COMPRESSED_FLAG);
         assert!(encoded.len() < compressible.len() / 4);
         let (version, body) = decode_framed(&encoded).unwrap();
@@ -94,7 +98,7 @@ mod tests {
             state ^= state << 17;
             incompressible.push(state as u8);
         }
-        let encoded = encode_framed(1, &incompressible);
+        let encoded = encode_framed(1, &incompressible).unwrap();
         assert_eq!(encoded[0], 1);
         let (version, body) = decode_framed(&encoded).unwrap();
         assert_eq!(version, 1);
@@ -113,18 +117,30 @@ mod tests {
         assert!(decode_framed(&[1 | COMPRESSED_FLAG]).is_err());
 
         let payload = vec![b'x'; 1024];
-        let mut compressed = encode_framed(1, &payload);
+        let mut compressed = encode_framed(1, &payload).unwrap();
         assert_eq!(compressed[0], 1 | COMPRESSED_FLAG);
         assert!(decode_framed(&compressed[..compressed.len() - 1]).is_err());
 
         compressed.push(0);
         assert!(decode_framed(&compressed).is_err());
 
-        let compressed = encode_framed(1, &payload);
+        let compressed = encode_framed(1, &payload).unwrap();
         assert!(decode_framed_bounded(&compressed, 512).is_err());
         assert_eq!(
             decode_framed_bounded(&compressed, 1024).unwrap().1.as_ref(),
             payload.as_slice()
         );
+    }
+
+    #[test]
+    fn saving_stops_at_the_limit_and_reading_accepts_what_older_versions_saved() {
+        let largest = vec![b'x'; SAVED_BYTES];
+        let saved = encode_framed(1, &largest).unwrap();
+        assert!(decode_framed_bounded(&saved, 128 * 1024 * 1024).is_ok());
+
+        let mut older = vec![b'x'; SAVED_BYTES + 1];
+        assert!(matches!(encode_framed(1, &older), Err(Error::Rejected(_))));
+        older.insert(0, 1);
+        assert_eq!(decode_framed(&older).unwrap().1.len(), SAVED_BYTES + 1);
     }
 }

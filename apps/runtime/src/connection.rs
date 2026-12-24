@@ -410,7 +410,7 @@ pub(crate) async fn run(
                     uptime_ms = driver.started.elapsed().as_millis() as u64,
                     streams = driver.subs.len() + driver.streams.len(),
                     silent_ms = ?driver.connection.silent_ms(driver.now()),
-                    waiting_frames = std::iter::from_fn(|| carrier.try_recv()).count(),
+                    waiting_frames = crate::wire_trace::waiting_frames(&mut carrier),
                     queued_bytes = driver.connection.ping_timeout_backlog().map(|at| at.queued_bytes), unacknowledged_bytes = driver.connection.ping_timeout_backlog().map(|at| at.unacknowledged_bytes),
                     "closing v5 connection"
                 );
@@ -4188,5 +4188,45 @@ mod tests {
             harness.deliver_server_get_results(&frames, 16, false),
             vec![id]
         );
+    }
+
+    #[test]
+    fn a_runtime_told_to_stop_after_its_client_left_closes_the_connection_at_once() {
+        crate::wire_trace::departed_peer::closes_within_five_seconds(|progress| async move {
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            );
+            let shared = test_shared(
+                Services {
+                    identity: Identity {
+                        version: "test".into(),
+                        pid: 1,
+                        source_epoch: "source-test".into(),
+                    },
+                    auth: LocalAuth::disabled(),
+                    cors: vec![],
+                    budgets: Budgets::default(),
+                    core: None,
+                },
+                handlers::standard().unwrap(),
+            );
+            let mut carriers = Vec::new();
+            for _ in 0..20 {
+                carriers.push(crate::wire_trace::departed_peer::carrier().await);
+            }
+            progress.send(()).unwrap();
+            for carrier in carriers {
+                let (stop, stopped) = watch::channel(false);
+                let _ = stop.send_replace(true);
+                super::run(carrier, shared.clone(), stopped).await;
+            }
+            let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert!(logged.contains("closing v5 connection"), "{logged}");
+        });
     }
 }

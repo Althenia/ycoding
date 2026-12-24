@@ -1196,7 +1196,7 @@ fn compaction_floor(
     ]);
     let mut after = None;
     loop {
-        let rows = snapshot.index_range::<MessageTable>(
+        let rows = snapshot.index_range_each::<MessageTable>(
             "session_message_session_type_seq_idx",
             ycoding_store::IndexQuery {
                 lower: Bound::Unbounded,
@@ -1207,20 +1207,20 @@ fn compaction_floor(
                 limit: 16,
             },
         )?;
-        if let Some(row) = rows.iter().find(|row| {
+        if let Some(row) = rows.iter().filter_map(|(_, row)| row.as_ref().ok()).find(|row| {
             matches!(
-                &row.record.data,
+                &row.data,
                 JsonValue::Object(data)
                     if data.get(&"status".into()) == Some(&JsonValue::String("completed".into()))
             )
         }) {
-            floor = max_seq(floor, row.record.seq);
+            floor = max_seq(floor, row.seq);
             break;
         }
         if rows.is_empty() {
             break;
         }
-        after = rows.last().map(|row| row.cursor.clone());
+        after = rows.last().map(|(cursor, _)| cursor.clone());
     }
     Ok(floor)
 }

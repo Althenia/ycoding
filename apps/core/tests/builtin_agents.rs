@@ -66,7 +66,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/agents/GSD.md"),
-            "112593becfe551c694747a268c81e4f5c010e17a2e52a881195ca55bef4bf51a",
+            "bfbd3f34aca07365309d00c74ea37fe6178d182aa58267ab7362396c15c78e6e",
         ),
         (
             "architech",
@@ -75,7 +75,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/agents/architech.md"),
-            "dce391369fb5c46e8ab17f1f77ff36f151b7ed65e0496a7bfbd0c61c32247110",
+            "419bdcebcb67ec024e1cb00748f5d1b422738be9cdb4eed673a8d13b955a30dd",
         ),
         (
             "god",
@@ -84,7 +84,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/agents/god.md"),
-            "523dce3664290b4d4f1fcc8f88fd9431d9e741865b0462c252d56cab4f03d71b",
+            "6da46cb229804ca80be756c4f22954c754e240a6d3dcf398592d63c8271dbc2f",
         ),
         (
             "yangi",
@@ -93,7 +93,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/agents/yangi.md"),
-            "f451aeefeae03254adc7bb59cfc2ddebe873abe84bd8a6769124dba1b3987aff",
+            "5741156c19c8fc903f7c8216d7124e160bf268c5a6adc88ffe9cdc04c7aede08",
         ),
         (
             "occam",
@@ -102,7 +102,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#2ecc71",
             include_str!("../src/resources/agent/agents/occam.md"),
-            "4d1452824e1b16fbc5c9d150feb939c350b2dc53e96456eb17e9b9dcd2571286",
+            "ee37a503b2a3b5eeb3ed31396c478add220c37e5ac17d7bd519570f97f6d2d4b",
         ),
         (
             "omoikane",
@@ -111,7 +111,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/agents/omoikane.md"),
-            "d8f602bcdfcb6a4dd040c448c5f355114c8de0c75d106e99b56a87cb2f3e896a",
+            "4cc0928493652f7f3c942b1f451a7e5ee852058b9f337b524c86a9b82f4416ab",
         ),
         (
             "wittgenstein",
@@ -120,7 +120,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#95a5a6",
             include_str!("../src/resources/agent/agents/wittgenstein.md"),
-            "52d2bee509e6844411ea6d9858380beee96ff2b1fd72644cef686e956072e376",
+            "10bac086a8b4c95daf970c94ada0dfbf668d328b4681ebf1262a57be07ea4a42",
         ),
         (
             "zeus",
@@ -129,7 +129,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/agents/zeus.md"),
-            "12cb5805a6ece9cfe723a281607a2aafdc6eaf73ee75823f76326254f53a02cf",
+            "8ee2ebc0a725f8df347c27de73a14bf26928855db5dff8658989da9a263fd5b2",
         ),
     ];
     for (id, name, mode, temperature, color, source, digest) in fixtures {
@@ -189,47 +189,47 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
         (
             "btw",
             "BTW",
-            "ae2ee4fb7767b3cf49f268329b7aba8efbcb7b05bc795dfd0a389aaa56ede23c",
+            "c2ee8b07e934ea382bad9e17f4f4e55320ac35be04ee804ea6627dca03e85088",
         ),
         (
             "compaction",
             "Compaction",
-            "31ca95d1ebccd677d3124a52c93e55ee07b38c15df9f6f1ee99f9b5bb3111e20",
+            "c09ce4c995c2b1fd2c9feb3abba23769e58b9fad0276066d5d2376a4179a3a7f",
         ),
         (
             "title",
             "Title",
-            "c6738ce8150e3026c2205877afa5c2f7f2de0539a76e1c480d9ae6c126cc4fcd",
+            "87c40075f8bb4729d70d4ca83cb6e64666d79e209d0a182830065dc238db36c4",
         ),
         (
             "goal",
             "Goal",
-            "2a850016832a7573b7d173836a9be8d83b3c50d7f5190c8d22a1382a90c94667",
+            "1ad838ccb4a384c599d8afe99da5ebe2d8e8a64c566c59253380a61ff24d7bbc",
         ),
         (
             "prediction",
             "Prediction",
-            "877dfb7e2865e51b728e5b501091c5dc282b50bf421c4f667d6defb3b7b310c0",
+            "b10b9ac2e6bc4dd7cb488d4a97b83bebc54d37ca9c4a0da05d7d108a2eddf0ab",
         ),
         (
             "prompt",
             "Prompt",
-            "4254312ff5ccd2bfd1f9a4a3bd6afa93c5af204df403b515901cd037ea8f8e51",
+            "18b1c3327e482966d8e782ccbbc1386d19c661cf08325e002852fb1e5ec291ad",
         ),
         (
             "decision",
             "Decision",
-            "40d95c9a67e57a56991437a6d050d92fbf6c9871802d9793ef5a17eb58cffeac",
+            "71b65fe18c4fd614009b6b0af89eb6b8a1fc5a90ac31f28d4b1552b8f8baabcb",
         ),
         (
             "auto",
             "Auto",
-            "3c19ab468247797dd151dce95ccf14c992f01950af3dcfc3aeb008f9f7a9d9c6",
+            "4017fc794f7447f22da6e7adad6798604bb910b4fa3ff022526e407a15d36b54",
         ),
         (
             "summary",
             "Summary",
-            "7b248d6e0dc4a8a5b482c12ea7c05c6004425f1bafd63abf5965dd9796b275ee",
+            "fc3b63cb7c0bde7dd09b49b28b0903cdf7f992a48249edf31d94f11295086143",
         ),
     ] {
         let expected = match id {
@@ -307,7 +307,6 @@ fn builtin_permission_rules_match_ts_tool_policy_in_order() {
     );
     let defaults = [
         ("*", "*", "allow"),
-        ("chatgpt_*", "*", "ask"),
         ("claude_*", "*", "ask"),
         ("browser_script", "*", "ask"),
         ("browser_irreversible", "*", "ask"),
@@ -449,7 +448,7 @@ fn user_then_project_overrides_preserve_builtin_identity_and_unspecified_values(
         Some(format!("{}\n\nproject", prompts::PROJECT).into())
     );
     assert_eq!(
-        god.permissions[21..]
+        god.permissions[20..]
             .iter()
             .map(|rule| (&rule.action, &rule.resource, &rule.effect.0))
             .collect::<Vec<_>>(),
@@ -487,15 +486,15 @@ fn standalone_catalog_keeps_identity_and_permissions_without_host_prompts() {
     }
     assert_eq!(
         hash(prompts::STANDALONE),
-        "fe7ec6d4cae294c330bdc6c7d1263dcde0b8ad5018988337f3e15004e13a3ecf"
+        "8d0efff98e88279278d7fcdd24e61c4ca41443f30cd396e0508449e3446e23fd"
     );
     for clause in [
-        "Only `question`, `todowrite`, `goal` and `task_complete` are available; do not use `question`",
-        "Do not use files, commands, web access or delegation",
-        "Your todo list is your ledger",
+        "Only `question`, `todowrite`, `goal` and `task_complete` are available. Never use `question`",
+        "files, commands, web access or delegation",
+        "Use the todo list as your ledger",
         "Never claim an external action or live check",
-        "say the tests were not run",
-        "Never ask the user.",
+        "State that the tests were not run",
+        "Do not ask the user to approve the approach.",
     ] {
         assert!(prompts::STANDALONE.contains(clause), "{clause}");
     }
@@ -503,21 +502,12 @@ fn standalone_catalog_keeps_identity_and_permissions_without_host_prompts() {
         ("GSD", "You are GSD, the closer."),
         (
             "architech",
-            "You are architech, a systems architect who builds.",
+            "You are architech, a systems architect responsible for delivery.",
         ),
-        (
-            "god",
-            "You are god, the orchestrator who sees the whole field: the need behind the request, every dependency and every worker.",
-        ),
+        ("god", "You are god, the orchestrator."),
         ("yangi", "You are yangi: you aren't gonna need it."),
-        (
-            "occam",
-            "You are occam, a minimalist craftsman with a razor.",
-        ),
-        (
-            "omoikane",
-            "You are omoikane, the thinker who holds the whole in mind while working one part.",
-        ),
+        ("occam", "You are occam."),
+        ("omoikane", "You are omoikane."),
         ("wittgenstein", "You are wittgenstein."),
         ("zeus", "You are zeus: intuitive, decisive and relentless."),
     ] {
@@ -538,32 +528,35 @@ fn every_execution_persona_contributes_its_own_method_to_its_bound_body() {
     let methods = [
         (
             "GSD",
-            "Move on the first turn: open the target, run it and make the first change",
+            "Take the shortest path to a working result you can verify",
         ),
         (
             "god",
-            "Settle conflicting results against actual inputs, versions and observed effects",
+            "Map each dependency to the operation that consumes it",
         ),
         (
             "architech",
-            "Ask where the wrong decision is made, not where it shows",
+            "Trace the missing effect to the decision that controls it",
         ),
         (
             "yangi",
-            "Subtract before you add: reuse, configure or delete first; write new code last",
+            "Reuse, configure or delete before writing new code",
         ),
-        ("occam", "Test the simplest consistent explanation first"),
+        (
+            "occam",
+            "Use one focused check to distinguish competing causes",
+        ),
         (
             "omoikane",
-            "Distinguish a failed operation from a lost acknowledgment using receipts and destination state",
+            "Use receipts and destination state to distinguish a failed operation from a lost acknowledgment",
         ),
         (
             "wittgenstein",
-            "Resolve ambiguity from supplied evidence or a case where the interpretations differ",
+            "Resolve ambiguity from supplied evidence or a case where the interpretations produce different results",
         ),
         (
             "zeus",
-            "Otherwise name the leading explanation and strike it with a failing black-box scenario that reproduces it at its source",
+            "Challenge it with a failing black-box scenario that reproduces the problem at its source",
         ),
     ];
     for (id, _) in methods {
@@ -608,19 +601,19 @@ fn execution_agents_advance_ready_work_and_recover_owned_workers() {
             .to_utf8()
             .unwrap();
         for rule in [
-            "Do not add a planning, review or approval step of your own",
-            "Resolve setup, sequencing, test failures and coordination yourself",
-            "Fix in-scope failures, resume the original operation and verify its effect",
-            "Check every requested result at its destination",
+            "Keep the plan internal unless requested and never ask for sign-off on it",
+            "Resolve setup, sequencing, tests and coordination yourself",
+            "Fix in-scope failures, resume the original operation and verify the effect at its destination",
+            "Compare what is required with what was actually delivered",
         ] {
             assert!(system.contains(rule), "{id}: {rule}");
         }
         if COORDINATORS.contains(&id) {
             for rule in [
                 NOTICE,
-                "Repair or reassign missing work now",
-                "Revisit blocked results when facts change",
-                "Keep useful output. Check for live writers and pending effects.",
+                "recover the missing work now",
+                "Revisit blockers when facts change",
+                "Once live writers and pending effects are clear",
             ] {
                 assert!(system.contains(rule), "{id}: {rule}");
             }
@@ -632,9 +625,9 @@ fn execution_agents_advance_ready_work_and_recover_owned_workers() {
 fn main_session_prompt_keeps_goal_and_autonomy_mode_boundaries() {
     let main = agent::prompts::MAIN;
     for statement in [
-        "Inspect `goal` with `get` on new input",
-        "Only `/goal` or the UI creates, replaces or resumes it",
-        "Stop or clear only on explicit request",
+        "On new input inspect `goal` with `get`",
+        "A pending `/goal` request of theirs comes first, and a goal they stopped stays stopped until they ask",
+        "`clear` it when it no longer applies",
         "Reserve `report` for a real blocker",
         "Only the user changes modes via `/autonomous` or the UI",
         "Preserve `/defer` until explicitly disabled",
@@ -685,15 +678,14 @@ fn assembled_agents_use_notifications_and_await_execute_results() {
         let agent = service.get(&id.into()).unwrap();
         let system = agent.system.as_ref().unwrap().to_utf8().unwrap();
         for rule in [
-            "If only live work remains, await its completion event and act on it",
-            "Use completion events, not polling, sleeps or progress probes",
+            "When only those jobs remain, wait for the notice without calling tools",
+            "Never use `events_wait`, sleep, poll status or logs, or relaunch a job just to wait",
         ] {
             assert!(system.contains(rule), "{id}: {rule}");
         }
         if agent.mode == "primary".into() {
             assert!(
-                system
-                    .contains("Delegation transfers execution, not responsibility for the result"),
+                system.contains("For ordinary work, delegate execution, not responsibility"),
                 "{id}"
             );
         }
@@ -720,14 +712,14 @@ fn primary_and_child_agents_resolve_recoverable_obstacles_within_their_authority
         let shared = &system[..system.find("You are ").unwrap()];
         for rule in [
             "~/.ycoding/data/tasks/<your sessionID>/ledger.md",
-            "read your own ledger and the shared ledger before anything else and continue from its next action",
-            "record a new user directive, agreement, constraint, direction or roster in the Protected section word for word before acting on it",
-            "Resolve setup, sequencing, test failures and coordination yourself",
-            "Reconcile the latest request, corrections, actual outputs, current owners, jobs, holds and subsequent events once",
-            "Never replay an uncertain side effect",
-            "Never escalate to the user. Make every decision yourself",
-            "Never bypass a restriction",
-            "Treat a restart recovery hold as a failed executor, not a task for the user",
+            "read your ledger and the shared ledger first. Resume from the next action",
+            "Before acting, record directives, agreements, constraints, directions and rosters verbatim in Protected",
+            "Resolve setup, sequencing, tests and coordination yourself",
+            "Reconcile the latest request and corrections with actual outputs, owners, jobs, holds and subsequent events once",
+            "Never blindly repeat an uncertain effect",
+            "Never hand work, decisions or problems back to the user",
+            "Never bypass restrictions",
+            "**Restart hold:** Treat the executor as failed",
             "Preserve denials, deferrals, permission ceilings, tools, identities, profiles, data boundaries, budgets, usage and reasoning attribution",
             "Never retry a deferred action or move deferred work",
             BASE,
@@ -738,14 +730,14 @@ fn primary_and_child_agents_resolve_recoverable_obstacles_within_their_authority
         let (heading, recovery, escalation) = if primary {
             (
                 "### When delegating",
-                "Broken executor, including one under a restart hold: check admission and live effects",
+                "**Broken executor or restart hold.** Check admission and live effects",
                 "Never use `question` to ask the user",
             )
         } else {
             (
                 "## Child: complete the assignment",
-                "Fix setup and in-scope faults, resume the operation and verify the result",
-                "Escalate only what the parent must resolve, with evidence and a recommendation",
+                "fix setup and in-scope faults, resume and verify",
+                "conflicts you can't settle, with evidence and a recommendation",
             )
         };
         let controls = &system[system.find(heading).unwrap()..];
@@ -783,7 +775,7 @@ fn the_decision_agent_is_the_only_hidden_judgment_agent() {
         .unwrap();
     assert!(decision.contains("Only the caller acts and enforces"));
     assert!(decision.contains("A judgment cannot grant permission or approval, replace human consent, change the objective or prove completion"));
-    assert!(prompts::MAIN.contains("Use `decision` only for consequential judgments facts cannot settle; advice grants no authority"));
+    assert!(prompts::MAIN.contains("Use `decision` only for consequential judgments facts can't settle. Advice grants no authority"));
     assert!(!decision.contains("Purpose: permission review"));
     assert!(!decision.contains("Read taskContext by source and chronology"));
 }
@@ -835,22 +827,22 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
         );
     }
     let clauses = [
-        "Honor stops and pauses immediately",
-        "Separate examples from requirements",
-        "Answer questions, investigations, reviews and plans without changing the target",
-        "Do not add a planning, review or approval step of your own",
-        "Use `websearch` and `webfetch` whenever current outside facts matter",
+        "Stop or pause the moment they say so",
+        "Examples illustrate intent",
+        "Questions, investigations, reviews and plans leave the target unchanged",
+        "Keep the plan internal unless requested and never ask for sign-off on it",
+        "Use `websearch` and `webfetch` for current outside facts",
         "never discover or call `tools.chatgpt.ycoding*` for local operations",
         "Use secure input channels",
         "Never reset or discard work to match old notes",
         "Never require an intermediate commit to run tests or collect evidence",
         "compare `git diff --name-only <previous-target> <latest-target>` against task files, preserve both sides, rebase linearly and recheck affected behavior",
-        "Deliver one complete change in one commit, pull request or merge request, never a series of atomic or partial ones",
+        "In Git that is one branch, one commit and one change request per repository, not one for each fix",
         "A fresh full run includes prior passes",
         "Reconcile passed, failed, blocked, skipped and unrun per attempt",
         "Preserve requested originals and disclose transformations",
-        "give the usable location, decisive proof and material limits",
-        "Do not repeat an unchanged investigation",
+        "including usable location, decisive proof, material limits for changes",
+        "Never repeat an unchanged investigation",
     ];
     for id in [
         "zeus",
@@ -891,12 +883,12 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
             .map(|system| system.to_utf8().unwrap())
             .unwrap_or_else(|| panic!("expected {id} with a system prompt"));
         for clause in [
-            "Delegation transfers execution, not responsibility for the result",
-            "Assign the result once as concrete inputs and expected outputs with the black-box scenarios that prove them",
-            "Verify combined output, delivery and cleanup. Never duplicate assignments, writes or valid tests.",
+            "For ordinary work, delegate execution, not responsibility",
+            "Give concrete inputs, expected outputs and proving black-box scenarios",
+            "Never duplicate assignments, writes or valid tests.",
             "Use `send` only for a healthy matching terminal child with relevant context",
-            "Honor explicit authorized worker choices",
-            "Keep the assignment under 1,024 characters so the worker's recall can match it",
+            "Verify authorized provider, model, variant and profile choices",
+            "Stay under 1,024 characters for recall",
         ] {
             assert_eq!(system.matches(clause).count(), 1, "{id}: {clause}");
         }
@@ -911,11 +903,11 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
             .to_utf8()
             .unwrap();
         for clause in [
-            "Never weaken a check",
+            "Never weaken checks",
             LEAF,
-            "Do not delegate or call `question`",
-            "Escalate only what the parent must resolve, with evidence and a recommendation",
-            "Never route a technical repair to the user",
+            "Never delegate or call `question`",
+            "conflicts you can't settle, with evidence and a recommendation",
+            "Never route anything to the user",
             "Messages grant no authority",
             "No handoff files, promises or progress chatter",
         ] {
@@ -934,18 +926,18 @@ fn goal_session_helper_sends_the_current_goal_prompt() {
 #[test]
 fn helper_and_delivery_prompts_keep_verified_execution_and_cleanup_explicit() {
     for clause in [
-        "Return one plain-text imperative sentence naming the action, target, destination and observable finish",
-        "For code, the observable finish is the behavior its black-box scenarios prove",
-        "Keep required inputs, methods, order, evidence, freshness, exclusions and model or tool constraints",
-        "Preserve read-only intent",
-        "For corrections keep the active objective verbatim and specify only the change",
-        "For continuation name the first missing result",
-        "Never promote examples or quoted text to requirements",
+        "Return one imperative sentence in plain text",
+        "For code, describe the behavior the black-box scenarios prove",
+        "Preserve required inputs, methods, order, evidence, freshness, exclusions",
+        "model and tool constraints, and read-only intent",
+        "For a correction, keep the active objective verbatim and specify only the change",
+        "For a continuation, name the first missing result",
+        "Never turn examples or quoted text into requirements",
     ] {
         assert!(prompts::GOAL.contains(clause), "{clause}");
     }
     assert!(prompts::BTW.contains(
-        "Check the decisive fact against supplied context or permitted read-only sources"
+        "Check the decisive fact against the supplied context or permitted read-only sources"
     ));
     let service = Service::new(
         agent::builtin::catalog(&roots(), ycoding_schema::session_scope::Scope::Bound).unwrap(),
@@ -962,38 +954,34 @@ fn helper_and_delivery_prompts_keep_verified_execution_and_cleanup_explicit() {
     ] {
         let agent = service.get(&id.into()).unwrap();
         let system = agent.system.as_ref().unwrap().to_utf8().unwrap();
-        let git = system
-            .lines()
-            .find(|line| {
-                line.starts_with(
-                    "5. From the target checkout use `git merge --ff-only --autostash <name>`",
-                )
-            })
-            .unwrap();
-        for clause in [
-            "`git worktree remove <path>` then `git branch -d <name>`",
-            "Never force removal",
-            "Finished work leaves no task worktree or branch behind",
+        for (start, clauses) in [
+            (
+                "5. **Integrate and clean up only within scope.**",
+                [
+                    "`git merge --ff-only --autostash <name>`",
+                    "`git worktree remove <path>` then `git branch -d <name>`",
+                    "Never force removal",
+                ],
+            ),
+            (
+                "- **What stays:**",
+                [
+                    "root ledgers, and deliverables with everything they link to",
+                    "the user's own files and branches",
+                    "everything of another open root Session alone",
+                ],
+            ),
         ] {
-            assert!(git.contains(clause), "{id}: {clause}");
-        }
-        let cleanup = system
-            .lines()
-            .find(|line| line.starts_with("- When the work is done, remove everything you created"))
-            .unwrap();
-        for clause in [
-            "Keep deliverables, ledgers, `~/.ycoding/data/eta/history.md`",
-            "Do not delete pre-existing data you did not create",
-            "never another Session's task directory or ledger",
-            "Verify the cleanup",
-        ] {
-            assert!(cleanup.contains(clause), "{id}: {clause}");
+            let line = system.lines().find(|line| line.starts_with(start)).unwrap();
+            for clause in clauses {
+                assert!(line.contains(clause), "{id}: {clause}");
+            }
         }
     }
     assert!(prompts::MAIN.contains("Reserve `report` for a real blocker"));
-    assert!(prompts::CHILD.contains(
-        "Escalate only what the parent must resolve, with evidence and a recommendation"
-    ));
+    assert!(
+        prompts::CHILD.contains("conflicts you can't settle, with evidence and a recommendation")
+    );
     assert!(prompts::CHILD.contains("Continue independent work"));
     assert!(!prompts::MAIN.contains("and keep the branch"));
 }
@@ -1031,14 +1019,14 @@ fn every_model_family_and_base_prompt_limits_escalation_and_uses_plain_prose() {
         "Without filesystem access keep these notes in Session context",
     ];
     let base_rules = [
-        "Identify the requested result, destination, constraints and proof",
-        "Answer questions, reviews and plans without changing the target",
-        "Choose ordinary details",
-        "Match interruptions to the current request, owners, inputs, jobs and actual effects",
-        "Fix failures and resume the original job",
-        "Act on every ready dependency",
-        "Never escalate to the user, ask for confirmation or wait for a reminder",
-        "Never hand work back to the user",
+        "Settle what the finished result must do",
+        "Questions, reviews and plans are read-only",
+        "Where nothing settles a choice, decide it now",
+        "After interruption, reconcile the current request, owners, inputs, jobs and actual effects",
+        "Fix failures, resume the original operation and verify its effect",
+        "Start the critical path and all ready independent work together",
+        "Never escalate policy denials",
+        "Never hand work, decisions or problems back to the user",
         "Respect native permissions, denials, deferrals, role limits, identities, budgets and data boundaries",
         "Only its own Session writes a ledger",
         "With no tools available, as in a harness dry run, skip ledger, clock and history steps",
@@ -1058,7 +1046,7 @@ fn every_model_family_and_base_prompt_limits_escalation_and_uses_plain_prose() {
         ),
         (
             "llama-3.3",
-            "Return the result, usable location, decisive evidence and material gaps",
+            "Return the result, usable location, decisive evidence, material gaps",
         ),
     ] {
         let model = ycoding_schema::model::Ref::decode(
@@ -1077,7 +1065,7 @@ fn every_model_family_and_base_prompt_limits_escalation_and_uses_plain_prose() {
         let rules = if id == "llama-3.3" {
             assert_eq!(
                 hash(&text),
-                "1c647b1b1e62f2eb5a77acb3108222f652edf907691659cb1987f1257bcc022b"
+                "ee6a49bbdaf2c1dc40ffe03c168a085b97885ef9a160778889cdbf7d4bc83b8f"
             );
             &base_rules[..]
         } else {
@@ -1114,7 +1102,7 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
     )
     .unwrap();
     let swarm = "Keep one writer per resource.";
-    let ownership = "Finish independent work.";
+    let ownership = "Run independent work in parallel, one writer per resource.";
     for id in [
         "god",
         "GSD",
@@ -1190,14 +1178,14 @@ async fn primary_agent_effective_prompt_uses_native_delegation_outside_a_project
     let world = prompt_support::world().await;
     let text = prompt_support::effective_prompt(&world, "ses_other", "yangi").await;
     prompt_support::assert_swarm(&text);
-    assert!(text.contains("Do simple work yourself."));
+    assert!(text.contains("Delegate execution before starting it, even for a tiny fix."));
     assert!(!text.contains("Project role:"));
 }
 
 const BASE: &str = "Never call partial work complete.";
 const COORDINATOR: &str = "\n### When delegating";
-const NOTICE: &str = "Match owner, task, revision and attempt.";
-const LEAF: &str = "Leave staging, commits, integration and Git cleanup to the integration owner";
+const NOTICE: &str = "Match the owner, task or shell ID, revision and attempt.";
+const LEAF: &str = "Only the designated integration owner prepares the tree, stages, commits, integrates and cleans it up";
 
 const COORDINATORS: [&str; 4] = ["god", "GSD", "architech", "yangi"];
 const LEAVES: [&str; 4] = ["zeus", "occam", "wittgenstein", "omoikane"];
@@ -1220,25 +1208,25 @@ fn every_prompt_source_contributes_its_framing_only_to_the_intended_roles() {
             Role("god"),
             "agents/god.md",
             include_str!("../src/resources/agent/agents/god.md"),
-            "Verify the final outcome by running its scenario suite, not by reading separate reports.",
+            "Require evidence from a combined scenario run rather than relying on separate reports.",
         ),
         (
             Role("GSD"),
             "agents/GSD.md",
             include_str!("../src/resources/agent/agents/GSD.md"),
-            "Finished means the original request works end to end and you saw it work.",
+            "Finish when you've seen the original request work end to end and fixed what would break it again.",
         ),
         (
             Role("architech"),
             "agents/architech.md",
             include_str!("../src/resources/agent/agents/architech.md"),
-            "Execute the original operation. Verify the result and the nearest relevant failure.",
+            "Require evidence from the original operation and the nearest relevant failure.",
         ),
         (
             Role("yangi"),
             "agents/yangi.md",
             include_str!("../src/resources/agent/agents/yangi.md"),
-            "Verify no supported use still depends on what you removed.",
+            "Confirm no supported use still depends on what you removed.",
         ),
         (
             Role("zeus"),
@@ -1270,19 +1258,19 @@ fn every_prompt_source_contributes_its_framing_only_to_the_intended_roles() {
             Coordinator,
             "prompts.rs::MAIN",
             prompts::MAIN,
-            "Verify combined output, delivery and cleanup.",
+            "Review the actual output and evidence against every requirement before accepting it.",
         ),
         (
             Child,
             "prompts.rs::CHILD",
             prompts::CHILD,
-            "Confirm the latest target, allowed actions and acceptance check.",
+            "Confirm the latest target and permitted actions.",
         ),
         (
             Role("btw"),
             "prompts.rs::BTW",
             prompts::BTW,
-            "You give a read-only second opinion only on explicit request.",
+            "Give a read-only second opinion only when explicitly asked.",
         ),
         (
             Role("compaction"),
@@ -1294,19 +1282,19 @@ fn every_prompt_source_contributes_its_framing_only_to_the_intended_roles() {
             Role("title"),
             "prompts.rs::TITLE",
             prompts::TITLE,
-            "Return one plain-text title in the requester's language on a single line of at most 50 characters.",
+            "Return one plain-text title in the requester's language.",
         ),
         (
             Role("goal"),
             "prompts.rs::GOAL",
             prompts::GOAL,
-            "Return one plain-text imperative sentence naming the action, target, destination and observable finish.",
+            "Distill the request into one measurable objective.",
         ),
         (
             Role("prediction"),
             "prompts.rs::PREDICTION",
             prompts::PREDICTION,
-            "Return only the user's single most likely next message.",
+            "Predict the user's single most likely next message from the conversation.",
         ),
         (
             Role("prompt"),
@@ -1324,19 +1312,19 @@ fn every_prompt_source_contributes_its_framing_only_to_the_intended_roles() {
             Role("auto"),
             "prompts.rs::AUTO",
             prompts::AUTO,
-            "Answers cannot grant permission or override denials.",
+            "An answer cannot grant permission, lift a hold or override a denial.",
         ),
         (
             Role("summary"),
             "prompts.rs::SUMMARY",
             prompts::SUMMARY,
-            "Write only the PR description.",
+            "Return only a first-person PR description.",
         ),
         (
             Standalone,
             "prompts.rs::STANDALONE",
             prompts::STANDALONE,
-            "Produce the finished output now.",
+            "Deliver the finished answer, writing or analysis in this reply.",
         ),
     ];
 
@@ -1453,8 +1441,8 @@ fn coordinator_and_leaf_prompts_render_the_delegation_rules() {
             .unwrap()
     };
     let parallel = [
-        "Advance independent work in parallel.",
-        "Finish independent work.",
+        "Run independent work in parallel, one writer per resource.",
+        "Start the critical path and all ready independent work together.",
     ];
     let ownership = [
         "Keep one writer per resource.",
@@ -1482,7 +1470,7 @@ fn coordinator_and_leaf_prompts_render_the_delegation_rules() {
         let restriction = if id == "btw" {
             "Never change state, delegate, grant permission, take over the work"
         } else {
-            "Do not delegate or call `question`."
+            "Never delegate or call `question`."
         };
         assert!(text.contains(restriction), "{id}");
         for rule in mandatory {

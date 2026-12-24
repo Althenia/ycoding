@@ -1574,7 +1574,11 @@ fn failed_builds_do_not_poison_cache_and_invalid_or_unknown_locations_fail_expli
         f.roots.config.join("extra.saved"),
     )
     .unwrap();
-    std::fs::create_dir(f.roots.config.join("extra.json")).unwrap();
+    std::os::unix::fs::symlink(
+        f.roots.config.join("extra.json"),
+        f.roots.config.join("extra.json"),
+    )
+    .unwrap();
     assert!(matches!(
         locations.session(&session::Id::new("ses_one").unwrap()),
         Err(Failure::Unavailable(_))
@@ -2264,9 +2268,22 @@ fn bootstrap_rejects_invalid_roots_and_unavailable_catalog_without_installing_ex
                 .await,
                 Err(Failure::Unavailable(_))
             ));
+            for _ in 0..2 {
+                let failed = Core::production(
+                    &owner,
+                    f.store.client(),
+                    production(f.factory.options.clone(), Some(JsonValue::Bool(false))),
+                )
+                .await;
+                assert!(
+                    matches!(&failed, Err(Failure::Unavailable(message)) if message == "model catalog unavailable"),
+                    "a failure after the globals started must release the process-wide analytics owner and keep its own error: {:?}",
+                    failed.err()
+                );
+            }
             let global = f.roots.config.join("ycoding.json");
             std::fs::remove_file(&global).unwrap();
-            std::fs::create_dir(&global).unwrap();
+            std::os::unix::fs::symlink(&global, &global).unwrap();
             let configuration = f.factory.options.clone();
             for _ in 0..2 {
                 let failed = Core::production(
@@ -2286,8 +2303,8 @@ fn bootstrap_rejects_invalid_roots_and_unavailable_catalog_without_installing_ex
                 )
                 .await;
                 assert!(
-                    matches!(&failed, Err(Failure::ServiceUnavailable { service, message }) if *service == GLOBAL_CONFIGURATION && message.starts_with("a configuration file or referenced file points to a directory")),
-                    "a failure after the globals started must release the process-wide analytics owner and keep its own error: {:?}",
+                    matches!(&failed, Err(Failure::ServiceUnavailable { service, message }) if *service == GLOBAL_CONFIGURATION && message.starts_with("a configuration file or referenced file could not be read")),
+                    "a settings file that cannot be read must keep its own error on every attempt: {:?}",
                     failed.err()
                 );
             }
@@ -3100,17 +3117,27 @@ fn accounting_reads_serve_the_last_loaded_retention_without_reloading_configurat
 }
 
 #[test]
-fn retention_settings_fail_startup_when_the_first_load_fails() {
+fn retention_settings_prune_nothing_while_the_first_load_leaves_a_file_out() {
     let f = fixture("{}", "{}");
     let source = f.roots.config.join("extra.json");
     std::fs::write(&source, r#"{"shell":"{file:missing}"}"#).unwrap();
     let mut options = f.factory.options.clone();
-    options.file = Some(source);
-    assert!(matches!(
-        retention_settings(&options),
-        Err(Failure::ServiceUnavailable { service: GLOBAL_CONFIGURATION, message })
-            if message.contains("referenced file was not found") && !message.contains(&f.roots.config.display().to_string())
-    ));
+    options.file = Some(source.clone());
+    let settings = retention_settings(&options).unwrap();
+    let days = |settings: retention::Settings| {
+        [
+            settings.days,
+            settings.records_days,
+            settings.usage_days,
+            settings.latency_days,
+            settings.incident_days,
+        ]
+    };
+    assert_eq!(days((settings.current)()), [36_500; 5]);
+    assert_eq!(days((settings.reload)()), [36_500; 5]);
+    std::fs::write(&source, r#"{"session_retention":{"records_days":11}}"#).unwrap();
+    assert_eq!((settings.reload)().records_days, 11);
+    assert_eq!((settings.current)().records_days, 11);
 }
 
 #[compio::test]
@@ -4326,22 +4353,44 @@ fn configuration_changes_replace_the_location_generation_and_failures_keep_the_c
     );
     let generation = second.production.as_ref().unwrap().generation;
     drop(second);
-    std::fs::remove_file(f.directory().join("ycoding.json")).unwrap();
-    std::fs::create_dir(f.directory().join("ycoding.json")).unwrap();
+    let file = f.directory().join("ycoding.json");
+    let edit = |services: &LocationServices| {
+        services
+            .permissions
+            .evaluate_effective(
+                &session::Id::new("ses_one").unwrap(),
+                Some(&"god".into()),
+                &"edit".into(),
+                &"asset".into(),
+            )
+            .unwrap()
+    };
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let left_out = next_generation(&f, &locations, generation);
+    assert_ne!(description(&left_out).as_deref(), Some("second"));
+    assert_eq!(edit(&left_out), Effect::Ask);
+    let generation = left_out.production.as_ref().unwrap().generation;
+    drop(left_out);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, r#"{"agents":{"god":{"description":"third"}}}"#).unwrap();
+    let third = next_generation(&f, &locations, generation);
+    assert_eq!(description(&third).as_deref(), Some("third"));
+    assert_eq!(edit(&third), Effect::Allow);
+    let generation = third.production.as_ref().unwrap().generation;
+    drop(third);
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&file, &file).unwrap();
     std::thread::sleep(Duration::from_millis(600));
     let kept = f.services(&locations);
     assert_eq!(kept.production.as_ref().unwrap().generation, generation);
-    assert_eq!(description(&kept).as_deref(), Some("second"));
+    assert_eq!(description(&kept).as_deref(), Some("third"));
     drop(kept);
-    std::fs::remove_dir(f.directory().join("ycoding.json")).unwrap();
-    std::fs::write(
-        f.directory().join("ycoding.json"),
-        r#"{"agents":{"god":{"description":"third"}}}"#,
-    )
-    .unwrap();
-    let third = next_generation(&f, &locations, generation);
-    assert_eq!(description(&third).as_deref(), Some("third"));
-    drop((held, third));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, r#"{"agents":{"god":{"description":"fourth"}}}"#).unwrap();
+    let fourth = next_generation(&f, &locations, generation);
+    assert_eq!(description(&fourth).as_deref(), Some("fourth"));
+    drop((held, fourth));
     locations.close().unwrap();
 }
 

@@ -2424,7 +2424,8 @@ mod mcp_events_tests {
                             crate::compression::encode_framed(
                                 2,
                                 &[body.as_ref(), &[0], BOUND, &[0]].concat(),
-                            ),
+                            )
+                            .unwrap(),
                         )
                     })
                     .collect::<Vec<_>>();

@@ -305,6 +305,7 @@ pub(super) async fn saved_session(
             format!("--session={ROOT}"),
         ],
     );
+    pty.until_drawn().await;
     if fail {
         pty.until("session.snapshot failed: The runtime rejected the operation")
             .await;

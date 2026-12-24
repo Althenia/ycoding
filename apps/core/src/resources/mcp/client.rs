@@ -138,6 +138,7 @@ pub type ElicitationHandler =
 
 #[derive(Clone, Default)]
 pub struct Hooks {
+    pub initialize: bool,
     pub event_source: crate::event_feed::EventSource,
     pub elicitation: Option<ElicitationHandler>,
     pub credentials: Option<crate::resources::credential::Service>,
@@ -354,6 +355,7 @@ impl Connection {
                 }
             }
         });
+        let initialize = hooks.initialize;
         if hooks.elicitation.is_some() {
             capabilities["elicitation"] = json!({"form":{"applyDefaults":true},"url":{}});
         }
@@ -382,7 +384,7 @@ impl Connection {
                 .and_then(|timeout| timeout.catalog)
                 .map_or(30_000, |value| value.get() as u64),
         );
-        let legacy = LEGACY.lock().map_err(|_| Error::Closed)?.contains(known);
+        let legacy = initialize || LEGACY.lock().map_err(|_| Error::Closed)?.contains(known);
         let modern = || ClientLifecycleMode::Discover {
             preferred_versions: vec![MODERN_VERSION.to_owned()],
         };
@@ -886,6 +888,32 @@ impl Connection {
 
     pub async fn tools(&self) -> Result<Vec<Value>, Error> {
         Ok(self.tool_catalog().await?.items)
+    }
+
+    pub(crate) async fn valid_tools(&self) -> Result<(Vec<Value>, usize), Error> {
+        if self.capabilities.get("tools").is_none() {
+            return Ok((Vec::new(), 0));
+        }
+        let listed = self
+            .list(
+                "tools/list",
+                "tools",
+                json!({}),
+                self.catalog_timeout,
+                false,
+            )
+            .await?;
+        let total = listed.items.len();
+        let items = listed
+            .items
+            .into_iter()
+            .filter(|tool| {
+                tool["name"].as_str().is_some_and(|name| !name.is_empty())
+                    && tool["inputSchema"].is_object()
+            })
+            .collect::<Vec<_>>();
+        let skipped = total - items.len();
+        Ok((items, skipped))
     }
 
     pub(super) async fn tool_catalog(&self) -> Result<Catalog, Error> {

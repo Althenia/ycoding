@@ -234,19 +234,9 @@ async fn legacy_startup_fills_missing_canonical_prompts_without_replacing_custom
         assert_eq!(fs::read(&settings).unwrap(), original_settings);
         assert_eq!(fs::read(&custom).unwrap(), custom_prompt);
         assert!(prompts.join("project.md").is_file());
-        let canonical = fs::read_to_string(prompts.join("base.md")).unwrap();
-        assert_eq!(
-            ycoding_core::resources::discovery::markdown::parse(&canonical)
-                .unwrap()
-                .content
-                .as_bytes(),
-            legacy_prompt
-        );
-        assert!(!legacy.exists());
-        assert_eq!(
-            fs::read(config.join(".legacy-prompts-v1/base.txt/base.txt")).unwrap(),
-            legacy_prompt
-        );
+        assert!(prompts.join("base.md").is_file());
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_prompt);
+        assert!(!config.join(".legacy-prompts-v1").exists());
         assert_eq!(native_identity(&target), [41; 16]);
         assert_eq!(
             backup_files.each_ref().map(|path| fs::read(path).unwrap()),
@@ -470,4 +460,54 @@ async fn stale_bun_import_staging_is_left_untouched() {
         }),
         before
     );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn startup_with_settings_links_that_lead_nowhere_is_healthy_names_them_and_leaves_them() {
+    use support::{
+        units,
+        wire::{ask, location_scope, query},
+    };
+
+    let directory = Directory::new();
+    let config = directory.0.join("config/ycoding");
+    let project = directory.0.join("project");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    let links = [
+        (config.join("ycoding.json"), config.join("ycoding.json")),
+        (config.join("ycoding.jsonc"), config.join("gone.jsonc")),
+    ];
+    for (link, target) in &links {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    let (runtime, mut client) = open(&directory).await;
+    assert_no_sessions(&mut client).await;
+    let location = project.to_str().unwrap();
+    let diagnostics: v5::ConfigDiagnosticsResult = ask(
+        &mut client,
+        "config.diagnostics",
+        location_scope(location),
+        v5::ConfigDiagnosticsRequest {
+            query: query(location, None),
+        },
+    )
+    .await;
+
+    for (link, target) in &links {
+        let name = link.file_name().unwrap().to_str().unwrap();
+        assert!(
+            diagnostics
+                .data
+                .items
+                .iter()
+                .any(|item| units(&item.path).ends_with(&format!("/{name}"))),
+            "{name} is not named"
+        );
+        assert_eq!(&fs::read_link(link).unwrap(), target, "{name}");
+    }
+    assert!(!config.join("gone.jsonc").exists());
+    stop(runtime, client);
 }

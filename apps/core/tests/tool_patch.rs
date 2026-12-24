@@ -366,3 +366,55 @@ async fn moves_a_symlink_without_modifying_its_target() {
     assert_eq!(std::fs::read_to_string(moved).unwrap(), "after\n");
     fixture.cleanup();
 }
+
+#[compio::test]
+async fn one_call_keeps_at_most_sixteen_mebibytes_of_diffs_and_still_lists_every_file() {
+    let fixture = ToolFixture::new();
+    std::fs::write(fixture.root.join("huge.txt"), "x".repeat(3 * 1024 * 1024)).unwrap();
+    let mut patch = String::from("*** Begin Patch\\n*** Delete File: huge.txt\\n");
+    for index in 0..20 {
+        std::fs::write(
+            fixture.root.join(format!("{index}.txt")),
+            "x".repeat(1_000_000),
+        )
+        .unwrap();
+        patch.push_str(&format!("*** Delete File: {index}.txt\\n"));
+    }
+    patch.push_str("*** End Patch");
+    let (registry, _registration) = register_patch(&fixture);
+    let result = registry
+        .materialize(&[])
+        .invoke(
+            "patch",
+            parse_json(&format!(r#"{{"patchText":"{patch}"}}"#)).unwrap(),
+            fixture.context(),
+        )
+        .await
+        .unwrap();
+    let JsonValue::Object(structured) = result.output.unwrap().structured else {
+        panic!("expected structured patch output")
+    };
+    let Some(JsonValue::Array(files)) = structured.get(&"files".into()) else {
+        panic!("expected file diffs")
+    };
+    assert_eq!(files.len(), 21);
+    let lengths = files
+        .iter()
+        .map(|file| {
+            let JsonValue::Object(file) = file else {
+                panic!("expected file diff")
+            };
+            assert!(file.get(&"deletions".into()).is_some());
+            let Some(JsonValue::String(patch)) = file.get(&"patch".into()) else {
+                panic!("expected patch text")
+            };
+            patch.len()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(lengths[0], 0);
+    assert!(lengths[1] > 1_000_000);
+    let kept = lengths.iter().sum::<usize>();
+    assert!(kept <= 16 * 1024 * 1024 && kept > 15 * 1024 * 1024);
+    assert!(!fixture.root.join("19.txt").exists());
+    fixture.cleanup();
+}

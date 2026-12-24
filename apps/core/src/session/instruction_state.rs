@@ -1,4 +1,5 @@
 use super::{history::Entry, key, projector::record_error, store::Service};
+use crate::skip;
 use std::ops::Bound;
 use ycoding_schema::{
     JsonObject, JsonPath, JsonValue, LosslessString, ObjectDecoder, instruction, session,
@@ -143,26 +144,35 @@ impl Reader<'_, '_> {
                 limit: 128,
             };
             let rows = match self {
-                Self::Snapshot(snapshot) => snapshot
-                    .index_range::<MessageTable>("session_message_session_type_seq_idx", query)?,
-                Self::Transaction(tx) => {
-                    tx.index_range::<MessageTable>("session_message_session_type_seq_idx", query)?
-                }
+                Self::Snapshot(snapshot) => snapshot.index_range_each::<MessageTable>(
+                    "session_message_session_type_seq_idx",
+                    query,
+                )?,
+                Self::Transaction(tx) => tx.index_range_each::<MessageTable>(
+                    "session_message_session_type_seq_idx",
+                    query,
+                )?,
             };
             if rows.is_empty() {
                 checkpoints.dedup();
                 return Ok(checkpoints);
             }
-            after = rows.last().map(|row| row.cursor.clone());
-            for row in rows {
+            after = rows.last().map(|(cursor, _)| cursor.clone());
+            for row in rows.into_iter().filter_map(|(_, row)| {
+                row.inspect_err(|_| {
+                    skip::report(
+                        "instructions",
+                        &id.as_lossless().to_utf8().unwrap_or_default(),
+                        skip::UNREADABLE,
+                    )
+                })
+                .ok()
+            }) {
                 if matches!(
-                    super::read_json::field(
-                        &row.record.data,
-                        &["metadata", "compactionCheckpoint"]
-                    ),
+                    super::read_json::field(&row.data, &["metadata", "compactionCheckpoint"]),
                     Some(JsonValue::Object(_))
                 ) {
-                    checkpoints.push(row.record.seq);
+                    checkpoints.push(row.seq);
                 }
             }
         }

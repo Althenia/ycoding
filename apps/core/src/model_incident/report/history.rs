@@ -158,13 +158,31 @@ impl History {
 
     pub(super) fn update(&mut self, snapshot: &Snapshot, key: &[u8]) -> Result<(), Error> {
         self.remove(key);
-        if let Some(row) = snapshot.get::<PointTable>(key)? {
+        if let Some(row) = crate::skip::get::<PointTable>(snapshot, key, "model incidents")? {
             self.insert(
                 Arc::from(key),
                 Arc::new((row.provider_id, row.model_id, Some(row.agent))),
                 row.time_created,
                 row.kind,
             );
+        }
+        Ok(())
+    }
+
+    fn load_readable(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
+        let rows = crate::skip::all::<PointTable>(snapshot, "model incidents")?;
+        *self = Self::default();
+        for row in rows.into_iter().rev() {
+            let key = PointTable::primary_key(&row);
+            self.insert(
+                key.into(),
+                Arc::new((row.provider_id, row.model_id, Some(row.agent))),
+                row.time_created,
+                row.kind,
+            );
+            if self.omitted_through.is_some() {
+                break;
+            }
         }
         Ok(())
     }
@@ -181,7 +199,8 @@ impl History {
             ) {
                 Ok(rows) => rows,
                 Err(Error::UnregisteredTable(_)) => return Ok(()),
-                Err(error) => return Err(error),
+                Err(error) if error.stops_start() => return Err(error),
+                Err(_) => return self.load_readable(snapshot),
             };
             let done = rows.len() < PAGE_LIMIT;
             before = rows.last().map(PointTable::primary_key);

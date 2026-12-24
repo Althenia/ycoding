@@ -1768,7 +1768,7 @@ esac
   })
 })
 
-async function setup(platform: { system?: string; machine?: string; version?: string } = {}) {
+async function setup(platform: { system?: string; machine?: string; version?: string; libc?: string } = {}) {
   const system = platform.system ?? "Darwin"
   const machine = platform.machine ?? "arm64"
   const version = platform.version ?? fixtureVersion
@@ -1795,6 +1795,13 @@ async function setup(platform: { system?: string; machine?: string; version?: st
   await writeExecutable(
     path.join(bin, "uname"),
     `#!/bin/sh\ncase "$1" in\n  -s) printf '%s\\n' '${system}' ;;\n  -m) printf '%s\\n' '${machine}' ;;\n  *) exit 1 ;;\nesac\n`,
+  )
+  const libc = platform.libc ?? "glibc 2.39"
+  await writeExecutable(
+    path.join(bin, "getconf"),
+    libc === "musl"
+      ? `#!/bin/sh\nprintf 'getconf: GNU_LIBC_VERSION: unknown variable\\n' >&2\nexit 1\n`
+      : `#!/bin/sh\n[ "$1" = GNU_LIBC_VERSION ] || exit 1\nprintf '%s\\n' '${libc}'\n`,
   )
   await writeExecutable(
     path.join(bin, "curl"),
@@ -2131,3 +2138,61 @@ async function expectInteractionInstall(fixture: Awaited<ReturnType<typeof setup
   expect((await readdir(path.join(install, "ycoding-chrome-extension"), { recursive: true })).filter((file) => file !== "icons").sort()).toEqual([...interactionExtensionFiles].sort())
   expect(await readFile(path.join(install, "ycoding-chrome-extension/manifest.json"), "utf8")).toBe("fixture manifest.json\n")
 }
+
+describe("Linux x64 releases", () => {
+  test.each(["0.1.0", "0.4.5"])("refuses Linux for v%s and names the first Linux version before any request", async (version) => {
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version })
+    const result = await runInstaller(fixture, { YCODING_VERSION: version })
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain(`YCoding ${version} has no Linux build. Linux x64 releases start at 0.4.6.`)
+    expect(await releaseRequests(fixture)).toEqual([])
+  })
+
+  test.each(["0.4.6", "0.4.10", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version })
+    const files = { "ycoding-native": nativeExecutable, "ycoding-runtime": "#!/bin/sh\nexit 0\n", "ycoding-chrome-host": "#!/bin/sh\nexit 1\n" }
+    for (const [name, content] of Object.entries(files)) await writeExecutable(path.join(fixture.fixture, name), content)
+    await writeInteractionLinuxArchive(fixture, Object.keys(files))
+    const result = await runInstaller(fixture, { YCODING_VERSION: version })
+    expect(result.exitCode, result.stderr).toBe(0)
+    const install = path.join(fixture.home, ".ycoding/bin")
+    expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(files["ycoding-native"])
+    expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(files["ycoding-runtime"])
+    expect(await readFile(path.join(install, "ycoding-chrome-host"), "utf8")).toBe(files["ycoding-chrome-host"])
+    expect(await readFile(path.join(install, ".ycoding-native-release"), "utf8")).toStartWith(`${version} `)
+    expect(await releaseRequests(fixture)).toEqual([
+      `https://github.com/Althenia/ycoding/releases/download/v${version}/ycoding-${version}-checksums.txt`,
+      `https://github.com/Althenia/ycoding/releases/download/v${version}/ycoding-${version}-linux-x64.tar.gz`,
+    ])
+  })
+
+  test.each([
+    ["glibc 2.35", "this system has glibc 2.35."],
+    ["glibc 2.37", "this system has glibc 2.37."],
+    ["musl", "this system has no glibc"],
+  ])("on %s stops before any request or change and says what is needed and found", async (libc, found) => {
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.4.6", libc })
+    const result = await runInstaller(fixture, { YCODING_VERSION: "0.4.6" })
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain("YCoding for Linux needs glibc 2.38 or newer")
+    expect(result.stderr).toContain(found)
+    expect(await releaseRequests(fixture)).toEqual([])
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(false)
+    expect(await readFile(path.join(fixture.home, ".zshrc"), "utf8")).toBe("# existing profile\n")
+  })
+
+  test.each(["glibc 2.38", "glibc 2.41", "glibc 3.0"])("proceeds to download on %s", async (libc) => {
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.4.6", libc })
+    const result = await runInstaller(fixture, { YCODING_VERSION: "0.4.6" })
+    expect(result.stderr).not.toContain("needs glibc")
+    expect((await releaseRequests(fixture))[0]).toBe("https://github.com/Althenia/ycoding/releases/download/v0.4.6/ycoding-0.4.6-checksums.txt")
+  })
+
+  test("still refuses an Intel Mac at 0.4.6", async () => {
+    const fixture = await setup({ system: "Darwin", machine: "x86_64", version: "0.4.6" })
+    const result = await runInstaller(fixture, { YCODING_VERSION: "0.4.6" })
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain("YCoding 0.4.6 is available only for Apple Silicon.")
+    expect(await releaseRequests(fixture)).toEqual([])
+  })
+})

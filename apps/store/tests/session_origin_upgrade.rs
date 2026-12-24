@@ -323,7 +323,7 @@ fn with_origin(rows: &[(Vec<u8>, Vec<u8>)], mapped: &[&str]) -> Vec<(Vec<u8>, Ve
             let body = [body.as_ref(), suffix, BOUND, &[0]].concat();
             (
                 key.clone(),
-                ycoding_store::compression::encode_framed(2, &body),
+                ycoding_store::compression::encode_framed(2, &body).unwrap(),
             )
         })
         .collect()

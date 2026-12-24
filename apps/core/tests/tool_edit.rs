@@ -247,3 +247,42 @@ async fn edit_patch_matches_npm_diff_for_distant_hunks_and_unterminated_lines() 
     }
     fixture.cleanup();
 }
+
+#[compio::test]
+async fn a_diff_above_two_mebibytes_is_left_out_while_the_file_and_line_counts_stay() {
+    let fixture = ToolFixture::new();
+    let target = fixture.root.join("line.txt");
+    std::fs::write(&target, format!("start{}", "x".repeat(3 * 1024 * 1024))).unwrap();
+    let (registry, _registration) = register_edit(&fixture);
+    let output = registry
+        .materialize(&[])
+        .invoke(
+            "edit",
+            parse_json(r#"{"path":"line.txt","oldString":"start","newString":"after"}"#).unwrap(),
+            fixture.context(),
+        )
+        .await
+        .unwrap();
+    let ToolResultValue::Text(JsonValue::String(reply)) = &output.result else {
+        panic!("expected a text reply")
+    };
+    assert!(
+        reply
+            .to_utf8()
+            .unwrap()
+            .ends_with("```\nThe full diff is over 2 MiB and was left out.")
+    );
+    assert_eq!(
+        output.output.unwrap().structured,
+        parse_json(
+            r#"{"files":[{"file":"line.txt","patch":"","additions":1,"deletions":1,"status":"modified"}],"replacements":1}"#
+        )
+        .unwrap()
+    );
+    assert!(
+        std::fs::read_to_string(&target)
+            .unwrap()
+            .starts_with("after")
+    );
+    fixture.cleanup();
+}

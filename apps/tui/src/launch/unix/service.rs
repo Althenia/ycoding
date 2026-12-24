@@ -39,6 +39,11 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     };
     let result =
         compio::runtime::Runtime::new().and_then(|runtime| runtime.block_on(control(action)));
+    let result = if matches!(action, "start" | "restart" | "status") {
+        result.map_err(super::repair_hint)
+    } else {
+        result
+    };
     match result {
         Ok(message) => {
             println!("{}", crate::terminal::safe(&message));
@@ -125,12 +130,13 @@ fn registration_changed() -> io::Error {
 
 async fn control(action: &str) -> io::Result<String> {
     let managed = Managed::resolve().await?;
+    let mut replaced = false;
     if action != "start" {
-        return apply(&managed, action).await;
+        return apply(&managed, action, &mut replaced).await;
     }
     timeout(super::START_TIMEOUT, async {
         loop {
-            match apply(&managed, action).await {
+            match apply(&managed, action, &mut replaced).await {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     sleep(Duration::from_millis(100)).await;
                 }
@@ -142,7 +148,25 @@ async fn control(action: &str) -> io::Result<String> {
     .map_err(super::managed_readiness_timeout)?
 }
 
-async fn apply(managed: &Managed, action: &str) -> io::Result<String> {
+pub(super) async fn retire_failed(managed: &Managed) -> io::Result<Option<Identity>> {
+    match discover(managed).await? {
+        State::Running(owner) if owner.health == 500 => {
+            owner
+                .endpoint
+                .stop_service(&owner.identity.epoch)
+                .await
+                .map_err(client_error)?;
+            wait_stopped(managed, &owner.identity, &owner.lease).await
+        }
+        _ => Err(registration_changed()),
+    }
+}
+
+fn startup_failed() -> io::Error {
+    io::Error::other(super::MANAGED_STARTUP_FAILED)
+}
+
+async fn apply(managed: &Managed, action: &str, replaced: &mut bool) -> io::Result<String> {
     let state = discover(managed).await?;
     if action == "compact" {
         let stopped = match state {
@@ -184,11 +208,11 @@ async fn apply(managed: &Managed, action: &str) -> io::Result<String> {
             return Ok("Managed runtime already stopped".into());
         }
         State::Stopped(previous) => (previous, "started"),
-        State::Running(owner) if matches!(action, "status" | "start") => {
+        State::Running(owner)
+            if action == "status" || action == "start" && (owner.health != 500 || *replaced) =>
+        {
             if owner.health == 500 {
-                return Err(io::Error::other(
-                    "managed runtime startup failed; inspect the runtime log or use service stop",
-                ));
+                return Err(startup_failed());
             }
             if action == "start" {
                 let client = managed.authenticate(&owner.identity).await?;
@@ -205,12 +229,27 @@ async fn apply(managed: &Managed, action: &str) -> io::Result<String> {
             ));
         }
         State::Running(owner) => {
-            owner
-                .endpoint
-                .stop_service(&owner.identity.epoch)
-                .await
-                .map_err(client_error)?;
-            let stale = wait_stopped(managed, &owner.identity, &owner.lease).await?;
+            let failed = action == "start";
+            *replaced = true;
+            let stopped = async {
+                owner
+                    .endpoint
+                    .stop_service(&owner.identity.epoch)
+                    .await
+                    .map_err(client_error)?;
+                wait_stopped(managed, &owner.identity, &owner.lease).await
+            }
+            .await;
+            let stale = match stopped {
+                Err(_) if failed => {
+                    if registration(&managed.registration).await?.as_ref() != Some(&owner.identity)
+                    {
+                        return Err(registration_changed());
+                    }
+                    return Err(startup_failed());
+                }
+                stopped => stopped?,
+            };
             if action == "stop" {
                 return Ok("Managed runtime stopped".into());
             }

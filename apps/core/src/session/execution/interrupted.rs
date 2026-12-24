@@ -1,6 +1,7 @@
 use crate::{
     platform::shell::ledger,
     session::{key, projector, store::Service},
+    skip,
 };
 use std::ops::Bound;
 use ycoding_schema::{
@@ -15,6 +16,8 @@ use ycoding_store::{
 
 pub(crate) const INVALID_STEP: &str =
     "The interrupted step is invalid. No provider or tool action was retried.";
+const UNREADABLE_RUN: &str = "The server stopped before this run finished, and a saved record of the run cannot be read. No provider or tool action was retried.";
+const STAGE: &str = "interrupted steps";
 pub(crate) const LIFECYCLE_TYPES: &[&str] = &[
     "session.execution.started.1",
     "session.execution.succeeded.1",
@@ -39,23 +42,31 @@ impl Service {
             let mut cursor: Option<Vec<u8>> = None;
             let mut candidates = Vec::new();
             loop {
-                let sequences = snapshot.scan::<SequenceTable>(
-                    cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                    Bound::Unbounded,
-                    PAGE,
-                )?;
-                let next =
-                    (sequences.len() == PAGE).then(|| key(&sequences.last().unwrap().aggregate_id));
-                for sequence in sequences {
-                    if let Some(event) = open_in_snapshot(&snapshot, &sequence.aggregate_id)? {
-                        let task = snapshot.get::<TaskTable>(&key(&sequence.aggregate_id))?;
-                        candidates.push((sequence.aggregate_id, event.seq, task));
+                let page = skip::page::<SequenceTable>(&snapshot, cursor.as_deref(), PAGE, STAGE)?;
+                for sequence in page.records {
+                    let read =
+                        open_in_snapshot(&snapshot, &sequence.aggregate_id).and_then(|event| {
+                            event
+                                .map(|event| {
+                                    snapshot
+                                        .get::<TaskTable>(&key(&sequence.aggregate_id))
+                                        .map(|task| (event, task))
+                                })
+                                .transpose()
+                        });
+                    match read {
+                        Ok(Some((event, task))) => {
+                            candidates.push((sequence.aggregate_id, event.seq, task));
+                        }
+                        Ok(None) => {}
+                        Err(error) if error.stops_start() => return Err(error),
+                        Err(_) => report(&sequence.aggregate_id, skip::UNREADABLE),
                     }
                 }
-                if next.is_none() {
+                let Some(next) = page.next else {
                     return Ok(candidates);
-                }
-                cursor = next;
+                };
+                cursor = Some(next);
             }
         })
         .await
@@ -85,6 +96,7 @@ impl Service {
             }) {
                 continue;
             }
+            let session = aggregate_id.clone();
             let settled = self
                 .client
                 .submit_closing(move |tx| {
@@ -128,28 +140,82 @@ impl Service {
                     } else {
                         crate::session::draft::retire_session(tx, &aggregate_id)?;
                     }
-                    projector::append(
-                        tx,
-                        &NewEvent {
-                            id: projector::random_event_id()?.as_lossless().clone(),
-                            aggregate_id: aggregate_id.clone(),
-                            created: now,
-                            type_: "session.execution.failed.1".into(),
-                            data: ObjectEncoder::new()
-                                .field("sessionID", &aggregate_id)
-                                .field("error", &error)
-                                .finish(),
-                        },
-                    )?;
+                    append_failed_run(tx, &aggregate_id, now, &error)?;
                     Ok(true)
                 })?
-                .await?;
+                .await;
+            let settled = match settled {
+                Ok(settled) => settled,
+                Err(error) if error.stops_start() => return Err(error),
+                Err(_) => {
+                    report(&session, skip::UNREADABLE);
+                    self.close_unreadable(session, seq, now).await?
+                }
+            };
             if settled {
                 reconciled += 1;
             }
         }
         Ok(reconciled)
     }
+
+    async fn close_unreadable(
+        &self,
+        aggregate_id: LosslessString,
+        seq: i64,
+        now: i64,
+    ) -> Result<bool, Error> {
+        let session = aggregate_id.clone();
+        let closed = self
+            .client
+            .submit_closing(move |tx| {
+                if latest(tx, &aggregate_id, LIFECYCLE_TYPES)?.is_none_or(|event| {
+                    event.seq != seq || event.type_.as_str() != Some("session.execution.started.1")
+                }) {
+                    return Ok(false);
+                }
+                let error = ObjectEncoder::new()
+                    .field("type", "interrupted")
+                    .field("message", UNREADABLE_RUN)
+                    .finish();
+                append_failed_run(tx, &aggregate_id, now, &error)?;
+                Ok(true)
+            })?
+            .await;
+        match closed {
+            Err(error) if !error.stops_start() => {
+                report(&session, skip::UNUSABLE);
+                Ok(false)
+            }
+            closed => closed,
+        }
+    }
+}
+
+fn report(session: &LosslessString, reason: &'static str) {
+    skip::report(STAGE, &session.to_utf8().unwrap_or_default(), reason);
+}
+
+fn append_failed_run(
+    tx: &mut Write<'_>,
+    aggregate_id: &LosslessString,
+    now: i64,
+    error: &JsonValue,
+) -> Result<(), Error> {
+    projector::append(
+        tx,
+        &NewEvent {
+            id: projector::random_event_id()?.as_lossless().clone(),
+            aggregate_id: aggregate_id.clone(),
+            created: now,
+            type_: "session.execution.failed.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", aggregate_id)
+                .field("error", error)
+                .finish(),
+        },
+    )?;
+    Ok(())
 }
 
 enum StepSettlement {

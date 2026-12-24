@@ -323,7 +323,7 @@ static PROCESS: LazyLock<Arc<Deadline>> =
 pub(crate) struct Deadline {
     limit: Duration,
     exit: Exit,
-    armed: Mutex<Option<mpsc::Sender<()>>>,
+    armed: Mutex<Option<(mpsc::Sender<()>, Instant)>>,
 }
 
 impl Deadline {
@@ -358,12 +358,20 @@ impl Deadline {
                 }
             });
         match spawned {
-            Ok(_) => *armed = Some(disarm),
+            Ok(_) => *armed = Some((disarm, Instant::now() + limit)),
             Err(_) => {
                 drop(armed);
                 (self.exit)();
             }
         }
+    }
+
+    pub(crate) fn expires(&self) -> Option<Instant> {
+        self.armed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, expires)| *expires)
     }
 
     pub(crate) fn disarm(&self) {

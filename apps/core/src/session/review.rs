@@ -7,9 +7,10 @@ use super::{
 };
 use crate::{
     model_incident::record::GuardrailInput,
+    skip,
     tools::policy::{forms, state::decode_id},
 };
-use std::{future::Future, ops::Bound, pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc};
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonObject, JsonValue, LosslessString, ObjectEncoder, domain, form,
     guardrail, model_incident, session, session_delivery, session_message,
@@ -78,6 +79,8 @@ pub enum Conflict {
     Archived,
     Delivery(String),
 }
+
+const STAGE: &str = "review reconciliation";
 
 #[derive(Debug)]
 pub enum Error {
@@ -1171,27 +1174,35 @@ impl Service {
                 let mut after: Option<Vec<u8>> = None;
                 let mut decided = Vec::new();
                 loop {
-                    let rows = snapshot.scan::<SessionTable>(
-                        after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                        Bound::Unbounded,
-                        128,
-                    )?;
-                    let Some(last) = rows.last() else {
-                        return Ok(decided);
-                    };
-                    after = Some(key(&last.id));
-                    for row in rows {
-                        if review_fold::has_decided(&snapshot, &row.id)? {
-                            decided.push(row.id);
+                    let page = skip::page::<SessionTable>(&snapshot, after.as_deref(), 128, STAGE)?;
+                    for row in page.records {
+                        match review_fold::has_decided(&snapshot, &row.id) {
+                            Ok(true) => decided.push(row.id),
+                            Ok(false) => {}
+                            Err(error) if error.stops_start() => return Err(error),
+                            Err(_) => skip::report(
+                                STAGE,
+                                &row.id.to_utf8().unwrap_or_default(),
+                                skip::UNREADABLE,
+                            ),
                         }
                     }
+                    let Some(next) = page.next else {
+                        return Ok(decided);
+                    };
+                    after = Some(next);
                 }
             })
             .await
             .map_err(|_| StoreError::Rejected("review reconciliation scan failed"))??;
         let mut delivered = 0;
         for session in sessions {
-            delivered += self.reconcile_session(session, now).await?;
+            let id = session.to_utf8().unwrap_or_default();
+            match self.reconcile_session(session, now).await {
+                Ok(count) => delivered += count,
+                Err(Error::Store(error)) if error.stops_start() => return Err(Error::Store(error)),
+                Err(_) => skip::report(STAGE, &id, skip::UNUSABLE),
+            }
         }
         Ok(delivered)
     }

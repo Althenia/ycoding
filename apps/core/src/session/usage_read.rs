@@ -976,13 +976,13 @@ fn presentation_inner(
                 if value.as_of.get() < as_of.get() {
                     as_of = value.as_of;
                 }
-                reports.push(Some(
-                    value
-                        .reports
-                        .first()
-                        .cloned()
-                        .ok_or(Error::Rejected("Missing Usage report"))?,
-                ));
+                let mut report = value
+                    .reports
+                    .first()
+                    .cloned()
+                    .ok_or(Error::Rejected("Missing Usage report"))?;
+                add_task_details(&snapshot, &mut report, Utc::now().timestamp_millis())?;
+                reports.push(Some(report));
             }
             analytics::PresentationRead::Failed => {
                 if isolate_reports {

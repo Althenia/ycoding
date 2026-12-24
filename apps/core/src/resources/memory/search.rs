@@ -152,6 +152,14 @@ pub(super) fn rank(
             let Some(document) = documents.get(id) else {
                 continue;
             };
+            if !(request.types.is_empty() || request.types.contains(&document.fields.doc_type))
+                || !request
+                    .tags
+                    .iter()
+                    .all(|tag| document.fields.tags.contains(tag))
+            {
+                continue;
+            }
             keep(Candidate {
                 id: id.to_owned(),
                 kind: document.kind,

@@ -96,6 +96,13 @@ impl Harness {
         auto_background: Duration,
         system: Arc<dyn GroupSystem>,
     ) -> Self {
+        static SERVICE_POOL: std::sync::Once = std::sync::Once::new();
+        SERVICE_POOL.call_once(|| {
+            ycoding_core::exec::CorePool::install_global(
+                ycoding_core::exec::CorePool::new(ycoding_core::exec::CorePool::default_cores())
+                    .unwrap(),
+            );
+        });
         fixture.authority.session("ses_tool", None, 0, false, None);
         let store = ycoding_store::Store::disposable(
             ycoding_store::Options::core(),

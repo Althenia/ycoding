@@ -3825,7 +3825,7 @@ mod tests {
             id: id.into(),
             owner: "ses_palette_keyboard".into(),
             label: "Main chat".into(),
-            location: location.clone(),
+            location: Some(location.clone()),
             info: json!({"id": id, "command": format!("echo {id}"), "status": status, "time": {"started": started, "completed": started + 2_000}}),
         };
         app.shells = vec![shell("sh_a", "exited", 1_000)];
@@ -4191,7 +4191,7 @@ mod tests {
             id: id.into(),
             owner: "ses_palette_keyboard".into(),
             label: "Main chat".into(),
-            location: location.clone(),
+            location: Some(location.clone()),
             info: json!({"id": id, "command": format!("echo {id}"), "status": status, "time": {"started": started, "completed": started + 2_000}}),
         };
         app.shells = vec![
@@ -4433,7 +4433,7 @@ mod tests {
             id: id.into(),
             owner: "ses_palette_keyboard".into(),
             label: "Main chat".into(),
-            location: location.clone(),
+            location: Some(location.clone()),
             info: json!({"id": id, "command": format!("echo {id}"), "status": status, "time": {"started": started, "completed": started + 2_000}}),
         };
         app.shells = vec![

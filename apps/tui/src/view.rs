@@ -391,13 +391,26 @@ pub(crate) fn captured_picker_rows(
     rows
 }
 
+pub(crate) const REPAIR_NOTICE: &str = "repair-notice";
+
+pub(crate) fn repair_lines(notice: &str, width: usize) -> Vec<Line> {
+    let mut lines = crate::projects::wrap(&terminal::safe(notice), width)
+        .into_iter()
+        .map(|line| Line::new(line, Ink::Warning))
+        .collect::<Vec<_>>();
+    let mut gap = Line::new("", Ink::Normal);
+    gap.selectable = terminal::SelectionArea::None;
+    lines.push(gap);
+    lines
+}
+
 fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let resident = &app.transcript.messages;
     let sequence = crate::recall::Sequence::new(app);
     let count = sequence.len();
     let message = |index: usize| sequence.get(index);
     let start = match app.transcript.anchor.as_ref() {
-        Some(anchor) if anchor.id == HISTORY_STATUS => 0,
+        Some(anchor) if anchor.id == HISTORY_STATUS || anchor.id == REPAIR_NOTICE => 0,
         anchor => anchor
             .and_then(|anchor| sequence.position(&anchor.id))
             .map_or(count.saturating_sub(WINDOW), |index| {
@@ -463,6 +476,16 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         blocks: Vec::with_capacity(messages.len() + 1),
         needs_prompt_gap: false,
     };
+    if start == 0
+        && app.transcript.before.is_none()
+        && let Some(notice) = &app.repair_notice
+    {
+        result.push(
+            REPAIR_NOTICE,
+            repair_lines(notice, width).into(),
+            Vec::new(),
+        );
+    }
     let history = if app.paging {
         Some("Loading older history…")
     } else if start > 0 {
@@ -7120,10 +7143,10 @@ mod tests {
             owner: "ses_lead".into(),
             label: "Main chat".into(),
             id: "sh_ended".into(),
-            location: ycoding_client::Location {
+            location: Some(ycoding_client::Location {
                 directory: "/repo".into(),
                 workspace_id: None,
-            },
+            }),
             info: json!({"command":"seq 3","status":"killed","pid":7,"time":{"started":0,"completed":1000}}),
         };
         let frame = shell_frame(&shell, "1\n2\n3", "", 0, (140, 42), 2000);
@@ -7141,10 +7164,10 @@ mod tests {
             owner: "ses_shell_capture".into(),
             label: "Main chat".into(),
             id: "sh_0f21…".into(),
-            location: ycoding_client::Location {
+            location: Some(ycoding_client::Location {
                 directory: "/repo".into(),
                 workspace_id: None,
-            },
+            }),
             info: json!({"command":"bun test provider","status":"running","pid":48213,"file":"~/.ycoding/shell/sh_0f21.log","time":{"started":0}}),
         };
         let output = "$ bun test provider\n\n\nbun test v1.3.14\n\npackages/core/test/usage.test.ts:\n\n✓ records cache read counters   [2.11ms]\n\n✓ records cache write counters  [0.94ms]\n\n✗ returns 0 ratio when nothing read  [1.02ms]\n\n    expected: 0   received: undefined\n\n\n\n14 pass · 2 fail · 1 skip\n\n…streaming";

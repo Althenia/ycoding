@@ -576,8 +576,18 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
     let x = 2;
     let room = width.saturating_sub(4);
     let units = &board.units;
+    let compacted = app
+        .transcript
+        .messages
+        .iter()
+        .any(|message| message["type"] == "compaction" && message["status"] == "completed");
     if units.is_empty() {
-        canvas.text(x, 0, width, "No prompts yet", SUBDUED, false);
+        let empty = if compacted {
+            "Context compacted"
+        } else {
+            "No prompts yet"
+        };
+        canvas.text(x, 0, width, empty, SUBDUED, false);
         return false;
     }
     let chronology = chronology_for(app, board);
@@ -607,14 +617,11 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
     let info = crate::ink::token(app, INFO);
     let desk = crate::ink::token(app, BACKGROUND);
     let at = canvas.text(x, 0, width, "TIMELINE", TEXT, true);
-    canvas.text(
-        at + 1,
-        0,
-        width,
-        &format!("· {}", crate::sheet_view::plural(units.len(), "unit")),
-        LABEL,
-        false,
-    );
+    let mut heading = format!("· {}", crate::sheet_view::plural(units.len(), "unit"));
+    if compacted && !units[..units.len() - 1].iter().any(|unit| unit.compacted) {
+        heading.push_str(" · context compacted");
+    }
+    canvas.text(at + 1, 0, width, &heading, LABEL, false);
     if older {
         let text = "‹ Older history · move before unit 1 to load it";
         let start = (x + room).saturating_sub(terminal::cell_width(text));
@@ -736,14 +743,7 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
         if row_at == 0 && item > 0 {
             canvas.text(x, node - 1, split, &"┄".repeat(room), SEPARATOR, false);
             if units[unit_at - 1].compacted {
-                canvas.text(
-                    label,
-                    node - 1,
-                    split,
-                    " conversation compacted ",
-                    LABEL,
-                    false,
-                );
+                canvas.text(label, node - 1, split, " context compacted ", LABEL, false);
             }
         } else if rhythm == 2 && row_at > 0 {
             for lane in std::iter::once(0).chain(through(row)) {

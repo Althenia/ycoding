@@ -484,7 +484,8 @@ impl Snapshots for GitSnapshots {
             .into_iter()
             .filter(|path| !ignored.contains(path))
             .collect::<Vec<_>>();
-        self.git
+        let mut files = self
+            .git
             .tree_diff(
                 &repositories.snapshot,
                 &from,
@@ -492,7 +493,9 @@ impl Snapshots for GitSnapshots {
                 DIFF_CONTEXT,
                 Some(&selected),
             )
-            .map_err(|cause| failure("diff", cause))
+            .map_err(|cause| failure("diff", cause))?;
+        crate::platform::diff::leave_out_large_patches(&mut files);
+        Ok(files)
     }
 }
 

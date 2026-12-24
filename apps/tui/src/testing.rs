@@ -274,20 +274,62 @@ pub(crate) struct Peer {
 const PEER_SOURCE: &str = "epoch_fixture";
 const PEER_CONNECTION: &str = "conn_fixture";
 
+pub(crate) async fn accept_peer(listener: &mut ycoding_moq::Listener, source: &str) -> Peer {
+    use std::collections::BTreeSet;
+    use ycoding_moq::{Incoming, Mapping, Options};
+    use ycoding_protocol::{
+        OPERATIONS,
+        connection::{Budgets, Config, Connection},
+        decode_strict, limits, v5,
+    };
+
+    let request = listener.accept().await.unwrap();
+    let socket = request
+        .accept_with_options(Options::new(limits::CLIENT_FRAME_BYTES))
+        .await
+        .unwrap();
+    let tracks = socket.mapping() == Mapping::Tracks;
+    let connection = Connection::new(
+        Config {
+            local_role: v5::PeerRole::Server,
+            peer_role: v5::PeerRole::LocalClient,
+            source_epoch: source.into(),
+            connection_epoch: PEER_CONNECTION.into(),
+            budgets: Budgets::default(),
+            authorized_sessions: BTreeSet::new(),
+            authorized_workspaces: BTreeSet::new(),
+            reservation: None,
+            event_types: BTreeSet::new(),
+            tracks,
+        },
+        OPERATIONS.clone(),
+        0,
+    )
+    .unwrap();
+    let mut peer = Peer { socket, connection };
+    let Incoming::Frame(bytes) = peer.socket.recv().await else {
+        panic!("expected open frame");
+    };
+    let token = peer.connection.admit_incoming(bytes.len() as u64).unwrap();
+    let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+    assert!(
+        peer.connection
+            .accept_incoming(&token, frame, 0)
+            .unwrap()
+            .is_empty()
+    );
+    peer.flush();
+    peer
+}
+
 pub(crate) async fn peer() -> (ycoding_client::Client, Peer) {
     use compio::{
         BufResult,
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::TcpListener,
     };
-    use std::collections::BTreeSet;
     use ycoding_client::{Client, Endpoint};
-    use ycoding_moq::{Incoming, Listener, Mapping, Options};
-    use ycoding_protocol::{
-        OPERATIONS,
-        connection::{Budgets, Config, Connection},
-        decode_strict, limits, v5,
-    };
+    use ycoding_moq::Listener;
 
     let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
     let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -314,45 +356,9 @@ pub(crate) async fn peer() -> (ycoding_client::Client, Peer) {
         );
         socket.write_all(response.into_bytes()).await.0.unwrap();
     });
-    let options = Options::new(limits::CLIENT_FRAME_BYTES);
     let (client, peer) = futures_util::join!(
         Client::connect(Endpoint::explicit(&origin, None).unwrap()),
-        async {
-            let request = listener.accept().await.unwrap();
-            let socket = request.accept_with_options(options).await.unwrap();
-            let tracks = socket.mapping() == Mapping::Tracks;
-            let connection = Connection::new(
-                Config {
-                    local_role: v5::PeerRole::Server,
-                    peer_role: v5::PeerRole::LocalClient,
-                    source_epoch: PEER_SOURCE.into(),
-                    connection_epoch: PEER_CONNECTION.into(),
-                    budgets: Budgets::default(),
-                    authorized_sessions: BTreeSet::new(),
-                    authorized_workspaces: BTreeSet::new(),
-                    reservation: None,
-                    event_types: BTreeSet::new(),
-                    tracks,
-                },
-                OPERATIONS.clone(),
-                0,
-            )
-            .unwrap();
-            let mut peer = Peer { socket, connection };
-            let Incoming::Frame(bytes) = peer.socket.recv().await else {
-                panic!("expected open frame");
-            };
-            let token = peer.connection.admit_incoming(bytes.len() as u64).unwrap();
-            let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
-            assert!(
-                peer.connection
-                    .accept_incoming(&token, frame, 0)
-                    .unwrap()
-                    .is_empty()
-            );
-            peer.flush();
-            peer
-        }
+        accept_peer(&mut listener, PEER_SOURCE)
     );
     health_task.await.unwrap();
     (client.unwrap(), peer)

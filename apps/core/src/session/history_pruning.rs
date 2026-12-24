@@ -1,6 +1,7 @@
 mod settled;
 use super::{history::Entry, key, model_history, store::Service};
 use crate::resources::attachment_store;
+use crate::skip;
 pub use settled::{SETTLE_GRACE_MS, TERMINALS};
 use std::{
     cell::{Cell, RefCell},
@@ -373,21 +374,21 @@ impl Service {
             let client = self.client.clone();
             let cursor = after.clone();
             let page = crate::exec::spawn_blocking(move || {
-                client.snapshot()?.scan::<SessionTable>(
-                    cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                    Bound::Unbounded,
+                skip::page::<SessionTable>(
+                    &client.snapshot()?,
+                    cursor.as_deref(),
                     SESSION_PAGE,
+                    "history pruning",
                 )
             })
             .await
             .map_err(|_| Error::WriterPanicked)??;
-            let Some(last) = page.last() else {
-                return Ok(sweep);
-            };
-            after = Some(SessionTable::primary_key(last));
-            for row in page {
-                let id =
-                    session::Id::new(row.id).map_err(|error| Error::Record(Box::new(error)))?;
+            for row in page.records {
+                let Ok(id) = session::Id::new(row.id.clone()) else {
+                    let id = row.id.to_utf8().unwrap_or_default();
+                    skip::report("history pruning", &id, skip::UNUSABLE);
+                    continue;
+                };
                 for result in [
                     self.prune_settled(&id, now, active.clone(), limit.clone())
                         .await,
@@ -403,6 +404,10 @@ impl Service {
                 }
                 crate::exec::yield_now().await;
             }
+            let Some(next) = page.next else {
+                return Ok(sweep);
+            };
+            after = Some(next);
         }
     }
 
@@ -686,24 +691,24 @@ impl Service {
         {
             return Ok(());
         }
+        const STAGE: &str = "Session admission projection";
         let mut after = None;
+        let mut skipped = 0;
         loop {
             let client = self.client.clone();
             let cursor = after.clone();
             let page = crate::exec::spawn_blocking(move || {
-                client.snapshot()?.scan::<SessionTable>(
-                    cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                    Bound::Unbounded,
+                skip::page::<SessionTable>(
+                    &client.snapshot()?,
+                    cursor.as_deref(),
                     SESSION_PAGE,
+                    STAGE,
                 )
             })
             .await
             .map_err(|_| Error::WriterPanicked)??;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after = Some(SessionTable::primary_key(last));
-            for session in page {
+            skipped += page.skipped;
+            for session in page.records {
                 let mut cursor = None;
                 loop {
                     let id = session.id.clone();
@@ -713,7 +718,17 @@ impl Service {
                         .submit_background(move |tx| {
                             backfill_admission_page(tx, &id, i64::MAX, start.as_ref())
                         })?
-                        .await?;
+                        .await;
+                    let next = match next {
+                        Ok(next) => next,
+                        Err(error) if error.stops_start() => return Err(error),
+                        Err(_) => {
+                            let id = session.id.to_utf8().unwrap_or_default();
+                            skip::report(STAGE, &id, skip::UNUSABLE);
+                            skipped += 1;
+                            None
+                        }
+                    };
                     let Some(next) = next else {
                         break;
                     };
@@ -721,6 +736,13 @@ impl Service {
                     crate::exec::yield_now().await;
                 }
             }
+            let Some(next) = page.next else {
+                break;
+            };
+            after = Some(next);
+        }
+        if skipped > 0 {
+            return Ok(());
         }
         self.client
             .submit_background(|tx| {

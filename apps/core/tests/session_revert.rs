@@ -1279,3 +1279,38 @@ async fn clear_reports_a_wake_failure_after_the_revert_was_cleared() {
     assert!(matches!(result, Err(Error::Wake(message)) if message == "closed"));
     assert!(info(&service, "ses_one").revert.is_none());
 }
+
+#[compio::test]
+async fn an_edit_whose_diff_text_was_left_out_is_still_undone_from_the_snapshot() {
+    let (store, service) = seeded();
+    put_message(
+        &store,
+        "ses_one",
+        "msg_boundary",
+        "assistant",
+        1,
+        assistant(None),
+    );
+    put_message(
+        &store,
+        "ses_one",
+        "msg_edit",
+        "assistant",
+        2,
+        json(
+            r#"{"time":{"created":1},"agent":"build","model":{"providerID":"local","id":"test"},"content":[{"type":"tool","id":"call_1","name":"edit","state":{"status":"completed","input":{},"content":[{"type":"text","text":"Edited file successfully: a.ts"}],"structured":{"files":[{"file":"a.ts","patch":"","additions":1,"deletions":1,"status":"modified"}],"replacements":1}},"time":{"created":1,"completed":2}}],"snapshot":{"start":"tree_before_edit","files":["a.ts"]}}"#,
+        ),
+    );
+    let snapshots = Recorder::with_captures(&[Some("tree_original"), Some("tree_now")]);
+    revert::stage(
+        &service,
+        &snapshots,
+        &info(&service, "ses_one"),
+        &message_id("msg_boundary"),
+        true,
+        50,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshots.calls()[1], "restore a.ts=tree_before_edit");
+}

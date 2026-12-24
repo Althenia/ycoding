@@ -210,6 +210,12 @@ pub(crate) fn close_label(reason: &str) -> &str {
     if token { reason } else { "other" }
 }
 
+pub(crate) fn waiting_frames(carrier: &mut ycoding_moq::Carrier) -> usize {
+    std::iter::from_fn(|| carrier.try_recv())
+        .take_while(|incoming| !matches!(incoming, ycoding_moq::Incoming::Closed { .. }))
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +284,78 @@ mod tests {
         );
         assert!(Trace::start(&descriptor("monitoring.get")).is_none());
         assert!(Trace::start(&descriptor("health.get")).is_none());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod departed_peer {
+    use axum::{Router, routing::get};
+    use compio::net::TcpListener;
+    use cyper_axum::ws::WebSocketUpgrade;
+    use std::{sync::mpsc, time::Duration};
+    use ycoding_moq::{Carrier, SUBPROTOCOL, tungstenite::client::IntoClientRequest};
+    use ycoding_protocol::limits;
+
+    pub(crate) async fn carrier() -> Carrier {
+        let (accepted, carriers) = async_channel::bounded(1);
+        let router = Router::new().route(
+            "/",
+            get(move |upgrade: WebSocketUpgrade| {
+                let accepted = accepted.clone();
+                async move {
+                    upgrade
+                        .protocols([SUBPROTOCOL])
+                        .on_upgrade(move |socket| async move {
+                            let carrier = Box::pin(ycoding_moq::accept_websocket(
+                                socket,
+                                limits::CLIENT_FRAME_BYTES,
+                            ))
+                            .await
+                            .unwrap();
+                            accepted.send(carrier).await.unwrap();
+                        })
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _server = ycoding_core::exec::spawn_local(async move {
+            cyper_axum::serve(listener, router).await.unwrap();
+        });
+        let request = format!("ws://{address}/").into_client_request().unwrap();
+        let client = ycoding_moq::dial_websocket(request, limits::CLIENT_FRAME_BYTES)
+            .await
+            .unwrap();
+        let carrier = carriers.recv().await.unwrap();
+        client.close(1000, "done").await;
+        ycoding_core::exec::timeout(Duration::from_secs(5), async {
+            while carrier.send_capacity() != 0 {
+                ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        carrier
+    }
+
+    pub(crate) fn closes_within_five_seconds<F>(
+        work: impl FnOnce(mpsc::Sender<()>) -> F + Send + 'static,
+    ) where
+        F: Future<Output = ()>,
+    {
+        let (progress, reached) = mpsc::channel();
+        std::thread::spawn(move || {
+            let done = progress.clone();
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(work(progress));
+            let _ = done.send(());
+        });
+        reached
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the departed peer was not arranged");
+        reached
+            .recv_timeout(Duration::from_secs(5))
+            .expect("closing a connection whose peer is gone did not finish");
     }
 }

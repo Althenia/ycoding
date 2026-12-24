@@ -257,7 +257,7 @@ fn assert_only_sessions_gained_the_bound_scope(before: &Dump, after: &Dump) {
                         let body = [body.as_ref(), BOUND, &[0]].concat();
                         (
                             key.clone(),
-                            ycoding_store::compression::encode_framed(2, &body),
+                            ycoding_store::compression::encode_framed(2, &body).unwrap(),
                         )
                     })
                     .collect::<Vec<_>>();

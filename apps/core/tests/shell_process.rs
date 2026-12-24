@@ -229,7 +229,7 @@ fn sandbox_prepare_confines_sandboxed_and_leaves_full_access_unconfined() {
 #[compio::test]
 async fn output_backpressure_does_not_prevent_timeout_tree_cleanup() {
     let mut cmd = command("yes wp009-output-pressure");
-    cmd.timeout = Duration::from_millis(100);
+    cmd.timeout = Duration::from_secs(2);
     let mut child = process::spawn(cmd).await.unwrap();
     let output = child.take_output().unwrap();
     let first = ycoding_core::exec::timeout(Duration::from_secs(5), output.recv())

@@ -228,6 +228,7 @@ async fn call(
 pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
     match outcome {
         Outcome::Refreshed(Ok(())) => {
+            app.catalog_asked = true;
             toast(
                 app,
                 Variant::Success,

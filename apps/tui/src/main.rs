@@ -140,7 +140,7 @@ fn subcommand_position(args: &[std::ffi::OsString]) -> Option<usize> {
             }
             "--" => break,
             value if value.starts_with('-') => break,
-            "update" | "service" | "api" | "decision" | "mcp" | "remote" => {
+            "update" | "service" | "config" | "api" | "decision" | "mcp" | "remote" => {
                 return Some(index);
             }
             _ => break,
@@ -177,6 +177,15 @@ fn dispatch(args: Vec<std::ffi::OsString>) -> ExitCode {
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 eprintln!("ycoding: update requires macOS or Linux");
+                return ExitCode::FAILURE;
+            }
+        }
+        if command == "config" {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            return launch::config::run(&args);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                eprintln!("ycoding: config commands require macOS or Linux");
                 return ExitCode::FAILURE;
             }
         }
@@ -258,6 +267,7 @@ fn dispatch(args: Vec<std::ffi::OsString>) -> ExitCode {
                     println!(
                         "Service commands: ycoding service <start|stop|restart|status|compact>"
                     );
+                    println!("Config commands: ycoding config <update|restore>");
                     println!("Update: ycoding update [--version <version>] [--force]");
                 }
             }
@@ -300,23 +310,65 @@ fn run(options: launch::Arguments) -> io::Result<Option<String>> {
     let _handlers = ui::Shutdown::install(move || {
         let _ = notify.try_send(());
     })?;
+    let repairable = options.repairable();
+    let selects_session = options.selects_session();
     compio::runtime::Runtime::new()?.block_on(async {
         let shutdown = async move {
             let _ = triggered.recv().await;
         }
         .fuse();
         let mut shutdown = std::pin::pin!(shutdown);
-        let Some((mut target, location, selection)) =
-            launch::Target::prepare(options, location, shutdown.as_mut()).await?
-        else {
-            return Ok(None);
+        let prepared =
+            launch::Target::prepare(options, location.clone(), shutdown.as_mut()).await;
+        let failure = match prepared {
+            Ok(None) => return Ok(None),
+            Ok(Some((mut target, location, selection))) => {
+                let mut opened = false;
+                let result = select_biased! {
+                    _ = shutdown => Ok(None),
+                    result = session::run(&mut target, location, selection, &mut opened).fuse() => result,
+                };
+                let closed = target.close().await;
+                match result.and_then(|session| closed.map(|()| session)) {
+                    Err(error)
+                        if repairable
+                            && !opened
+                            && !(selects_session && error.kind() == io::ErrorKind::NotFound) =>
+                    {
+                        error
+                    }
+                    result => return result,
+                }
+            }
+            Err(error) if repairable => error,
+            Err(error) => return Err(error),
         };
-        let result = select_biased! {
-            _ = shutdown => Ok(None),
-            result = session::run(&mut target, location, selection).fuse() => result,
-        };
-        let closed = target.close().await;
-        result.and_then(|session| closed.map(|()| session))
+        #[cfg(unix)]
+        if let Some(notice) = launch::repair_notice(&failure) {
+            for builtin_settings in [false, true] {
+                let mut target =
+                    match launch::Target::repair(&notice, builtin_settings, shutdown.as_mut()).await
+                    {
+                        Ok(Some(target)) => target,
+                        Ok(None) => return Ok(None),
+                        Err(_) => continue,
+                    };
+                let location = ycoding_client::Location {
+                    directory: location.directory.clone(),
+                    workspace_id: None,
+                };
+                let mut opened = false;
+                let result = select_biased! {
+                    _ = shutdown => Ok(None),
+                    result = session::run(&mut target, location, launch::Selection::Home, &mut opened).fuse() => result,
+                };
+                let closed = target.close().await;
+                if result.is_ok() || opened {
+                    return result.and_then(|_| closed.map(|()| None));
+                }
+            }
+        }
+        Err(failure)
     })
 }
 

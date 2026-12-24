@@ -1,7 +1,7 @@
 use super::filesystem::{Paths, object, path_text, string, utf8};
 use crate::{
     platform::{
-        diff::{format_patch, structured_patch},
+        diff::{MAX_SHOWN_PATCH_BYTES, format_patch, structured_patch},
         filesystem::mutation,
     },
     tools::{
@@ -16,8 +16,6 @@ use ycoding_schema::{
     llm::{ToolContent, ToolTextContent},
     parse_json,
 };
-
-const MAX_PATCHED_BYTES: usize = 2 * 1024 * 1024;
 
 fn file_change(resource: &str, before: Option<&[u8]>, after: &str) -> Vec<JsonValue> {
     let previous = before.map(String::from_utf8_lossy).unwrap_or_default();
@@ -37,11 +35,10 @@ fn file_change(resource: &str, before: Option<&[u8]>, after: &str) -> Vec<JsonVa
     };
     let additions = count('+');
     let deletions = count('-');
-    let text = if previous.len().max(after.len()) > MAX_PATCHED_BYTES {
-        String::new()
-    } else {
-        format_patch(&patch)
-    };
+    let mut text = format_patch(&patch);
+    if text.len() > MAX_SHOWN_PATCH_BYTES {
+        text = String::new();
+    }
     vec![
         ObjectEncoder::new()
             .field("file", resource)

@@ -6,6 +6,7 @@ use super::{
     projector::record_error,
     store::Service,
 };
+use crate::skip;
 use std::ops::Bound;
 use ycoding_schema::{DomainEncode, JsonObject, JsonValue, session, session_message};
 use ycoding_store::{
@@ -27,7 +28,7 @@ impl Service {
             KeyPart::String(id.as_lossless()),
             KeyPart::String(&"user".into()),
         ]);
-        let rows = snapshot.index_range::<MessageTable>(
+        let rows = snapshot.index_range_each::<MessageTable>(
             "session_message_session_type_seq_idx",
             IndexQuery {
                 lower: Bound::Unbounded,
@@ -44,11 +45,25 @@ impl Service {
         {
             return Ok(None);
         }
-        match rows[0].record.info() {
+        let Ok(row) = &rows[0].1 else {
+            return Ok(None);
+        };
+        match row.info() {
             Ok(session_message::Info::User(user)) => Ok(Some(user)),
             Ok(_) | Err(Error::Record(_)) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+}
+
+fn readable<T>(id: &session::Id, read: Result<Option<T>, Error>) -> Result<Option<T>, Error> {
+    match read {
+        Err(error) if !error.stops_start() => {
+            let id = id.as_lossless().to_utf8().unwrap_or_default();
+            skip::report("model history", &id, skip::UNREADABLE);
+            Ok(None)
+        }
+        read => read,
     }
 }
 
@@ -228,21 +243,24 @@ struct Exclusions {
 
 impl Plan {
     pub(crate) fn read(snapshot: &Snapshot, id: &session::Id) -> Result<Self, Error> {
-        let state = snapshot
-            .get::<ContextStateTable>(&key(id.as_lossless()))?
-            .filter(|state| {
-                state.status.as_str() == Some("active") && state.covered_through_seq.is_some()
-            });
+        let state = readable(
+            id,
+            snapshot.get::<ContextStateTable>(&key(id.as_lossless())),
+        )?
+        .filter(|state| {
+            state.status.as_str() == Some("active") && state.covered_through_seq.is_some()
+        });
         let summary = match &state {
             Some(state) => {
                 let blob = state
                     .manifest_digest
                     .as_ref()
-                    .map(|digest| snapshot.get::<ManifestTable>(&key(digest)))
+                    .map(|digest| readable(id, snapshot.get::<ManifestTable>(&key(digest))))
                     .transpose()?
                     .flatten();
-                let load =
-                    |id: &ycoding_schema::LosslessString| snapshot.get::<MessageTable>(&key(id));
+                let load = |message: &ycoding_schema::LosslessString| {
+                    readable(id, snapshot.get::<MessageTable>(&key(message)))
+                };
                 match prepared_summary_from(id, state, blob.as_ref(), load)? {
                     Some(summary) => Some(summary),
                     None if blob.as_ref().is_some_and(|blob| {
@@ -508,31 +526,15 @@ fn exclusions(
     id: &session::Id,
     revision: i64,
 ) -> Result<Vec<ycoding_store::session::Exclusion>, Error> {
-    let prefix = key(id.as_lossless());
-    let mut exclusions = Vec::new();
-    let mut after = None;
-    loop {
-        let rows = snapshot.index_range::<ExclusionTable>(
-            "session_context_exclusion_current_target_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: 128,
-            },
-        )?;
-        if rows.is_empty() {
-            return Ok(exclusions);
-        }
-        after = rows.last().map(|row| row.cursor.clone());
-        exclusions.extend(
-            rows.into_iter()
-                .map(|row| row.record)
-                .filter(|row| row.context_revision == revision),
-        );
-    }
+    Ok(skip::index_all::<ExclusionTable>(
+        snapshot,
+        "session_context_exclusion_current_target_idx",
+        &key(id.as_lossless()),
+        "model history",
+    )?
+    .into_iter()
+    .filter(|row| row.context_revision == revision)
+    .collect())
 }
 
 pub fn checkpoint_entry(

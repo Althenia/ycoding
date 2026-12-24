@@ -8,7 +8,13 @@ fn decision_list_rejects_unknown_options() {
         .args(["decision", "list", "--invalid"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "status: {:?}, stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("--invalid"), "{error}");
     assert!(!error.contains("[directory]"), "{error}");
@@ -416,6 +422,10 @@ impl Fixture {
                     "fields":[{"key":"label","title":"Label","type":"string","required":true}]
                 }]}),
                 "session.form.list" => json!({"data":[]}),
+                "config.diagnostics" => {
+                    json!({"location":{"directory":directory,"workspaceID":FORM_WORKSPACE,
+                    "project":{"id":"global","directory":directory}},"data":[]})
+                }
                 "session.form.reply" => {
                     assert!(sends.is_empty());
                     sends.push(request.clone());

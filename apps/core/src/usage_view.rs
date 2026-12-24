@@ -446,25 +446,27 @@ impl Service {
                 SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (rows, next) = {
                 let snapshot = self.sessions.client.snapshot()?;
-                let rows = snapshot.scan::<UsageAnalyticsRequestTable>(
+                let rows = readable::<UsageAnalyticsRequestTable>(
+                    &snapshot,
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
                     limit,
                 )?;
                 let mut selected = Vec::with_capacity(rows.len());
                 let mut last_key = None;
-                for row in rows {
+                for (source, row) in rows {
                     let est = std::mem::size_of_val(&row).saturating_add(256);
                     if !slice.can_hold(est) {
                         break;
                     }
-                    last_key = Some(UsageAnalyticsRequestTable::primary_key(&row));
+                    last_key = Some(source.clone());
                     slice.record(est);
+                    let Some(row) = row else { continue };
                     selected.push(row);
                 }
                 (selected, last_key)
             };
-            if rows.is_empty() {
+            if next.is_none() {
                 drop(permit);
                 break;
             }
@@ -479,30 +481,41 @@ impl Service {
                 range,
                 representatives: rows
                     .into_iter()
-                    .map(|row| {
-                        for value in [&row.session_id, &row.project_id, &row.directory, &row.agent]
-                        {
-                            usage_read::identity(value)?;
-                        }
-                        if let Some(workspace) = &row.workspace_id {
-                            usage_read::identity(workspace)?;
-                        }
-                        validate_model(&row.model.domain()?)?;
-                        if let Some(anchor) = &row.usage_anchor {
-                            validate_anchor(&anchor.domain()?)?;
-                        }
-                        let key = UsageAnalyticsRequestTable::primary_key(&row);
-                        Ok(UsageRepresentative {
-                            family: UsageFamily::Backend,
-                            source_key: key,
-                            session_id: row.session_id,
-                            session_updated: Some(row.session_updated),
-                            request: row.request,
-                            time_created: row.time_created,
-                            invalidation: row.invalidation,
-                            namespace: namespace(&row.prompt_cache_key),
-                            timing: row.timing.map(|value| value.domain()).transpose()?,
-                        })
+                    .filter_map(|row| {
+                        let source = UsageAnalyticsRequestTable::primary_key(&row);
+                        let read = (|| -> Result<_, Error> {
+                            for value in
+                                [&row.session_id, &row.project_id, &row.directory, &row.agent]
+                            {
+                                usage_read::identity(value)?;
+                            }
+                            if let Some(workspace) = &row.workspace_id {
+                                usage_read::identity(workspace)?;
+                            }
+                            validate_model(&row.model.domain()?)?;
+                            if let Some(anchor) = &row.usage_anchor {
+                                validate_anchor(&anchor.domain()?)?;
+                            }
+                            let key = UsageAnalyticsRequestTable::primary_key(&row);
+                            Ok(UsageRepresentative {
+                                family: UsageFamily::Backend,
+                                source_key: key,
+                                session_id: row.session_id,
+                                session_updated: Some(row.session_updated),
+                                request: row.request,
+                                time_created: row.time_created,
+                                invalidation: row.invalidation,
+                                namespace: namespace(&row.prompt_cache_key),
+                                timing: row.timing.map(|value| value.domain()).transpose()?,
+                            })
+                        })();
+                        crate::skip::usable(
+                            read,
+                            STAGE,
+                            &crate::skip::item(&source),
+                            crate::skip::UNUSABLE,
+                        )
+                        .transpose()
                     })
                     .collect::<Result<_, Error>>()?,
                 ..Default::default()
@@ -521,7 +534,8 @@ impl Service {
                 SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (page, next, empty) = {
                 let mut snapshot = self.sessions.client.snapshot()?;
-                let rows = snapshot.scan::<RequestTable>(
+                let rows = readable::<RequestTable>(
+                    &snapshot,
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
                     limit,
@@ -531,41 +545,51 @@ impl Service {
                 } else {
                     let mut next = None;
                     let mut page = UsageStagePage::default();
-                    for row in rows {
+                    for (source, row) in rows {
                         let est = std::mem::size_of_val(&row).saturating_add(256);
                         if !slice.can_hold(est) {
                             break;
                         }
-                        next = Some(RequestTable::primary_key(&row));
+                        next = Some(source.clone());
                         slice.record(est);
-                        let Some(_) =
-                            snapshot.get::<SessionTable>(&super::session::key(&row.session_id))?
-                        else {
-                            continue;
-                        };
-                        usage_read::identity(&row.session_id)?;
-                        usage_read::identity(&row.agent)?;
-                        validate_model(&row.model.domain()?)?;
-                        if let Some(anchor) = &row.usage_anchor {
-                            validate_anchor(&anchor.domain()?)?;
-                        }
-                        if row.usage_anchor.is_none()
-                            && let Some(input) = &row.input_id
-                        {
-                            page.hints
-                                .push(hint(&mut snapshot, &row.session_id, input)?);
-                        }
-                        page.representatives.push(UsageRepresentative {
-                            family: UsageFamily::Session,
-                            source_key: RequestTable::primary_key(&row),
-                            session_id: row.session_id,
-                            session_updated: None,
-                            request: row.request,
-                            time_created: row.time_created,
-                            invalidation: row.invalidation,
-                            namespace: namespace(&row.prompt_cache_key),
-                            timing: row.timing.map(|value| value.domain()).transpose()?,
-                        });
+                        let Some(row) = row else { continue };
+                        let done = (|| -> Result<(), Error> {
+                            let Some(_) = snapshot
+                                .get::<SessionTable>(&super::session::key(&row.session_id))?
+                            else {
+                                return Ok(());
+                            };
+                            usage_read::identity(&row.session_id)?;
+                            usage_read::identity(&row.agent)?;
+                            validate_model(&row.model.domain()?)?;
+                            if let Some(anchor) = &row.usage_anchor {
+                                validate_anchor(&anchor.domain()?)?;
+                            }
+                            if row.usage_anchor.is_none()
+                                && let Some(input) = &row.input_id
+                            {
+                                page.hints
+                                    .push(hint(&mut snapshot, &row.session_id, input)?);
+                            }
+                            page.representatives.push(UsageRepresentative {
+                                family: UsageFamily::Session,
+                                source_key: RequestTable::primary_key(&row),
+                                session_id: row.session_id,
+                                session_updated: None,
+                                request: row.request,
+                                time_created: row.time_created,
+                                invalidation: row.invalidation,
+                                namespace: namespace(&row.prompt_cache_key),
+                                timing: row.timing.map(|value| value.domain()).transpose()?,
+                            });
+                            Ok(())
+                        })();
+                        crate::skip::usable(
+                            done,
+                            STAGE,
+                            &crate::skip::item(&source),
+                            crate::skip::UNUSABLE,
+                        )?;
                     }
                     (page, next, false)
                 }
@@ -588,7 +612,8 @@ impl Service {
                 SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (page, next, empty) = {
                 let mut snapshot = self.sessions.client.snapshot()?;
-                let rows = snapshot.scan::<SessionTable>(
+                let rows = readable::<SessionTable>(
+                    &snapshot,
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
                     limit,
@@ -598,33 +623,43 @@ impl Service {
                 } else {
                     let mut next = None;
                     let mut page = UsageStagePage::default();
-                    for row in rows {
+                    for (source, row) in rows {
                         let est = std::mem::size_of_val(&row).saturating_add(256);
                         if !slice.can_hold(est) {
                             break;
                         }
-                        next = Some(SessionTable::primary_key(&row));
+                        next = Some(source.clone());
                         slice.record(est);
-                        for value in [&row.id, &row.project_id, &row.directory] {
-                            usage_read::identity(value)?;
-                        }
-                        if let Some(workspace) = &row.workspace_id {
-                            usage_read::identity(workspace)?;
-                        }
-                        if let Some(parent) = &row.parent_id {
-                            usage_read::identity(parent)?;
-                        }
-                        let current_anchor =
-                            crate::session::usage_attribution::current(&mut snapshot, &row.id)?;
-                        page.sessions.push(UsageSession {
-                            id: row.id,
-                            parent: row.parent_id,
-                            time_created: row.time_created,
-                            directory: row.directory,
-                            workspace_id: row.workspace_id,
-                            pruned_through: row.usage_pruned_through,
-                            current_anchor,
-                        });
+                        let Some(row) = row else { continue };
+                        let done = (|| -> Result<(), Error> {
+                            for value in [&row.id, &row.project_id, &row.directory] {
+                                usage_read::identity(value)?;
+                            }
+                            if let Some(workspace) = &row.workspace_id {
+                                usage_read::identity(workspace)?;
+                            }
+                            if let Some(parent) = &row.parent_id {
+                                usage_read::identity(parent)?;
+                            }
+                            let current_anchor =
+                                crate::session::usage_attribution::current(&mut snapshot, &row.id)?;
+                            page.sessions.push(UsageSession {
+                                id: row.id,
+                                parent: row.parent_id,
+                                time_created: row.time_created,
+                                directory: row.directory,
+                                workspace_id: row.workspace_id,
+                                pruned_through: row.usage_pruned_through,
+                                current_anchor,
+                            });
+                            Ok(())
+                        })();
+                        crate::skip::usable(
+                            done,
+                            STAGE,
+                            &crate::skip::item(&source),
+                            crate::skip::UNUSABLE,
+                        )?;
                     }
                     (page, next, false)
                 }
@@ -647,26 +682,28 @@ impl Service {
                 SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (rows, next) = {
                 let snapshot = self.sessions.client.snapshot()?;
-                let rows = snapshot.scan::<ycoding_store::project::ProjectTable>(
+                let rows = readable::<ycoding_store::project::ProjectTable>(
+                    &snapshot,
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
                     limit,
                 )?;
                 let mut selected = Vec::with_capacity(rows.len());
                 let mut last_key = None;
-                for row in rows {
+                for (source, row) in rows {
                     let est = std::mem::size_of_val(&row).saturating_add(128);
                     if !slice.can_hold(est) {
                         break;
                     }
-                    last_key = Some(ycoding_store::project::ProjectTable::primary_key(&row));
+                    last_key = Some(source.clone());
                     slice.record(est);
+                    let Some(row) = row else { continue };
                     selected.push(row);
                 }
                 (selected, last_key)
             };
             drop(permit);
-            if rows.is_empty() {
+            if next.is_none() {
                 break;
             }
             after = next;
@@ -690,7 +727,8 @@ impl Service {
                 SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (page, next, empty) = {
                 let mut snapshot = self.sessions.client.snapshot()?;
-                let rows = snapshot.scan::<TaskTable>(
+                let rows = readable::<TaskTable>(
+                    &snapshot,
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
                     limit,
@@ -700,25 +738,35 @@ impl Service {
                 } else {
                     let mut next = None;
                     let mut page = UsageStagePage::default();
-                    for row in rows {
+                    for (source, row) in rows {
                         let est = std::mem::size_of_val(&row).saturating_add(256);
                         if !slice.can_hold(est) {
                             break;
                         }
-                        next = Some(TaskTable::primary_key(&row));
+                        next = Some(source.clone());
                         slice.record(est);
-                        let hint = hint(&mut snapshot, &row.session_id, &row.input_id)?;
-                        let anchor = match row.usage_anchor {
-                            Some(anchor) => Some(anchor.domain()?),
-                            None => hint.resolved.clone(),
-                        };
-                        page.hints.push(hint);
-                        page.tasks.push(UsageTask {
-                            id: row.session_id,
-                            time_created: row.time_created,
-                            state: row.state,
-                            anchor,
-                        });
+                        let Some(row) = row else { continue };
+                        let done = (|| -> Result<(), Error> {
+                            let hint = hint(&mut snapshot, &row.session_id, &row.input_id)?;
+                            let anchor = match row.usage_anchor {
+                                Some(anchor) => Some(anchor.domain()?),
+                                None => hint.resolved.clone(),
+                            };
+                            page.hints.push(hint);
+                            page.tasks.push(UsageTask {
+                                id: row.session_id,
+                                time_created: row.time_created,
+                                state: row.state,
+                                anchor,
+                            });
+                            Ok(())
+                        })();
+                        crate::skip::usable(
+                            done,
+                            STAGE,
+                            &crate::skip::item(&source),
+                            crate::skip::UNUSABLE,
+                        )?;
                     }
                     (page, next, false)
                 }
@@ -741,7 +789,8 @@ impl Service {
                 SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (page, next, empty) = {
                 let mut snapshot = self.sessions.client.snapshot()?;
-                let rows = snapshot.scan::<MessageTable>(
+                let rows = readable::<MessageTable>(
+                    &snapshot,
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
                     limit,
@@ -751,15 +800,25 @@ impl Service {
                 } else {
                     let mut next = None;
                     let mut page = UsageStagePage::default();
-                    for row in rows {
+                    for (source, row) in rows {
                         let est = std::mem::size_of_val(&row).saturating_add(128);
                         if !slice.can_hold(est) {
                             break;
                         }
-                        next = Some(MessageTable::primary_key(&row));
+                        next = Some(source.clone());
                         slice.record(est);
-                        page.hints
-                            .push(hint(&mut snapshot, &row.session_id, &row.id)?);
+                        let Some(row) = row else { continue };
+                        let done = (|| -> Result<(), Error> {
+                            page.hints
+                                .push(hint(&mut snapshot, &row.session_id, &row.id)?);
+                            Ok(())
+                        })();
+                        crate::skip::usable(
+                            done,
+                            STAGE,
+                            &crate::skip::item(&source),
+                            crate::skip::UNUSABLE,
+                        )?;
                     }
                     (page, next, false)
                 }
@@ -782,7 +841,8 @@ impl Service {
                 SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (page, next, empty) = {
                 let mut snapshot = self.sessions.client.snapshot()?;
-                let rows = snapshot.scan::<AdmissionReceiptTable>(
+                let rows = readable::<AdmissionReceiptTable>(
+                    &snapshot,
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
                     limit,
@@ -792,15 +852,25 @@ impl Service {
                 } else {
                     let mut next = None;
                     let mut page = UsageStagePage::default();
-                    for row in rows {
+                    for (source, row) in rows {
                         let est = std::mem::size_of_val(&row).saturating_add(128);
                         if !slice.can_hold(est) {
                             break;
                         }
-                        next = Some(AdmissionReceiptTable::primary_key(&row));
+                        next = Some(source.clone());
                         slice.record(est);
-                        page.hints
-                            .push(hint(&mut snapshot, &row.session_id, &row.id)?);
+                        let Some(row) = row else { continue };
+                        let done = (|| -> Result<(), Error> {
+                            page.hints
+                                .push(hint(&mut snapshot, &row.session_id, &row.id)?);
+                            Ok(())
+                        })();
+                        crate::skip::usable(
+                            done,
+                            STAGE,
+                            &crate::skip::item(&source),
+                            crate::skip::UNUSABLE,
+                        )?;
                     }
                     (page, next, false)
                 }
@@ -832,7 +902,8 @@ impl Service {
                 SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (rows, next, complete) = {
                 let snapshot = self.sessions.client.snapshot()?;
-                let rows = snapshot.scan::<UnpricedTable>(
+                let rows = readable::<UnpricedTable>(
+                    &snapshot,
                     after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     Bound::Unbounded,
                     limit,
@@ -840,13 +911,14 @@ impl Service {
                 let complete = rows.is_empty();
                 let mut next = None;
                 let mut bounded_rows = Vec::with_capacity(rows.len());
-                for row in rows {
+                for (source, row) in rows {
                     let est = std::mem::size_of_val(&row).saturating_add(256);
                     if !slice.can_hold(est) {
                         break;
                     }
-                    next = Some(UnpricedTable::primary_key(&row));
+                    next = Some(source.clone());
                     slice.record(est);
+                    let Some(row) = row else { continue };
                     bounded_rows.push(row);
                 }
                 let rows = bounded_rows
@@ -858,32 +930,43 @@ impl Service {
                             && !(dimensions.source.as_str() == Some(crate::voice_usage::SOURCE)
                                 && dimensions.agent.as_str() == Some(crate::voice_usage::AGENT))
                     })
-                    .map(|row| {
-                        let dimensions = &row.cell.dimensions;
-                        let model = dimensions.model.domain()?;
-                        let (directory, workspace_id) = if row.cell.family.as_str()
-                            == Some("session")
-                        {
-                            let session = snapshot
-                                .get::<SessionTable>(&crate::session::key(&dimensions.session_id))?
-                                .ok_or(Error::Rejected("Usage Session is missing"))?;
-                            (session.directory, session.workspace_id)
-                        } else {
-                            (
-                                dimensions.directory.clone(),
-                                dimensions.workspace_id.clone(),
-                            )
-                        };
-                        Ok((
-                            row,
-                            PricingRef {
-                                directory,
-                                workspace_id,
-                                provider: model.provider_id.0,
-                                model: model.id,
-                                profile: model.profile.map(|value| value.0),
-                            },
-                        ))
+                    .filter_map(|row| {
+                        let source = UnpricedTable::primary_key(&row);
+                        let read = (|| -> Result<_, Error> {
+                            let dimensions = &row.cell.dimensions;
+                            let model = dimensions.model.domain()?;
+                            let (directory, workspace_id) =
+                                if row.cell.family.as_str() == Some("session") {
+                                    let session = snapshot
+                                        .get::<SessionTable>(&crate::session::key(
+                                            &dimensions.session_id,
+                                        ))?
+                                        .ok_or(Error::Rejected("Usage Session is missing"))?;
+                                    (session.directory, session.workspace_id)
+                                } else {
+                                    (
+                                        dimensions.directory.clone(),
+                                        dimensions.workspace_id.clone(),
+                                    )
+                                };
+                            Ok((
+                                row,
+                                PricingRef {
+                                    directory,
+                                    workspace_id,
+                                    provider: model.provider_id.0,
+                                    model: model.id,
+                                    profile: model.profile.map(|value| value.0),
+                                },
+                            ))
+                        })();
+                        crate::skip::usable(
+                            read,
+                            STAGE,
+                            &crate::skip::item(&source),
+                            crate::skip::UNUSABLE,
+                        )
+                        .transpose()
                     })
                     .collect::<Result<Vec<_>, Error>>()?;
                 (rows, next, complete)
@@ -1059,7 +1142,8 @@ impl Service {
                 SliceTracker::new(limit, batch.max_bytes, batch.max_slice, Instant::now());
             let (rows, next) = {
                 let snapshot = self.sessions.client.snapshot()?;
-                let rows = snapshot.scan::<ycoding_store::usage_cells::CellTable>(
+                let rows = readable::<ycoding_store::usage_cells::CellTable>(
+                    &snapshot,
                     after
                         .as_deref()
                         .map_or(Bound::Included(start.as_slice()), Bound::Excluded),
@@ -1068,19 +1152,20 @@ impl Service {
                 )?;
                 let mut selected = Vec::with_capacity(rows.len());
                 let mut last_key = None;
-                for row in rows {
+                for (source, row) in rows {
                     let est = std::mem::size_of_val(&row).saturating_add(128);
                     if !slice.can_hold(est) {
                         break;
                     }
-                    last_key = Some(ycoding_store::usage_cells::CellTable::primary_key(&row));
+                    last_key = Some(source.clone());
                     slice.record(est);
+                    let Some(row) = row else { continue };
                     selected.push(row);
                 }
                 (selected, last_key)
             };
             drop(permit);
-            if rows.is_empty() {
+            if next.is_none() {
                 break;
             }
             after = next;
@@ -1096,6 +1181,30 @@ impl Service {
         }
         Ok(())
     }
+}
+
+const STAGE: &str = "usage projection";
+
+type Readable<R> = Vec<(Vec<u8>, Option<R>)>;
+
+fn readable<T: TableSpec>(
+    snapshot: &Snapshot,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    limit: usize,
+) -> Result<Readable<T::Record>, Error> {
+    Ok(snapshot
+        .scan_each::<T>(lower, upper, limit)?
+        .into_iter()
+        .map(|(key, row)| {
+            let row = row
+                .inspect_err(|_| {
+                    crate::skip::report(STAGE, &crate::skip::item(&key), crate::skip::UNREADABLE)
+                })
+                .ok();
+            (key, row)
+        })
+        .collect())
 }
 
 fn acquire_optional_slice(

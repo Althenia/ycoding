@@ -2,7 +2,10 @@ use super::{
     identity::{Launch, notification_name},
     service::{Error, Service, launch_ids, now, synthetic},
 };
-use crate::session::{key, review_fold};
+use crate::{
+    session::{key, review_fold},
+    skip,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use ycoding_schema::{
     JsonValue, LosslessString, ObjectEncoder, session, session_message,
@@ -73,6 +76,10 @@ impl Service {
                 }
                 Err(error) => {
                     blocked_tasks.insert(row.task_session_id.clone());
+                    if !error.stops_start() {
+                        let task = row.task_session_id.to_utf8().unwrap_or_default();
+                        skip::report("notification outbox", &task, skip::UNUSABLE);
+                    }
                     if first_error.is_none() {
                         first_error = Some(error);
                     }
@@ -110,10 +117,16 @@ impl Service {
         let snapshot = self.sessions.client.projection_snapshot()?;
         let mut rows = Vec::with_capacity(ids.len());
         for id in ids {
-            let Some(row) = snapshot
-                .get::<NotificationTable>(&key(id))?
-                .filter(|row| row.delivered == 0)
-            else {
+            let row = match snapshot.get::<NotificationTable>(&key(id)) {
+                Ok(row) => row,
+                Err(error) if error.stops_start() => return Err(error.into()),
+                Err(_) => {
+                    let id = id.to_utf8().unwrap_or_default();
+                    skip::report("notification outbox", &id, skip::UNREADABLE);
+                    continue;
+                }
+            };
+            let Some(row) = row.filter(|row| row.delivered == 0) else {
                 continue;
             };
             if !status
